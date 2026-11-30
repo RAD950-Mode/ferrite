@@ -101,7 +101,7 @@ impl Radio {
         let xb = self.xb.is_some();
         #[cfg(not(feature = "tx"))]
         let xb = false;
-        if self.hf.is_some() || self.sat.is_some() || self.acars.is_some() || self.rad950.is_some() || self.rtcw.is_some() || xb || self.scope.is_some() || self.counter.is_some() || self.tsearch.is_some() {
+        if self.hf.is_some() || self.sat.is_some() || self.acars.is_some() || self.rad950.is_some() || xb || self.scope.is_some() || self.counter.is_some() || self.tsearch.is_some() {
             self.pager_park(); // DEC-23.1: the modem off while another mode has the chips
         }
         if self.rad950.is_some() {
@@ -110,15 +110,6 @@ impl Radio {
                 return self.tx_tick(now_ms() as u32).await;
             }
             self.rad950_poll();
-            return;
-        }
-        if self.rtcw.is_some() {
-            #[cfg(feature = "tx")]
-            if self.rtcw.is_some_and(|c| c.tx_active) {
-                self.rtcw_step_key();
-                return;
-            }
-            self.rtcw_poll();
             return;
         }
         if self.hf.is_some() {

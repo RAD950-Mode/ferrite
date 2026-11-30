@@ -24,13 +24,11 @@ pub enum Held {
     Sat,
     /// RAD950 10 m weak-signal mode.
     Rad950,
-    /// RTCW (Radtel CW) mode.
-    Rtcw,
     /// ACARS (ACARS-11).
     Acars,
 }
 
-const HELD: [Held; 10] = [Held::Scope, Held::Counter, Held::Broadcast, Held::Hf, Held::Crossband, Held::ToneSearch, Held::Sat, Held::Rad950, Held::Rtcw, Held::Acars];
+const HELD: [Held; 9] = [Held::Scope, Held::Counter, Held::Broadcast, Held::Hf, Held::Crossband, Held::ToneSearch, Held::Sat, Held::Rad950, Held::Acars];
 
 impl Held {
     /// The command that stops it, as the UI would send it.
@@ -44,7 +42,6 @@ impl Held {
             Held::ToneSearch => RadioCmd::ToneSearch { slot: 0, on: false },
             Held::Sat => RadioCmd::SatRx(0),
             Held::Rad950 => RadioCmd::Rad950Rx { dial: 0, rx_corr_hz: 0, on: false },
-            Held::Rtcw => RadioCmd::RtcwRx { dial: 0, rx_corr_hz: 0, bw_on: 0 },
             Held::Acars => RadioCmd::AcarsRx(0),
         }
     }
@@ -98,8 +95,6 @@ impl Lease {
             RadioCmd::SatRx(_) => self.start(Held::Sat, now),
             RadioCmd::Rad950Rx { on: true, .. } => self.start(Held::Rad950, now),
             RadioCmd::Rad950Rx { on: false, .. } => self.stop(Held::Rad950),
-            RadioCmd::RtcwRx { bw_on: 0, .. } => self.stop(Held::Rtcw),
-            RadioCmd::RtcwRx { .. } => self.start(Held::Rtcw, now),
             RadioCmd::AcarsRx(0) => self.stop(Held::Acars),
             RadioCmd::AcarsRx(_) => self.start(Held::Acars, now),
             // The input task's, not the UI's: no sign the UI is running.

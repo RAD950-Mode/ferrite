@@ -476,6 +476,7 @@ impl GpsUi {
     }
 
     /// Once a turn of the UI loop.
+    #[inline(never)]
     pub fn step(&mut self, app: &mut ferrite_app::App, store: &crate::store::Store, dev: &mut ferrite_core::msg::Device) {
         use ferrite_app::chan::ChannelStore;
         use ferrite_app::data::Data;

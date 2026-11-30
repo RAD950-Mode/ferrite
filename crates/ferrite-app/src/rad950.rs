@@ -54,7 +54,7 @@ pub const MAX_TX_UNCERT_MS: u16 = 150;
 
 /// Scrolling horizontal panafall dimensions (`112` time slices x `24` frequency bins = `224 x 48 px` at 2x2 px/cell).
 /// At 5 slices/s (`200 ms`), the strip holds `22.4 s` (~2.2 RAD950 slots) scrolling right-to-left.
-pub const WF_COLS: usize = 112;
+pub const WF_COLS: usize = 48;
 pub const WF_ROWS: usize = 24;
 pub const WF_COL_BYTES: usize = WF_ROWS / 2; // 12 bytes (two 4-bit bins per byte)
 
@@ -338,7 +338,7 @@ pub trait Rad950Store {
 }
 
 /// In-RAM recent-contact mirror capacity (the durable 64 KiB SPI flash journal holds the full log).
-pub const MEM_LOG_CAP: usize = 16;
+pub const MEM_LOG_CAP: usize = 8;
 
 /// Compact in-memory store (used as default in simulator/tests and RAM cache when flash backend isn't attached).
 pub struct MemRad950Store {

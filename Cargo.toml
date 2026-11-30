@@ -37,7 +37,6 @@ udsc = { path = "digimodes/udsc" }
 uaprs = { path = "digimodes/uaprs", default-features = false }
 usstv = { path = "digimodes/usstv" }
 urad950 = { path = "../rad950/crates/urad950" }
-urtcw = { path = "../rtcw/crates/urtcw" }
 
 [profile.release]
 opt-level = "z"

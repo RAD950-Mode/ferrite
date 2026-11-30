@@ -173,11 +173,6 @@ pub enum RadioCmd {
     Rad950Tx { freq: Freq10, power: u8 },
     /// Abort any active RAD950 transmission cleanly and return to SI4732 RX.
     Rad950Abort,
-    /// RTCW (Radtel CW) receive mode: enter/retune SI4732 USB at `dial` with signed BFO offset `rx_corr_hz`
-    /// and `bw_on` (`0` = off, `1..=6` = on with `bw_idx = bw_on - 1`).
-    RtcwRx { dial: Freq10, rx_corr_hz: i16, bw_on: u8 },
-    /// RTCW semi-break-in TX hold: latch BK4829 on `freq` at `power` (`on = true`) or release back to SI4732 RX (`on = false`).
-    RtcwTx { freq: Freq10, power: u8, on: bool },
     /// A short tone from the BK4829's tone generator to the speaker (SND-11), e.g. a key refused at a limit
     /// (TEXT-5).
     Beep { hz: u16, ms: u16 },
@@ -357,7 +352,6 @@ pub enum DecoderKind {
     Rad950,
     Rad950_60,
     Wwv,
-    Cw,
     Sstv,
     Acars,
 }
@@ -936,8 +930,6 @@ pub enum ModeLive {
     Sat { rssi: i16, open: bool },
     /// RAD950 10 m digital mode: SI4732 RX readiness, active BK4829 PLL TX, signal level (dBm), and SSB patch load (255 = ready).
     Rad950 { rx_ready: bool, tx_active: bool, rssi: i16, loading: u8 },
-    /// RTCW (Radtel CW) mode: SI4732 RX readiness, semi-break-in TX hold, signal level (dBm), and SSB patch load (255 = ready).
-    Rtcw { rx_ready: bool, tx_active: bool, rssi: i16, loading: u8 },
     /// ACARS (ACARS-11): the frequency the VHF chip listens on (0: none can: no VHF chip, or keyed), its level (dBm)
     /// and squelch.
     Acars { freq: Freq10, rssi: i16, open: bool },

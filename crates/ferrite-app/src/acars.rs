@@ -14,8 +14,8 @@ use ferrite_core::freq::Freq10;
 
 /// Messages kept (newest first) and the bytes of text they share: about 3.1 KB of RAM with the two messages being
 /// joined ([`ferrite_core::acars::JOIN_MAX`] each).
-pub const KEEP: usize = 16;
-pub const POOL: usize = 1536;
+pub const KEEP: usize = 8;
+pub const POOL: usize = 768;
 pub type AcarsLog = Log<KEEP, POOL>;
 
 /// ACARS-3: the frequencies ◀▶ step through (10 Hz units), the first the default: 131.550 worldwide, then North

@@ -24,6 +24,7 @@ impl Acars {
     }
 
     /// One turn of the UI task's loop.
+    #[inline(never)]
     pub fn poll(&mut self, app: &App, store: &Store, live: &LiveAll) {
         let want = app.acars_decoding(live);
         if self.on != Some(want) && DSP.try_send(DspCmd::Acars(want)).is_ok() {

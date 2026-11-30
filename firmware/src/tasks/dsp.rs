@@ -70,8 +70,8 @@ pub static TXTEST: Signal<M, Option<(ferrite_core::txtest::Gen, ferrite_core::tx
 const HALF_MS: u32 = BLOCK_IN as u32 * 1_000 / ferrite_core::audio::ADC_HZ;
 /// SSTV-2: received rows for the UI task, a ring of four (it takes each within a few ms; rows come 75 ms apart at
 /// the soonest), and the events naming them (`ferrite_core::sstv::Event`).
-pub static SSTV_ROWS: embassy_sync::blocking_mutex::Mutex<M, RefCell<[[u16; ferrite_core::sstv::WIDTH]; 4]>> =
-    embassy_sync::blocking_mutex::Mutex::new(RefCell::new([[0; ferrite_core::sstv::WIDTH]; 4]));
+pub static SSTV_ROWS: embassy_sync::blocking_mutex::Mutex<M, RefCell<[[u16; ferrite_core::sstv::WIDTH]; 2]>> =
+    embassy_sync::blocking_mutex::Mutex::new(RefCell::new([[0; ferrite_core::sstv::WIDTH]; 2]));
 pub static SSTV_EV: Channel<M, ferrite_core::sstv::Event, 8> = Channel::new();
 /// SSTV-5: a picture to send on the transmission the UI task just keyed; stop it (SSTV-5.4); its end (true: all of
 /// it); and the frame being sent.
@@ -457,15 +457,6 @@ fn feed(slot: &mut Decoder, x: &[i16], level: u16, heard: &mut bool, since_cap: 
         Found::Wwv(st) => {
             crate::chan::WWV_STATUS.signal(st);
         }
-        Found::Cw { ch, meter } => {
-            crate::chan::RTCW_METER.signal(meter);
-            if let Some(c) = ch {
-                let _ = crate::chan::RTCW_RX_CHAR.try_send((0xFF, c));
-            }
-        }
-        Found::CwSkim { bin, ch } => {
-            let _ = crate::chan::RTCW_RX_CHAR.try_send((bin, ch));
-        }
         Found::SstvStart(_) | Found::SstvLine(..) | Found::SstvEnd(_) => sstv_found(f),
         Found::Acars(b) => acars_found(b),
     });
@@ -554,7 +545,7 @@ fn sstv_found(f: Found) {
         Found::SstvStart(vis) => Event::Start(vis),
         Found::SstvEnd(whole) => Event::End(whole),
         Found::SstvLine(y, px) => {
-            let i = NEXT.fetch_add(1, Relaxed) % 4;
+            let i = NEXT.fetch_add(1, Relaxed) % 2;
             SSTV_ROWS.lock(|r| r.borrow_mut()[i as usize] = *px);
             Event::Line(y, i as u8)
         }
@@ -902,8 +893,8 @@ struct FlashPic {
     /// (Robot 36's 240 from the middle of 256).
     lines: u16,
     skip: u16,
-    rows: [[u8; ferrite_core::sstv::ROW_LEN]; 4],
-    tag: [u16; 4],
+    rows: [[u8; ferrite_core::sstv::ROW_LEN]; 2],
+    tag: [u16; 2],
 }
 
 impl FlashPic {
@@ -916,34 +907,30 @@ impl FlashPic {
         }
         // SSTV-5.3: the picture's own middle (a 256-line one sent in Robot 36 loses 8 at each end; a 240-line one none).
         let skip = lines.saturating_sub(mode.lines) / 2;
-        FlashPic { src: s.src, call: s.call, lines, skip, rows: [[0x80; ferrite_core::sstv::ROW_LEN]; 4], tag: [u16::MAX; 4] }
+        FlashPic { src: s.src, call: s.call, lines, skip, rows: [[0x80; ferrite_core::sstv::ROW_LEN]; 2], tag: [u16::MAX; 2] }
     }
 
     fn row_of(&self, y: usize) -> u16 {
         ((y as u16).saturating_add(self.skip)).min(self.lines - 1)
     }
 
-    /// The rows frame `f` and the next use, read now if they aren't here.
+    /// The rows frame `f` uses, read now if they aren't here (2-row cache for RAM headroom).
     fn prefetch(&mut self, mode: &usstv::Mode, f: u16) {
         if self.src == ferrite_core::sstv::TEST_CARD {
             return;
         }
-        let used = |f: u16| -> core::ops::Range<u16> {
-            let l = mode.lines_of(f);
-            match mode.layout {
-                usstv::mode::Layout::Robot if f.is_multiple_of(2) => f..(f + 2).min(mode.lines),
-                usstv::mode::Layout::Robot => f - 1..f + 1,
-                _ => l,
-            }
+        let l = mode.lines_of(f);
+        let want = match mode.layout {
+            usstv::mode::Layout::Robot if f.is_multiple_of(2) => f..(f + 2).min(mode.lines),
+            usstv::mode::Layout::Robot => f - 1..f + 1,
+            _ => l,
         };
-        let (a, b) = (used(f), used((f + 1).min(mode.frames - 1)));
-        let want = a.start.min(b.start)..a.end.max(b.end);
         for y in want.clone() {
             let r = self.row_of(y as usize);
             if self.tag.contains(&r) {
                 continue;
             }
-            let Some(k) = (0..4).find(|&k| !want.clone().any(|w| self.row_of(w as usize) == self.tag[k])) else { return };
+            let Some(k) = (0..2).find(|&k| !want.clone().any(|w| self.row_of(w as usize) == self.tag[k])) else { return };
             if crate::store::part_read(ferrite_core::sstv::row_addr(self.src, r), &mut self.rows[k]) {
                 self.tag[k] = r;
             }

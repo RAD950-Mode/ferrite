@@ -436,7 +436,6 @@ dependencies = [
  "udsp",
  "upocsag",
  "urad950",
- "urtcw",
  "usstv",
 ]
 
@@ -1420,10 +1419,6 @@ version = "0.1.12"
 
 [[package]]
 name = "uradio-bus"
-version = "0.1.0"
-
-[[package]]
-name = "urtcw"
 version = "0.1.0"
 
 [[package]]

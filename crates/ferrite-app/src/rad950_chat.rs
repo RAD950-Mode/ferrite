@@ -176,7 +176,7 @@ impl DistressState {
     }
 }
 
-pub const CHAT_LOG_CAP: usize = 8;
+pub const CHAT_LOG_CAP: usize = 4;
 pub const CHAT_TEXT_MAX: usize = 44;
 pub const CHAT_MAX_RETRIES: u8 = 2;
 

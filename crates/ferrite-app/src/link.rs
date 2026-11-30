@@ -592,15 +592,6 @@ impl Session {
             // LINK-69: a beacon now, as the radio's own; transmits, so a PIN lock's Bluetooth needs AUTH first
             // (LINK-30, as every request)
             msg::PHONE_POS => phone_pos(st, p, &mut o), // LINK-72
-            msg::CW_SEND => {
-                if p.is_empty() {
-                    app.rtcw.keyer.abort_macro();
-                    app.rtcw_set_tx_hold(false);
-                } else {
-                    app.rtcw.keyer.send_text(p);
-                }
-                Status::Ok
-            }
             msg::BEACON if !p.is_empty() => Status::BadArg,
             msg::BEACON => match crate::screens::opts::send_beacon(app, st) {
                 Ok(()) => Status::Ok,

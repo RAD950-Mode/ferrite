@@ -185,18 +185,6 @@ impl Radio {
             #[cfg(not(feature = "tx"))]
             RadioCmd::Rad950Tx { .. } => {}
             RadioCmd::Rad950Abort => self.rad950_abort().await,
-            RadioCmd::RtcwRx { dial, rx_corr_hz, bw_on } => {
-                if bw_on == 0 {
-                    self.rtcw_rx(dial, rx_corr_hz, 0, 0, 0, false).await
-                } else {
-                    let v = bw_on - 1;
-                    self.rtcw_rx(dial, rx_corr_hz, v % 6, (v / 6) % 3, (v / 18).min(3), true).await
-                }
-            }
-            #[cfg(feature = "tx")]
-            RadioCmd::RtcwTx { freq, power, on } => self.rtcw_tx(freq, power, on).await,
-            #[cfg(not(feature = "tx"))]
-            RadioCmd::RtcwTx { .. } => {}
             RadioCmd::SiOpts(o) => {
                 // BCR-32, HF-35: kept for the next power-up, and applied now if the SI4732 runs
                 if o != self.si_opts {

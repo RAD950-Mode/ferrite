@@ -1031,6 +1031,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
 
     /// The stored slots into the App (after [`FlashStore::load_settings`] and `App::new`), and the save timer set
     /// to what is stored.
+    #[inline(never)]
     pub fn restore(&self, app: &mut App) -> bool {
         // The slots' bytes are copied out first: restoring reads channels from this store.
         let mut buf = [0u8; STATE_MAX];
@@ -1079,6 +1080,7 @@ impl<N: Nor, D: Data> FlashStore<N, D> {
 
     /// Call often (every UI loop): saves the settings and slots once they have stayed unchanged for
     /// [`SAVE_DELAY_MS`] since their last change. Returns true when it wrote (or queued the write).
+    #[inline(never)]
     pub fn autosave(&self, now: u32, app: &App) -> bool {
         self.now_ms.set(now);
         // CHAN-36: zone counts written once channel writes have been quiet for the save delay

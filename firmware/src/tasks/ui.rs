@@ -553,7 +553,12 @@ pub async fn task() {
     ferrite_ui::prof::set_clock(crate::hal::time::cycles); // bench builds: the drawing profile
     ferrite_ui::canvas::set_band_hook(crate::hal::clock::raise_for_audio); // decision 360
     let mut lcd = Screen::new();
-    let BootOut { flash, store, set, gauge, ssb_ok, cal_ok, mcu_ok, checks_failed, menu_held, key_seen } = own_frame(boot_sequence(&mut lcd)).await;
+    let boot = own_frame(boot_sequence(&mut lcd)).await;
+    own_frame(ui_loop(&mut lcd, boot)).await;
+}
+
+async fn ui_loop(lcd: &mut Screen, boot: BootOut) {
+    let BootOut { flash, store, set, gauge, ssb_ok, cal_ok, mcu_ok, checks_failed, menu_held, key_seen } = boot;
     // TERM-28: after the boot report the normal build logs only with Cable log on (0 9 9 5); the bring-up build
     // always. Either way the first byte from the PC ends it.
     let mut cable_log = cfg!(feature = "bringup") || set.cable_log;
@@ -566,10 +571,8 @@ pub async fn task() {
     let mut app = init_app(set);
     app.sat_attach(crate::sat::data(store)); // chapter 28a: the satellites (the store's, SAT-2) and their passes
     app.rad950_attach(rad950_host()); // RAD950 10 m weak-signal mode host
-    app.rfi_attach(rfi_host()); // HF/VHF RFI Hunter static host (0 B stack)
     let mut rad950_journal = rad950_mount_flash(store, app);
     let mut rad950_dec_on = false;
-    let mut rtcw_dec_on = false;
     // The slots as they were saved (frequencies, VFO settings, the channel each is on, watch, Battery Save).
     store.restore(app);
     // After the self-test: setup on first boot (BOOT-12); MENU held: the settings reset (PIN-6, BOOT-14), which
@@ -744,9 +747,6 @@ pub async fn task() {
             while !held && ports.ready_for(port) {
                 let Some(b) = ring.get() else { break };
                 fed = true;
-                if port == Port::Bt && app.rtcw_open() && rtcw_bt_byte(&mut app, b, now_ms()) {
-                    continue;
-                }
                 match ports.route(&app, port, b, now_ms()) {
                     ferrite_app::ports::To::Kiss => aprs.kiss_in(b), // KISS has this port (chapter 26)
                     to => ports.feed(&mut app, store, &dev, &live, to, b, now_ms()),
@@ -930,7 +930,7 @@ pub async fn task() {
                 while !store.idle() {
                     Timer::after_millis(10).await;
                 }
-                super::restore::run(store, &mut lcd, seq, app.settings().leds != 0); // DISP-30: LEDs per 0 7 6
+                super::restore::run(store, lcd, seq, app.settings().leds != 0); // DISP-30: LEDs per 0 7 6
             }
             if ports.take_reboot() {
                 // LINK-24: the radio quiet, everything written (at most 3 s; 15 s after raw writes, whose queue
@@ -1082,7 +1082,6 @@ pub async fn task() {
                 acars.poll(&app, store, &live);
             }
         }
-        app.rfi_tick(&live);
         sec!(2); // aprs, decode
         // PWR-26.1: a key just in raises the clock here, before its commands go: its beep, started by the Radio task
         // at once, holds any switch until it ends (PWR-26.4), so the governor below found audio busy and the key's
@@ -1121,7 +1120,7 @@ pub async fn task() {
                 // "shutdown" lines carry the same clock), so the order and the 3 s can be judged off the radio.
                 power_log(if auto_off { "auto off" } else { "switch off" });
                 app.power_off();
-                app.render(&mut lcd, &live, &dev, store);
+                app.render(lcd, &live, &dev, store);
                 send_shutdown(&mut app, &mut held).await;
                 power_log("radio told");
                 // TX-33: power is released only after the safe state; the Radio task clears its keyed flag when
@@ -1169,8 +1168,12 @@ pub async fn task() {
         if house {
             gps.step(&mut app, store, dev); // PWR-26.15: fixes come once a second
         }
-        own_frame(rad950_step(&mut app, store, &mut rad950_dec_on, &mut rad950_journal)).await;
-        rtcw_step(&mut app, &mut rtcw_dec_on);
+        if store.idle() && !cfg!(feature = "bringup")
+            && app.rad950_host().is_some_and(|h| h.profile_dirty || h.pending_save.is_some())
+        {
+            own_frame(rad950_flash_step(&mut app, store, &mut rad950_journal)).await;
+        }
+        rad950_sync_step(&mut app, store, &mut rad950_dec_on);
         sec!(4); // gps
         // LINK-38: a redraw for live changes alone at most every FRAME_MIN_MS. During a scan the Radio task reports
         // every step and each scan page redraw is ~14 KB (12-17 ms): back to back they left the Link task (same
@@ -1296,7 +1299,7 @@ pub async fn task() {
         let (c0, b0, i0) = (crate::hal::time::cycles(), crate::bus::LCD_BYTES.load(Relaxed), crate::IRQ_CYCLES.load(Relaxed));
         ferrite_ui::prof::take(); // bench builds: this draw's profile alone
         if draw {
-            app.render(&mut lcd, &live, &dev, store);
+            app.render(lcd, &live, &dev, store);
             (last_draw, urgent) = (now_ms(), false);
             #[cfg(feature = "bench")]
             if let Some(at) = sq_at.take() {
@@ -1367,9 +1370,6 @@ pub async fn task() {
         }
         if let Some(w) = app.rad950_next_wake_ms() {
             period = period.min(w as u64);
-        }
-        if app.rtcw_open() {
-            period = period.min(2);
         }
         if leds.next_ms != 0 {
             period = period.min(leds.next_ms as u64);
@@ -1673,19 +1673,18 @@ fn init_app(set: &'static mut ferrite_app::settings::Settings) -> &'static mut A
     static TAKEN: AtomicBool = AtomicBool::new(false);
     static mut APP: MaybeUninit<App> = MaybeUninit::uninit();
     assert!(!TAKEN.swap(true, Relaxed));
-    unsafe { (*core::ptr::addr_of_mut!(APP)).write(App::new(set, store::last_alert())) }
+    unsafe { App::init_in_place(core::ptr::addr_of_mut!(APP) as *mut App, set, store::last_alert()) }
 }
 
 /// Static storage for `Ports`, `Aprs`, and `Decode` so their construction temporaries
 /// do not stay in `ui::task`'s steady-state poll stack frame.
 #[inline(never)]
 fn init_ports() -> &'static mut Ports {
-    use core::mem::MaybeUninit;
     use core::sync::atomic::AtomicBool;
     static TAKEN: AtomicBool = AtomicBool::new(false);
-    static mut PORTS: MaybeUninit<Ports> = MaybeUninit::uninit();
+    static mut PORTS: Ports = Ports::new();
     assert!(!TAKEN.swap(true, Relaxed));
-    unsafe { (*core::ptr::addr_of_mut!(PORTS)).write(Ports::new()) }
+    unsafe { &mut *core::ptr::addr_of_mut!(PORTS) }
 }
 
 #[inline(never)]
@@ -1742,15 +1741,6 @@ fn rad950_host() -> &'static mut ferrite_app::rad950::Rad950Host {
     unsafe { &mut *core::ptr::addr_of_mut!(HOST) }
 }
 
-/// Static storage for the HF/VHF RFI Hunter host (const-initialized in static RAM, 0 B stack frame).
-#[inline(never)]
-fn rfi_host() -> &'static mut ferrite_app::rfi::RfiHost {
-    use core::sync::atomic::AtomicBool;
-    static TAKEN: AtomicBool = AtomicBool::new(false);
-    static mut HOST: ferrite_app::rfi::RfiHost = ferrite_app::rfi::RfiHost::new();
-    assert!(!TAKEN.swap(true, Relaxed));
-    unsafe { &mut *core::ptr::addr_of_mut!(HOST) }
-}
 
 /// Mount `RAD950_CFG` (A/B profile) and `RAD950_LOG` (64 KiB durable contact journal) at boot.
 #[inline(never)]
@@ -1828,13 +1818,11 @@ fn rad950_mount_flash(store: &crate::store::Store, app: &mut App) -> ferrite_sto
 
 /// Drive RAD950 DSP decoder switching, GPS sub-second UTC slot timing, RX frames, TX dispatch,
 /// and durable SPI flash persistence (`RAD950_CFG` / `RAD950_LOG`).
-async fn rad950_step(
+async fn rad950_flash_step(
     app: &mut App,
     store: &crate::store::Store,
-    dec_on: &mut bool,
     journal: &mut ferrite_store::rad950::Rad950Journal,
 ) {
-    use ferrite_core::msg::{DecoderKind, DspCmd};
 
     // Persist profile changes and completed contacts to SPI flash whenever the store queue is idle.
     if store.idle() && !cfg!(feature = "bringup") {
@@ -1920,6 +1908,12 @@ async fn rad950_step(
             }
         }
     }
+
+}
+
+#[inline(never)]
+fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut bool) {
+    use ferrite_core::msg::{DecoderKind, DspCmd};
 
     let open = app.rad950_open();
     let mode60 = app.rad950_mode60();
@@ -2182,195 +2176,3 @@ async fn rad950_step(
     }
 }
 
-/// Drive RTCW ("Radtel CW") DSP decoder switching, raw `PF1`/`PF2` + passive K1 jack paddle
-/// polling, iambic keyer ticks, `DAC1` sidetone, and semi-break-in `DAC2`-shaped BK4829 TX.
-fn rtcw_step(app: &mut App, dec_on: &mut bool) {
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-    use ferrite_core::msg::{DecoderKind, DspCmd};
-    use ferrite_core::urtcw::PaddleSource;
-
-    static LAST_MS: AtomicU32 = AtomicU32::new(0);
-    static SIDETONE_ON: AtomicBool = AtomicBool::new(false);
-
-    let open = app.rtcw_open();
-    if open != *dec_on {
-        if open {
-            crate::hal::clock::AUDIO_RAISES.store(!app.settings().mcu_fixed, Relaxed);
-            if crate::hal::clock::is_low() && !crate::hal::audio::busy() {
-                crate::hal::clock::set_tree(crate::hal::clock::NORMAL);
-            }
-            LAST_MS.store(Instant::now().as_millis() as u32, Relaxed);
-        } else {
-            crate::chan::RTCW_KEY_DOWN.store(false, Relaxed);
-            if SIDETONE_ON.swap(false, Relaxed) {
-                crate::hal::tone::stop();
-            }
-        }
-        let cmd = if open {
-            DspCmd::Decoder(DecoderKind::Cw)
-        } else if app.aprs_on() {
-            DspCmd::Decoder(DecoderKind::Afsk)
-        } else {
-            DspCmd::Decoder(DecoderKind::Off)
-        };
-        if crate::chan::DSP.try_send(cmd).is_ok() {
-            *dec_on = open;
-        }
-    }
-    if !open {
-        return;
-    }
-
-    // Drain CW decoder meter, decoded characters, and 24-bin audio spectrum from DSP.
-    if let Some(m) = crate::chan::RTCW_METER.try_take() {
-        app.rtcw.meter = m;
-    }
-    while let Ok((bin, ch)) = crate::chan::RTCW_RX_CHAR.try_receive() {
-        if bin == 0xFF {
-            app.rtcw.push_rx_char(ch);
-        } else {
-            app.rtcw.push_skim_char(bin, ch);
-        }
-    }
-    if let Some(wf_col) = crate::chan::RAD950_WF.try_take() {
-        if app.rtcw.tx_hold || app.rtcw.sidetone_on {
-            // Paint a clean synthetic TX carrier line at the CW pitch bin (`0..3,000 Hz`, 125 Hz/bin).
-            let mut tx_col = [0u8; 12];
-            if app.rtcw.rf_key_down || app.rtcw.sidetone_on {
-                let bin = ((app.rtcw.pitch_hz as usize) / 125).min(23);
-                if bin & 1 == 0 {
-                    tx_col[bin >> 1] = 0xF0;
-                } else {
-                    tx_col[bin >> 1] = 0x0F;
-                }
-            }
-            app.rtcw.push_wf(tx_col, true);
-        } else {
-            app.rtcw.push_wf(wf_col, false);
-        }
-    }
-
-    // Poll physical paddle pins directly (active-low):
-    // - Built-in pocket paddles: PF1 (`PE5` = KEY_DIRECT0) = Dit, PF2 (`PA12` = KEY_DIRECT1) = Dah
-    // - Passive Kenwood K1 jack: `PE6` (KEY_SIDE2 / K1 PTT) = Dit, `PC11` (UART4 RX) = Dah (in K1Jack/Auto)
-    app.rtcw.btn_dit = !crate::board::KEY_DIRECT0.read();
-    app.rtcw.btn_dah = !crate::board::KEY_DIRECT1.read();
-    let k1_dit = !crate::board::KEY_SIDE2.read();
-    let k1_dah = if app.rtcw.paddle_src == PaddleSource::K1Jack {
-        !crate::hal::gpio::pin(crate::hal::gpio::GPIOC, 11).read()
-    } else {
-        false
-    };
-    if app.rtcw.paddle_src != PaddleSource::Serial {
-        app.rtcw.ext_dit = k1_dit;
-        app.rtcw.ext_dah = k1_dah;
-    }
-
-    // Safety deadman: release wireless BLE touch paddles if >1.5 s since last BLE paddle packet.
-    let now_ms_u32 = Instant::now().as_millis() as u32;
-    if (app.rtcw.bt_dit || app.rtcw.bt_dah) && now_ms_u32.wrapping_sub(app.rtcw.bt_at_ms) > 1500 {
-        app.rtcw.bt_dit = false;
-        app.rtcw.bt_dah = false;
-    }
-
-    // Advance iambic keyer by exact elapsed milliseconds.
-    let now_ms = now_ms_u32;
-    let prev = LAST_MS.swap(now_ms, Relaxed);
-    let dt = now_ms.wrapping_sub(prev).min(50) as u16;
-    if dt == 0 {
-        return;
-    }
-    let out = app.rtcw.tick_keyer(dt);
-
-    // Update lock-free RF key-down gate for Radio task's 4 ms DAC2 PA envelope ramp.
-    crate::chan::RTCW_KEY_DOWN.store(out.rf_key_down, Relaxed);
-
-    // Drive DAC1 sidetone oscillator (on key-down, muted on key-up) using user's pitch & volume (0..=11).
-    let prev_tone = SIDETONE_ON.load(Relaxed);
-    let want_tone = out.sidetone_on && app.rtcw.sidetone_vol > 0;
-    if want_tone != prev_tone {
-        SIDETONE_ON.store(want_tone, Relaxed);
-        if want_tone {
-            crate::hal::tone::start(app.rtcw.pitch_hz as u32, app.rtcw.sidetone_vol.min(11));
-        } else {
-            crate::hal::tone::stop();
-        }
-    }
-
-    // Semi-break-in TX hold transitions (latch/release BK4829 & band relay via ordered `app.out` queue).
-    #[cfg(feature = "tx")]
-    app.rtcw_set_tx_hold(out.tx_hold);
-}
-
-/// Wireless BLE touch paddle & CW keyboard protocol over BT513 (`0xFFE1` -> `BT_IN`) while RTCW is open:
-/// - `0xE0..=0xE3`: 1-byte real-time paddle state (bit 0 = Dit, bit 1 = Dah, `0xE3` = iambic squeeze)
-/// - `0xE4`: abort active CW macro
-/// - `0xE5 <ASCII text> \n`: send text via onboard MCU keyer (jitter-free CW keyboard / macros)
-/// - `0xE6 <wpm>`: set keyer speed (`5..=45` WPM)
-/// Returns `true` if the byte was consumed by RTCW BLE keying (leaving Link/terminal unaffected).
-fn rtcw_bt_byte(app: &mut App, b: u8, now: u32) -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    static MODE: AtomicU8 = AtomicU8::new(0); // 0 = idle, 1 = collecting 0xE5 text, 2 = expecting 0xE6 wpm
-    static LEN: AtomicU8 = AtomicU8::new(0);
-    // SAFETY: UI task is the sole thread-mode caller of `rtcw_bt_byte`.
-    static mut BUF: [u8; 48] = [0; 48];
-
-    match MODE.load(Relaxed) {
-        2 => {
-            MODE.store(0, Relaxed);
-            app.rtcw.keyer.cfg.wpm = b.clamp(5, 45);
-            return true;
-        }
-        1 => {
-            if b == b'\n' || b == b'\r' || b == 0 {
-                let n = (LEN.swap(0, Relaxed) as usize).min(48);
-                MODE.store(0, Relaxed);
-                if n > 0 {
-                    let slice = unsafe { &BUF[..n] };
-                    app.rtcw.keyer.send_text(slice);
-                }
-                return true;
-            }
-            if (0x20..=0x7E).contains(&b) {
-                let n = LEN.load(Relaxed) as usize;
-                if n < 48 {
-                    unsafe {
-                        BUF[n] = b;
-                    }
-                    LEN.store((n + 1) as u8, Relaxed);
-                }
-                return true;
-            }
-            // Control byte while collecting text: fall through after resetting mode
-            MODE.store(0, Relaxed);
-            LEN.store(0, Relaxed);
-        }
-        _ => {}
-    }
-
-    match b {
-        0xE0..=0xE3 => {
-            let mask = b & 0x03;
-            app.rtcw.bt_dit = (mask & 1) != 0;
-            app.rtcw.bt_dah = (mask & 2) != 0;
-            app.rtcw.bt_at_ms = now;
-            true
-        }
-        0xE4 => {
-            app.rtcw.bt_dit = false;
-            app.rtcw.bt_dah = false;
-            app.rtcw.keyer.abort_macro();
-            true
-        }
-        0xE5 => {
-            MODE.store(1, Relaxed);
-            LEN.store(0, Relaxed);
-            true
-        }
-        0xE6 => {
-            MODE.store(2, Relaxed);
-            true
-        }
-        _ => false,
-    }
-}

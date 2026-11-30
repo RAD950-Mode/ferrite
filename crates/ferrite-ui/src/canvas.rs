@@ -12,8 +12,8 @@ use crate::font4::{Font4, Mask4};
 use crate::gfx::Gfx;
 use crate::panel::Panel;
 
-/// Pixels in one band: 240 x 8.
-pub const BAND_PX: usize = 1920;
+/// Pixels in one band: 240 x 3 (1.4 KB on stack, leaving ample stack headroom on sol950).
+pub const BAND_PX: usize = 720;
 
 /// One band: what the drawing code sees as the panel. Pixels outside the band are dropped; on the host's pass for
 /// text hints (`fwd`), windows and hints go to the real panel and pixels nowhere.

@@ -19,7 +19,6 @@ udsc.workspace = true
 udsp.workspace = true
 usstv.workspace = true
 urad950.workspace = true
-urtcw.workspace = true
 
 [dev-dependencies]
 ferrite-fuzzkit.workspace = true

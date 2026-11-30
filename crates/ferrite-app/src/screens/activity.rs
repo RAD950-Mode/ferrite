@@ -26,10 +26,6 @@ pub enum Mode {
     Sat,
     /// RAD950 10 m weak-signal mode: SI4732 USB RX + BK4829 PLL TX.
     Rad950,
-    /// RTCW ("Radtel CW") HF CW mode: SI4732 narrow SSB RX + BK4829 DAC2-shaped CW TX.
-    Rtcw,
-    /// HF/VHF RFI Hunter mode: SI4732/BK4829 sweep + ranked harmonic foxhunt.
-    Rfi,
     /// ACARS (ACARS-11): the VHF chip on the chosen frequency, for the decoder.
     Acars,
 }
@@ -295,12 +291,10 @@ impl App {
                 Screen::Scope(_) => Mode::Scope,
                 Screen::ToneSearch(_) => Mode::Tone,
                 Screen::Counter(_) => Mode::Counter,
-                Screen::Hf(_) | Screen::Crossband(_) | Screen::Sat(_) | Screen::Rad950(_) | Screen::Rtcw(_) | Screen::Rfi(_) if self.low_power() => continue, // PWR-24.4 (ferrite#133)
+                Screen::Hf(_) | Screen::Crossband(_) | Screen::Sat(_) | Screen::Rad950(_) if self.low_power() => continue, // PWR-24.4 (ferrite#133)
                 Screen::Hf(_) => Mode::Hf,
                 Screen::Sat(_) => Mode::Sat,
                 Screen::Rad950(_) => Mode::Rad950,
-                Screen::Rtcw(_) => Mode::Rtcw,
-                Screen::Rfi(_) => Mode::Rfi,
                 // ACARS-11: receive only; not in Low Power Mode (PWR-24.4: the capture runs throughout)
                 Screen::Acars(_) if self.low_power() => continue,
                 Screen::Acars(_) => Mode::Acars,
@@ -342,7 +336,7 @@ impl App {
     pub(crate) fn wanted_mode(&self) -> Mode {
         let keyed = self.radio.keyed.is_some() || self.radio.data_keyed; // TX-24.1: a data key-up too
         if let Some(m) = self.screen_mode() {
-            return if keyed && !matches!(m, Mode::Hf | Mode::Xb | Mode::Sat | Mode::Rad950 | Mode::Rtcw | Mode::Rfi) { Mode::Off } else { m };
+            return if keyed && !matches!(m, Mode::Hf | Mode::Xb | Mode::Sat | Mode::Rad950) { Mode::Off } else { m };
         }
         if keyed || self.low_power() {
             return Mode::Off; // TX-24: the broadcast stops before the key-up and starts again after; PWR-24.4
@@ -454,8 +448,6 @@ impl App {
                 }
             }
             Mode::Rad950 => self.rad950_start(),
-            Mode::Rtcw => self.rtcw_start(),
-            Mode::Rfi => self.rfi_start(),
             Mode::Acars => {
                 // ACARS-3.2: one of your own isn't known until the store is read (the next turn); it goes then
                 let f = self.acars_freq();
@@ -498,8 +490,6 @@ impl App {
                 }
             }
             Mode::Rad950 => self.rad950_stop(),
-            Mode::Rtcw => self.rtcw_stop(),
-            Mode::Rfi => self.rfi_stop(),
             Mode::Acars => {
                 self.radio.acars_sent = 0;
                 self.radio.acars_scan = None; // ACARS-12: a scan ends with the screen
