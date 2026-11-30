@@ -24,7 +24,6 @@ union DecoderInner {
     rad950: ManuallyDrop<Rad950>,
     rad950_60: ManuallyDrop<Rad950_60>,
     wwv: ManuallyDrop<WwvReceiver>,
-    sstv: ManuallyDrop<usstv::Decoder>,
     acars: ManuallyDrop<crate::acarsrx::Demod>,
 }
 
@@ -61,21 +60,6 @@ pub enum Found<'a> {
     Acars(&'a [u8]),
 }
 
-/// The SSTV decoder's lines, to the slot's caller.
-struct SstvOut<'f, F: FnMut(Found)>(&'f mut F);
-
-impl<F: FnMut(Found)> usstv::Sink for SstvOut<'_, F> {
-    fn start(&mut self, mode: &'static usstv::Mode) {
-        (self.0)(Found::SstvStart(mode.vis));
-    }
-    fn line(&mut self, y: u16, px: &[u16; usstv::mode::WIDTH]) {
-        (self.0)(Found::SstvLine(y, px));
-    }
-    fn end(&mut self, complete: bool) {
-        (self.0)(Found::SstvEnd(complete));
-    }
-}
-
 impl Decoder {
     pub const fn off() -> Self {
         Self { kind: DecoderKind::Off, inner: DecoderInner { off: () } }
@@ -110,11 +94,6 @@ impl Decoder {
     }
 
     #[inline(never)]
-    unsafe fn init_sstv(dst: *mut ManuallyDrop<usstv::Decoder>) {
-        dst.write(ManuallyDrop::new(usstv::Decoder::new(RATE_HZ)));
-    }
-
-    #[inline(never)]
     unsafe fn init_acars(dst: *mut ManuallyDrop<crate::acarsrx::Demod>) {
         dst.write(ManuallyDrop::new(crate::acarsrx::Demod::new(RATE_HZ)));
     }
@@ -124,7 +103,7 @@ impl Decoder {
     pub fn switch(&mut self, kind: DecoderKind) {
         self.kind = DecoderKind::Off;
         match kind {
-            DecoderKind::Off => {}
+            DecoderKind::Off | DecoderKind::Sstv => {}
             DecoderKind::Afsk => {
                 unsafe {
                     Self::init_afsk(core::ptr::addr_of_mut!(self.inner.afsk));
@@ -154,12 +133,6 @@ impl Decoder {
                     core::ptr::addr_of_mut!(self.inner.wwv).write(ManuallyDrop::new(WwvReceiver::new()));
                 }
                 self.kind = DecoderKind::Wwv;
-            }
-            DecoderKind::Sstv => {
-                unsafe {
-                    Self::init_sstv(core::ptr::addr_of_mut!(self.inner.sstv));
-                }
-                self.kind = DecoderKind::Sstv;
             }
             DecoderKind::Acars => {
                 unsafe {
@@ -276,17 +249,8 @@ impl Decoder {
         self.switch(target);
     }
 
-    /// SSTV-2.5: a mode started by hand (its VIS code; 0 stops the picture being received).
-    pub fn sstv_force(&mut self, vis: u8, mut found: impl FnMut(Found)) {
-        if self.kind == DecoderKind::Sstv {
-            let d = unsafe { &mut *self.inner.sstv };
-            let mut out = SstvOut(&mut found);
-            match usstv::Mode::by_vis(vis) {
-                Some(m) => d.force(m, &mut out),
-                None => d.stop(&mut out),
-            }
-        }
-    }
+    /// SSTV-2.5: disabled on sol950 build.
+    pub fn sstv_force(&mut self, _vis: u8, _found: impl FnMut(Found)) {}
 
     /// The AFSK demodulator's carrier detect: 1200-baud data heard now (APRS-56.4); false for the others.
     pub fn busy(&self) -> bool {
@@ -297,7 +261,7 @@ impl Decoder {
     #[inline]
     pub fn push(&mut self, block: &[i16], mut found: impl FnMut(Found)) {
         match self.kind {
-            DecoderKind::Off => {}
+            DecoderKind::Off | DecoderKind::Sstv => {}
             DecoderKind::Afsk => push_afsk(unsafe { &mut *self.inner.afsk }, block, &mut found),
             DecoderKind::Dsc => push_dsc(unsafe { &mut *self.inner.dsc }, block, &mut found),
             DecoderKind::Rad950 => unsafe { (*self.inner.rad950).push_samples(block) },
@@ -308,7 +272,6 @@ impl Decoder {
                     found(Found::Wwv(st));
                 }
             }
-            DecoderKind::Sstv => push_sstv(unsafe { &mut *self.inner.sstv }, block, &mut found),
             DecoderKind::Acars => push_acars(unsafe { &mut *self.inner.acars }, block, &mut found),
         }
     }
@@ -331,11 +294,6 @@ fn push_afsk<F: FnMut(Found)>(d: &mut Afsk, block: &[i16], found: &mut F) {
 #[inline(never)]
 fn push_dsc<F: FnMut(Found)>(d: &mut Dsc, block: &[i16], found: &mut F) {
     block.iter().for_each(|&x| d.push(x, |c| found(Found::Call(c))));
-}
-
-#[inline(never)]
-fn push_sstv<F: FnMut(Found)>(d: &mut usstv::Decoder, block: &[i16], found: &mut F) {
-    d.feed(block, &mut SstvOut(found));
 }
 
 #[inline(never)]

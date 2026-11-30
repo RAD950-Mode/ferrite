@@ -671,7 +671,6 @@ async fn ui_loop(lcd: &mut Screen, boot: BootOut) {
     let aprs = init_aprs();
     // SAME and the pager decoder (roadmap 6b).
     let decode = init_decode();
-    let mut sstv = super::sstv::Sstv::new();
     let mut acars = super::acars::Acars::new();
     // MODE-6: the command taken from the App that the Radio task's channel had no room for; it goes first.
     let mut held: Option<RadioCmd> = None;
@@ -1072,10 +1071,6 @@ async fn ui_loop(lcd: &mut Screen, boot: BootOut) {
             }
             if house || !super::dsp::PAGES.is_empty() {
                 decode.poll(&mut app, store, &live);
-            }
-            // SSTV (chapter 27a): every turn while its screen is open or a picture goes out
-            if house || sstv.due(&app) {
-                sstv.poll(&mut app, store, &live, now_ms());
             }
             // ACARS-11: every turn while it decodes, or a frame waits
             if house || acars.due(&app, &live) {
@@ -1908,7 +1903,6 @@ async fn rad950_flash_step(
             }
         }
     }
-
 }
 
 #[inline(never)]
