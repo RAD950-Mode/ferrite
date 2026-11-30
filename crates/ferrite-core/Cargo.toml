@@ -17,6 +17,7 @@ uafsk.workspace = true
 upocsag.workspace = true
 udsc.workspace = true
 udsp.workspace = true
+uacars.workspace = true
 urad950.workspace = true
 urtcw.workspace = true
 

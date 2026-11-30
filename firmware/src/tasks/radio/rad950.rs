@@ -148,12 +148,12 @@ impl Radio {
     /// Transmit the staged `chan::RAD950_TX` tones (`freq`, `power`) via direct BK4829 PLL stepping.
     pub(super) async fn rad950_tx(&mut self, freq: Freq10, power: u8) {
         let Some(tones) = crate::chan::RAD950_TX.try_take() else {
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(1);
             crate::chan::TERM_WAKE.signal(());
             return;
         };
         let Some(run) = self.rad950 else {
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(2);
             crate::chan::TERM_WAKE.signal(());
             return;
         };
@@ -163,14 +163,14 @@ impl Radio {
         }
         let Some((plan_f, region, extend, _)) = self.tx.plan.take() else {
             self.refuse(RAD950_SLOT, Refusal::Locked);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(3);
             crate::chan::TERM_WAKE.signal(());
             return;
         };
         let f = if plan_f != 0 { plan_f } else { freq };
         if !self.ptt_seen_released() {
             self.refuse(RAD950_SLOT, Refusal::PttAtBoot);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(4);
             crate::chan::TERM_WAKE.signal(());
             return;
         }
@@ -178,23 +178,26 @@ impl Radio {
         let n = Sel::tx(f).chip();
         if !self.has(n) {
             self.refuse(RAD950_SLOT, Refusal::Locked);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(5);
             crate::chan::TERM_WAKE.signal(());
             return;
         }
         let Some(pa) = self.tx.cal.and_then(|c| c.dac(f, power)) else {
             self.refuse(RAD950_SLOT, Refusal::NotCalibrated);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(6);
             crate::chan::TERM_WAKE.signal(());
             return;
         };
+        // Nominal +400 ms TX burst start (centered at `start_sym = 5` in `urad950`'s `1..=9` window,
+        // matching PC `rad950-app` and keeping `OtaSlotSync` symmetric with 0 ms bias between RT-950 Pros).
+        Timer::after_millis(300).await;
         // Mute SI4732 and swing the RF path from `Rx::Si` to `Rx::Bk(Sel::HfRx)` (energizing the band relay).
         let _ = self.si.mute(true, &mut BusyDelay);
         let mut st = Steps::default();
         if self.path.rx(Rx::Bk(Sel::HfRx), Cause::HfReceiver, now, &mut st).is_err() {
             let _ = self.si.mute(false, &mut BusyDelay);
             self.refuse(RAD950_SLOT, Refusal::Locked);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(7);
             crate::chan::TERM_WAKE.signal(());
             return;
         }
@@ -221,7 +224,7 @@ impl Radio {
         if let Err(why) = self.tx.seq.check(&req, &self.path, now_ms() as u32) {
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, why);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(100 + why as u8);
             crate::chan::TERM_WAKE.signal(());
             return;
         }
@@ -252,7 +255,7 @@ impl Radio {
             self.unkeyed();
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, why);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(200 + why as u8);
             crate::chan::TERM_WAKE.signal(());
             return;
         }
@@ -264,7 +267,7 @@ impl Radio {
             self.unkeyed();
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, Refusal::Locked);
-            crate::chan::RAD950_TX_DONE.signal(false);
+            crate::chan::RAD950_TX_DONE.signal(8);
             crate::chan::TERM_WAKE.signal(());
             return;
         }
@@ -291,10 +294,12 @@ impl Radio {
         if let Some(r) = self.rad950.as_mut() {
             r.tx_active = false;
         }
+        // Signal TX completion immediately upon unkey (at ~9.3 s) before `rad950_restore_rx()` so the UI
+        // always confirms `pending_tx` before the next `:00.00` slot rollover wipes `Engine::pending_tx`.
+        crate::chan::RAD950_TX_DONE.signal(if completed { 0 } else { 99 });
+        crate::chan::TERM_WAKE.signal(());
         self.rad950_restore_rx().await;
         self.rad950_poll();
-        crate::chan::RAD950_TX_DONE.signal(completed);
-        crate::chan::TERM_WAKE.signal(());
         log(if completed { b"rad950 tx done" } else { b"rad950 tx aborted" }, 0);
     }
 

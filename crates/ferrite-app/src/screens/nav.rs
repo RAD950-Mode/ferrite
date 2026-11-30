@@ -112,6 +112,10 @@ pub enum Dest {
     Rad950,
     /// RTCW ("Radtel CW") HF CW transceiver mode (MENU 0 3 8).
     Rtcw,
+    /// VHF ACARS flight tracker mode (MENU 0 3 9).
+    Acars,
+    /// HF/VHF RFI Hunter mode (MENU 0 3 10).
+    RfiHunter,
     /// B15: frequency counter (MENU 0 3 2).
     Counter,
     /// B17: an alert (SAME, DSC distress).
@@ -232,6 +236,8 @@ impl Dest {
             Satellites => ("Satellites", "28a", "B22"),
             Rad950 => ("RAD950", "20b", "B25"),
             Rtcw => ("RTCW", "20c", "B26"),
+            Acars => ("ACARS", "20d", "B27"),
+            RfiHunter => ("RFI hunter", "20e", "B28"),
             Counter => ("Frequency counter", "22", "B15"),
             Alert => ("Alert", "23", "B17"),
             Crossband => ("Crossband repeater", "19", "B18"),
@@ -324,7 +330,7 @@ pub const ALL: [Dest; 69] = {
 
 /// MENU 0 paths that open a screen or a third-level list (manual Appendix A). Every other path
 /// is a plain value, edited in its group's list.
-pub const MENU0: [(&[u8], Dest); 56] = [
+pub const MENU0: [(&[u8], Dest); 58] = [
     (&[1, 6], Dest::Sub(1, 6)),
     (&[1, 4], Dest::RangePresets),
     (&[1, 5], Dest::SkipList),
@@ -341,6 +347,8 @@ pub const MENU0: [(&[u8], Dest); 56] = [
     (&[3, 6], Dest::Satellites), // SAT-1
     (&[3, 7], Dest::Rad950),
     (&[3, 8], Dest::Rtcw),
+    (&[3, 9], Dest::Acars),
+    (&[3, 10], Dest::RfiHunter),
     (&[4, 1], Dest::EventLog),
     (&[4, 2], Dest::Sub(4, 2)),
     (&[4, 5], Dest::Sub(4, 5)),
@@ -476,6 +484,8 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
         Dest::Satellites => sat::open(app),
         Dest::Rad950 => rad950::open(app),
         Dest::Rtcw => rtcw::open(app),
+        Dest::Acars => acars::open(app),
+        Dest::RfiHunter => rfi::open(app),
         Dest::Alert => Screen::Alert(super::alert::Alert { silenced: false }),
         // Every destination has its own screen now; a new one shows the placeholder until it is built.
         #[allow(unreachable_patterns)]

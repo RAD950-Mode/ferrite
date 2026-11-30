@@ -453,8 +453,14 @@ fn feed(slot: &mut Decoder, x: &[i16], level: u16, heard: &mut bool, since_cap: 
         Found::Cw { ch, meter } => {
             crate::chan::RTCW_METER.signal(meter);
             if let Some(c) = ch {
-                let _ = crate::chan::RTCW_RX_CHAR.try_send(c);
+                let _ = crate::chan::RTCW_RX_CHAR.try_send((0xFF, c));
             }
+        }
+        Found::CwSkim { bin, ch } => {
+            let _ = crate::chan::RTCW_RX_CHAR.try_send((bin, ch));
+        }
+        Found::Acars(msg) => {
+            let _ = crate::chan::ACARS_RX.try_send(*msg);
         }
     });
     let at = since_cap.map(|s| s * 1_000 / ferrite_core::decoders::RATE_HZ);

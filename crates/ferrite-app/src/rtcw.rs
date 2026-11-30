@@ -93,24 +93,18 @@ impl CwNr {
     }
 }
 
-/// What the top rotary encoder adjusts on the RTCW screen (cycled by Key `0`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum KnobMode {
-    Freq = 0,
-    Step = 1,
-    Wpm = 2,
-}
-
-impl KnobMode {
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Freq => Self::Step,
-            Self::Step => Self::Wpm,
-            Self::Wpm => Self::Freq,
-        }
-    }
-}
+/// Short display tags for each selectable CW memory preset (`1..=9`, `3` presets per key).
+pub const MEM_TAGS: [[&[u8]; 3]; 9] = [
+    [b"CQ",   b"POTA",  b"TEST"],
+    [b"5NN",  b"5NN+G", b"R5NN"],
+    [b"TU73", b"TU+C",  b"RR73"],
+    [b"MY",   b"DE",    b"MY/P"],
+    [b"$C",   b"C+DE",  b"C5NN"],
+    [b"AGN?", b"CALL?", b"NR?"],
+    [b"?",    b"QRL?",  b"PSE"],
+    [b"QTH",  b"RIG",   b"WX"],
+    [b"73",   b"73GL",  b"B4"],
+];
 
 /// Selectable CW memory templates for keys `1..=9` (`3` presets per key).
 /// Tokens: `$M` = `<MYCALL>`, `$C` = `<CALLER>`, `$G` = `<GRID>`.
@@ -144,8 +138,15 @@ pub struct RtcwHost {
     pub agc: CwAgc,
     /// SI4732 hardware SNR-based Noise Reduction (`OFF`, `LOW`, `MED`, `HIGH`).
     pub nr: CwNr,
-    /// Active top-knob function (toggled by Key `0`).
-    pub knob_mode: KnobMode,
+    /// Keypad layer toggled by `V/M`: `false` = FUNC (1:Band 2:AGC 3:WPM 4:NR 5:Pitch 6:Pwr), `true` = CW Memories (`1..=9`).
+    pub mem_keypad: bool,
+    /// Optional Kenwood TS-480 (`ID020;`) ASCII CAT interface on the USB programming cable (for N1MM+, Hamlib, etc.).
+    pub usb_cat: bool,
+    /// When true, show the 24-bin waterfall-aligned CW Skimmer below the panafall (`7` in FUNC mode toggles).
+    pub skim_on: bool,
+    /// 3 newest decoded CW characters per `125 Hz` panafall bin (`[0]` = newest, directly under waterfall).
+    pub skim: [[u8; 3]; RTCW_WF_BINS],
+    pub skim_seq: u32,
     /// TX power index: `0` = Low (1 W), `1` = Mid (2.5 W), `2` = High (5 W).
     pub tx_power: u8,
     /// Selected preset index (`0..=2`) for each of the 9 memory keys (`1..=9`).
@@ -172,6 +173,10 @@ pub struct RtcwHost {
     /// Live paddle state from hardware K1 jack (`PE6` / `PC11`) or serial paddle.
     pub ext_dit: bool,
     pub ext_dah: bool,
+    /// Live paddle state from wireless Bluetooth touch paddle (`0xE0..=0xE3` over BT513 `0xFFE1`), with 1.5 s deadman timeout.
+    pub bt_dit: bool,
+    pub bt_dah: bool,
+    pub bt_at_ms: u32,
     /// Current semi-break-in TX hold state sent to the Radio task.
     pub tx_hold: bool,
     /// Current RF carrier key-down state (for UI indicator).
@@ -183,13 +188,13 @@ pub struct RtcwHost {
 impl RtcwHost {
     pub const fn new() -> Self {
         Self {
-            vfo: CwVfo::new(0), // 17m (18.086 MHz QRP CW)
+            vfo: CwVfo::new(6), // 17m (18.086 MHz QRP CW, TX-capable)
             keyer: IambicKeyer::new(KeyerConfig {
                 mode: KeyerMode::IambicB,
                 wpm: 18,
                 weight_pct: 50,
                 reverse_paddles: false,
-                break_in_hang_ms: 400,
+                break_in_hang_ms: 200,
                 practice: false,
             }),
             paddle_src: PaddleSource::Auto,
@@ -200,7 +205,11 @@ impl RtcwHost {
             shift_hz: 0,
             agc: CwAgc::Fast,
             nr: CwNr::Off,
-            knob_mode: KnobMode::Freq,
+            mem_keypad: false,
+            usb_cat: false,
+            skim_on: true,
+            skim: [[0; 3]; RTCW_WF_BINS],
+            skim_seq: 0,
             tx_power: 1,
             mem_preset: [0; 9],
             meter: CwMeter {
@@ -223,6 +232,9 @@ impl RtcwHost {
             btn_dah: false,
             ext_dit: false,
             ext_dah: false,
+            bt_dit: false,
+            bt_dah: false,
+            bt_at_ms: 0,
             tx_hold: false,
             rf_key_down: false,
             sidetone_on: false,
@@ -253,6 +265,19 @@ impl RtcwHost {
         let slot = (digit.saturating_sub(1) as usize).min(8);
         let p = (self.mem_preset[slot] as usize).min(2);
         MEM_PRESETS[slot][p]
+    }
+
+    /// Return the short legend tag for memory key `digit` (`1..=9`).
+    pub fn memory_tag(&self, digit: u8) -> &'static [u8] {
+        let slot = (digit.saturating_sub(1) as usize).min(8);
+        let p = (self.mem_preset[slot] as usize).min(2);
+        MEM_TAGS[slot][p]
+    }
+
+    /// Cycle VFO tuning step (`10 -> 50 -> 100 -> 500 -> 1000 Hz -> 10 Hz`).
+    pub fn cycle_vfo_step(&mut self) {
+        let n = ferrite_core::urtcw::TUNE_STEPS_HZ.len();
+        self.vfo.step_idx = ((self.vfo.step_idx as usize + 1) % n) as u8;
     }
 
     /// Pack `(bw_idx, agc, nr, on)` into `RadioCmd::RtcwRx.bw_on` (`1..=72`).
@@ -302,6 +327,27 @@ impl RtcwHost {
             let hi = (lo + bw).min(3000);
             f >= lo && f <= hi
         }
+    }
+
+    /// Push a decoded CW Skimmer character for panafall `bin` (`0..24`, 125 Hz/bin).
+    pub fn push_skim_char(&mut self, bin: u8, ch: u8) {
+        let b = bin as usize;
+        if b >= RTCW_WF_BINS || ch < 0x20 || ch > 0x7E {
+            return;
+        }
+        // Collapse repeated spaces in the same column
+        if ch == b' ' && (self.skim[b][0] == 0 || self.skim[b][0] == b' ') {
+            return;
+        }
+        self.skim[b][2] = self.skim[b][1];
+        self.skim[b][1] = self.skim[b][0];
+        self.skim[b][0] = ch;
+        self.skim_seq = self.skim_seq.wrapping_add(1);
+    }
+
+    pub fn clear_skim(&mut self) {
+        self.skim = [[0; 3]; RTCW_WF_BINS];
+        self.skim_seq = self.skim_seq.wrapping_add(1);
     }
 
     /// Push a decoded RX CW character into the rolling display buffer and auto-capture caller callsigns.
@@ -372,20 +418,24 @@ impl RtcwHost {
         }
     }
 
-    /// Combined active paddle input according to `paddle_src`.
+    /// Combined active paddle input according to `paddle_src` (always honors wireless BLE touch paddle in Auto/Serial).
     pub fn paddles(&self) -> PaddleInput {
         match self.paddle_src {
             PaddleSource::Auto => PaddleInput {
-                dit: self.btn_dit || self.ext_dit,
-                dah: self.btn_dah || self.ext_dah,
+                dit: self.btn_dit || self.ext_dit || self.bt_dit,
+                dah: self.btn_dah || self.ext_dah || self.bt_dah,
             },
             PaddleSource::SideButtons => PaddleInput {
                 dit: self.btn_dit,
                 dah: self.btn_dah,
             },
-            PaddleSource::K1Jack | PaddleSource::Serial => PaddleInput {
+            PaddleSource::K1Jack => PaddleInput {
                 dit: self.ext_dit,
                 dah: self.ext_dah,
+            },
+            PaddleSource::Serial => PaddleInput {
+                dit: self.ext_dit || self.bt_dit,
+                dah: self.ext_dah || self.bt_dah,
             },
         }
     }
@@ -469,6 +519,8 @@ impl App {
         self.rtcw.btn_dah = false;
         self.rtcw.ext_dit = false;
         self.rtcw.ext_dah = false;
+        self.rtcw.bt_dit = false;
+        self.rtcw.bt_dah = false;
         self.rtcw.tx_hold = false;
         self.rtcw.keyer.abort_macro();
         let dial = self.rtcw.rx_dial10();
@@ -484,6 +536,8 @@ impl App {
         self.rtcw.btn_dah = false;
         self.rtcw.ext_dit = false;
         self.rtcw.ext_dah = false;
+        self.rtcw.bt_dit = false;
+        self.rtcw.bt_dah = false;
         if self.rtcw.tx_hold {
             self.rtcw.tx_hold = false;
             self.out.push(RadioCmd::RtcwTx { freq: 0, power: 0, on: false });
@@ -503,6 +557,9 @@ impl App {
 
     /// Latch or release semi-break-in CW TX through the ordered `app.out` command queue.
     pub fn rtcw_set_tx_hold(&mut self, on: bool) {
+        if on && !self.rtcw.vfo.band().tx_ok {
+            return; // RX-only HF band (160m..20m): never key BK4829 out of calibrated TX bands
+        }
         if on == self.rtcw.tx_hold {
             return;
         }
@@ -525,14 +582,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn knob_mode_cycles_all_three_targets() {
-        let mut m = KnobMode::Freq;
-        m = m.next();
-        assert_eq!(m, KnobMode::Step);
-        m = m.next();
-        assert_eq!(m, KnobMode::Wpm);
-        m = m.next();
-        assert_eq!(m, KnobMode::Freq);
+    fn vfo_step_cycles_cleanly() {
+        let mut h = RtcwHost::new();
+        let start = h.vfo.step_hz();
+        for _ in 0..ferrite_core::urtcw::TUNE_STEPS_HZ.len() {
+            h.cycle_vfo_step();
+        }
+        assert_eq!(h.vfo.step_hz(), start);
     }
 
     #[test]

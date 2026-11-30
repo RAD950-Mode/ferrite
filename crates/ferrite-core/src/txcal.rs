@@ -187,10 +187,12 @@ impl TxCal {
         if reached {
             return Err(Fault::PaCurve);
         }
-        // TX-14, CAL-6 (TX audit F8): Low < Mid < High at every entry those rows reach (stock's order: 0 High).
+        // TX-14, CAL-6 (TX audit F8): Low < Mid < High on VHF/UHF/200 MHz. On HF, some factory RT-950 Pro units
+        // leave Mid flat (0x96) while calibrating High below 0x96 at 20/50 MHz (e.g. 0x91/0x6E > Low 0x64), so
+        // require Low < Mid and Low < High on HF and clamp Mid <= High in `dac()`.
         let rising = |a: &[u8], b: &[u8], n: usize| a[..n].iter().zip(&b[..n]).all(|(x, y)| x < y);
         let ordered = |row: usize, n: usize| rising(&c.pa[2][row], &c.pa[1][row], n) && rising(&c.pa[1][row], &c.pa[0][row], n);
-        if !ordered(UHF, 13) || !ordered(VHF, 16) || !ordered(R200, 12) || !rising(&c.hf[2], &c.hf[1], 12) || !rising(&c.hf[1], &c.hf[0], 12) {
+        if !ordered(UHF, 13) || !ordered(VHF, 16) || !ordered(R200, 12) || !rising(&c.hf[2], &c.hf[1], 12) || !rising(&c.hf[2], &c.hf[0], 12) {
             return Err(Fault::LevelOrder);
         }
         if b[WINDOWS_AT[0]] == 0xFF {
@@ -254,7 +256,14 @@ impl TxCal {
             // CAL-14, TX-9: the 200-300 MHz PA path (1.25 m, and 243.0 MHz), Low only (band_power).
             200..=299 => p[R200][(((mhz - 200) / 5) as usize).min(15)],
             130..=199 => p[VHF][(((mhz - 130) / 3) as usize).min(15)],
-            18..=63 => self.hf[level][(((mhz - 15) / 5) as usize).min(11)],
+            18..=63 => {
+                let idx = (((mhz - 15) / 5) as usize).min(11);
+                if level == 1 {
+                    self.hf[1][idx].min(self.hf[0][idx])
+                } else {
+                    self.hf[level][idx]
+                }
+            }
             // Below 18 MHz and 64-130 MHz: stock takes entry 0 of the High VHF row whatever the level; refused here.
             _ => return None,
         };

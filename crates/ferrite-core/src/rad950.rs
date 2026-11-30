@@ -247,6 +247,7 @@ impl Engine {
             return false;
         }
         self.cfg.mode = OpMode::Pounce;
+        p.tries = 0;
         if p.owed_reply != Some(true) {
             p.owed_reply = Some(p.rx_r0_at.is_some());
         }
@@ -585,11 +586,13 @@ impl Engine {
             }
         }
         // Explicit `SAFE-22` rolling 60-second (`6` slots) check: at most `MAX_TX_PER_MIN` (3) TXs.
+        // Guard `t <= slot` so switching between 10 s slots (`utc/10`) and 60 s minutes (`utc/60`)
+        // never underflows `saturating_sub` to `0` and permanently locks out TX.
         let recent = self
             .tx_slots
             .iter()
             .flatten()
-            .filter(|&&t| slot.saturating_sub(t) < ROLLING_MIN_SLOTS)
+            .filter(|&&t| t <= slot && slot - t < ROLLING_MIN_SLOTS)
             .count();
         recent < MAX_TX_PER_MIN
     }

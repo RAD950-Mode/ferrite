@@ -46,7 +46,10 @@ pub mod sat;
 pub mod rad950_chat;
 pub mod rad950_rdv;
 pub mod rad950;
+pub mod cat;
 pub mod rtcw;
+pub mod acars;
+pub mod rfi;
 pub mod world_map;
 pub mod screens;
 pub mod slotctl;
@@ -452,6 +455,10 @@ pub struct App {
     rad950d: Option<&'static mut rad950::Rad950Host>,
     /// RTCW ("Radtel CW") runtime state (VFO, iambic keyer, RX/TX buffers, paddle state).
     pub rtcw: rtcw::RtcwHost,
+    /// VHF ACARS (ARINC 618) flight tracker runtime state (platform-owned static host, 0 B stack).
+    pub(crate) acarsd: Option<&'static mut acars::AcarsHost>,
+    /// HF/VHF RFI Hunter runtime state (platform-owned static host, 0 B stack).
+    pub(crate) rfid: Option<&'static mut rfi::RfiHost>,
 }
 
 /// Screens remembered for BACK: menu, group, item and one more.
@@ -555,6 +562,8 @@ impl App {
             sat: sat::SatUi::new(),
             rad950d: None,
             rtcw: rtcw::RtcwHost::new(),
+            acarsd: None,
+            rfid: None,
         };
         app.region_steps(); // VFO-18: the region's step on 2 m and 1.25 m (saved slots bring their own)
         for s in 0..SLOTS as u8 {

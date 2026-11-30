@@ -92,6 +92,7 @@ mod hf;
 mod sat;
 mod rad950;
 mod rtcw;
+mod acars;
 mod beep;
 mod counter;
 mod scope;
@@ -311,6 +312,8 @@ struct Radio {
     rad950: Option<rad950::Rad950Run>,
     /// RTCW ("Radtel CW") mode, while the RTCW screen is open.
     rtcw: Option<rtcw::RtcwRun>,
+    /// VHF ACARS receive mode, while the ACARS screen is open.
+    acars: Option<acars::AcarsRun>,
     /// HF-31, BCR-18: an SI4732 seek running (HF mode's or FM broadcast's), polled by the tick (MODE-7: no command
     /// waits for it).
     seek: Option<SiSeek>,
@@ -820,6 +823,7 @@ pub async fn task() {
         sat: None,
         rad950: None,
         rtcw: None,
+        acars: None,
         seek: None,
         counter: None,
         tsearch: None,

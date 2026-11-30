@@ -10,9 +10,9 @@ use ferrite_core::rad950::urad950::frame::encode_grid4;
 use ferrite_core::rad950::urad950::{Callsign, Decoded, Frame, SoftCandidate, GRID_UNKNOWN};
 use ferrite_core::rad950::{Config, CoopRxReport, Engine, OpMode, QsoRecord, SlotPlan};
 
-/// Nominal HF USB dial windows for RAD950 (10 m, 12 m, 15 m, and 17 m; FT8-adjacent +4 kHz windows).
+/// Nominal HF USB dial windows for RAD950 (10m, 12m, 15m, 17m TX+RX; 20m & 40m RX-only on RT-950 Pro).
 /// Index `0` stays `28.078 MHz` so existing `RAD950_CFG` flash records remain backward-compatible.
-pub const RAD950_DIALS: [Freq10; 10] = [
+pub const RAD950_DIALS: [Freq10; 12] = [
     2_807_800, // 10m: 28.078 MHz (+4 kHz above FT8 28.074)
     2_808_200, // 10m: 28.082 MHz
     2_812_000, // 10m: 28.120 MHz
@@ -23,11 +23,22 @@ pub const RAD950_DIALS: [Freq10; 10] = [
     2_108_200, // 15m: 21.082 MHz
     1_810_400, // 17m: 18.104 MHz (+4 kHz above FT8 18.100)
     1_810_800, // 17m: 18.108 MHz
+    1_408_400, // 20m: 14.084 MHz (RX-only on RT-950 Pro)
+      708_400, // 40m:  7.084 MHz (RX-only on RT-950 Pro)
 ];
 
-/// Short amateur band label for a RAD950 HF dial frequency (`17m`, `15m`, `12m`, or `10m`).
+/// True if the RT-950 Pro hardware is permitted to transmit on this dial (17m–10m only; 20m/40m are RX-only).
+pub const fn is_tx_allowed_dial(dial: Freq10) -> bool {
+    dial >= 1_800_000
+}
+
+/// Short amateur band label for a RAD950 HF dial frequency (`40m`, `20m`, `17m`, `15m`, `12m`, or `10m`).
 pub fn band_label(dial: Freq10) -> &'static str {
-    if dial < 2_000_000 {
+    if dial < 1_000_000 {
+        "40m"
+    } else if dial < 1_600_000 {
+        "20m"
+    } else if dial < 2_000_000 {
         "17m"
     } else if dial < 2_300_000 {
         "15m"
@@ -549,7 +560,7 @@ impl Rad950Store for MemRad950Store {
     fn save_contact(&mut self, c: &SavedContact) -> SaveOutcome {
         for i in (0..self.len as usize).rev() {
             let e = self.rows[i];
-            if e.peer_id == c.peer_id && c.slot.abs_diff(e.slot) < 30 {
+            if e.peer_id == c.peer_id && e.dial_hz10 == c.dial_hz10 && c.slot.abs_diff(e.slot) < 30 {
                 return SaveOutcome::Duplicate;
             }
         }
@@ -597,6 +608,12 @@ pub struct Rad950Profile {
     pub hext_ppm_x10: i16,
     /// True once `hext_ppm_x10` has been measured against GPS.
     pub hext_cal_valid: bool,
+    /// BK4829 TX crystal trim in ppm (`-80..=+80`, positive shifts TX frequency higher).
+    pub tx_ppm: i8,
+    /// SI4732 RX crystal trim in ppm (`-80..=+80`, scaled to Hz by dial frequency and added to `rx_corr_hz`).
+    pub rx_ppm: i8,
+    /// True once frequency calibration has been saved (WWV/CHU carrier cal or manual trim).
+    pub freq_cal_done: bool,
 }
 
 impl Default for Rad950Profile {
@@ -624,11 +641,39 @@ impl Rad950Profile {
             alert_tones: true,
             hext_ppm_x10: 0,
             hext_cal_valid: false,
+            tx_ppm: 0,
+            rx_ppm: 0,
+            freq_cal_done: false,
         }
     }
 
     pub const fn dial(&self) -> Freq10 {
         RAD950_DIALS[self.dial_idx as usize % RAD950_DIALS.len()]
+    }
+
+    /// Effective SI4732 BFO correction in Hz at `dial` (`rx_corr_hz + dial_hz * rx_ppm / 1e6`).
+    pub const fn effective_rx_corr_hz(&self, dial: Freq10) -> i16 {
+        let ppm_hz = ((dial as i64) * 10 * (self.rx_ppm as i64)) / 1_000_000;
+        let sum = self.rx_corr_hz as i64 + ppm_hz;
+        if sum > 15_000 {
+            15_000
+        } else if sum < -15_000 {
+            -15_000
+        } else {
+            sum as i16
+        }
+    }
+
+    /// Apply `tx_ppm` crystal trim to a BK4829 TX frequency (`Freq10` = 10 Hz units).
+    pub const fn apply_tx_ppm(&self, rf_freq: Freq10) -> Freq10 {
+        if self.tx_ppm == 0 {
+            return rf_freq;
+        }
+        let num = (rf_freq as i64) * (self.tx_ppm as i64);
+        let round = if num >= 0 { 500_000 } else { -500_000 };
+        let delta = (num + round) / 1_000_000;
+        let out = rf_freq as i64 + delta;
+        if out < 0 { 0 } else { out as Freq10 }
     }
 
     pub fn set_base_call(&mut self, s: &[u8]) {
@@ -913,9 +958,10 @@ pub struct OtaSlotSync {
 impl OtaSlotSync {
     /// Synthetic non-zero epoch base (multiple of 10, clearly below Unix timestamps `> 1e9`).
     pub const SYNTH_EPOCH: u32 = 10_000;
-    /// Search slot period (`10.60 s` = full `9.55 s` RX capture + `+600 ms` phase step per slot).
-    pub const SEARCH_PERIOD_MS: u32 = 10_600;
-    /// Ticks per `10.60 s` search slot at 2 kHz.
+    /// Search slot period (`10.35 s` = full `9.55 s` RX capture + `+350 ms` phase step per slot,
+    /// i.e. `700 ms` per 2-slot CQ cycle so an unlocked receiver never straddles a 20 s CQ station).
+    pub const SEARCH_PERIOD_MS: u32 = 10_350;
+    /// Ticks per `10.35 s` search slot at 2 kHz.
     const SEARCH_PERIOD_TICKS: u32 = Self::SEARCH_PERIOD_MS * 2;
     /// Ticks per `10.00 s` locked slot at 2 kHz.
     const SLOT_TICKS: u32 = 20_000;
@@ -1050,6 +1096,8 @@ pub struct Rad950Host {
     pub tx_slot: u32,
     /// A live RAD950 TX burst is currently keyed on BK4829.
     pub tx_in_flight: bool,
+    /// Last `RAD950_TX_DONE` completion code (`0` = ok, non-zero = refusal/abort diagnostic).
+    pub last_tx_err: u8,
     /// Next frame staged by `Engine::on_slot_start` for the platform to hand to `RAD950_TX` + `RadioCmd::Rad950Tx`.
     pub pending_tx: Option<(Freq10, u8, Frame)>,
     /// Immediate 110-symbol tone burst staged over the USB cable (`msg::RAD950_TX`) by `rad950-node --backend rt950`.
@@ -1103,6 +1151,10 @@ pub struct Rad950Host {
     pub rdv: crate::rad950_rdv::RdvState,
     /// Pending optional alert chime index into `tonegen::CHIMES` (`0` = none, `1` = new heard, `2` = new worked).
     pub pending_chime: u8,
+    /// True when RX audio tone is near passband edge or uncalibrated TX gets no replies.
+    pub freq_offset_warn: bool,
+    /// Consecutive TX bursts completed without a reply (reset on RX or QSO completion).
+    pub unacked_tx_count: u8,
 }
 
 impl Default for Rad950Host {
@@ -1152,6 +1204,7 @@ impl Rad950Host {
             finish_sent_slot: u32::MAX,
             tx_slot: u32::MAX,
             tx_in_flight: false,
+            last_tx_err: 0,
             pending_tx: None,
             pending_link_tx: None,
             finish_due: false,
@@ -1181,7 +1234,36 @@ impl Rad950Host {
             chat: crate::rad950_chat::ChatState::new(),
             rdv: crate::rad950_rdv::RdvState::new(),
             pending_chime: 0,
+            freq_offset_warn: false,
+            unacked_tx_count: 0,
         }
+    }
+
+    /// Compute and save `rx_ppm` from a locked WWV/CHU carrier measurement.
+    /// Returns the new `rx_ppm` on success, or `None` if the carrier is not yet locked.
+    pub fn apply_wwv_freq_cal(&mut self) -> Option<i8> {
+        let st = self.wwv_status?;
+        if !st.carrier_locked {
+            return None;
+        }
+        let presets = &ferrite_core::wwv::WWV_PRESETS;
+        let dial = presets[self.wwv_preset as usize % presets.len()].0;
+        // Carrier is dial + 1 kHz (e.g., 9999 kHz USB -> 10000 kHz carrier).
+        let carrier_khz = (dial / 100) as i64 + 1;
+        if carrier_khz <= 0 {
+            return None;
+        }
+        let applied_hz = self.profile.effective_rx_corr_hz(dial) as i64;
+        let needed_hz = applied_hz - st.carrier_err_hz as i64;
+        let round = if needed_hz >= 0 { carrier_khz / 2 } else { -(carrier_khz / 2) };
+        let ppm = ((needed_hz * 1000 + round) / carrier_khz).clamp(-80, 80) as i8;
+        self.profile.rx_ppm = ppm;
+        self.profile.rx_corr_hz = 0;
+        self.profile.freq_cal_done = true;
+        self.freq_offset_warn = false;
+        self.unacked_tx_count = 0;
+        self.profile_dirty = true;
+        Some(ppm)
     }
 
     pub fn utc_ready(&self) -> bool {
@@ -1352,11 +1434,9 @@ impl Rad950Host {
             }
             return;
         }
-        // Finish the RX slot decoder at `+9.55 s` (after the latest valid burst at `start_sym=9` ends at `+9.52 s`).
-        // On the 120 MHz M4, 8-track x 3-branch LDPC `finish_slot()` takes ~420 ms, so `Receiver::reset()` +
-        // `audio::capture_start()` land right at `+9.97..10.00 s` (aligned with the `0.00 s` UTC slot edge,
-        // centering `urad950`'s `start_sym = 1..=9` window around the `+400 ms` nominal burst start).
-        if sec_in_slot == 9 && ms_in_sec >= 550 && self.finish_sent_slot != slot {
+        // Finish the RX slot decoder at `+9.42 s` (nominal `+400 ms` burst ends at `+9.20 s`, giving `580 ms`
+        // for 8-track x 3-branch LDPC `finish_slot()` so decoded frames arrive before `begin_slot(slot + 1)`).
+        if sec_in_slot == 9 && ms_in_sec >= 420 && self.finish_sent_slot != slot {
             self.finish_sent_slot = slot;
             if !self.tx_in_flight {
                 self.queue_finish();
@@ -1512,13 +1592,28 @@ impl Rad950Host {
     }
 
     pub fn on_rx_frame(&mut self, d: Decoded) {
-        let slot = if self.last_slot == u32::MAX {
+        // If 8-track LDPC `finish_slot()` finishes a few ms after `:00.000`, `last_slot` has already rolled
+        // to `slot + 1`. Attribute the decoded frame to the frozen `finish_utc_slot / 10` so `p.last_seen_slot`
+        // keeps the true RX parity and `pick_peer_to_answer` never collides with the peer's TX slot.
+        let raw_slot = if self.last_slot == u32::MAX {
             0
-        } else if self.profile.mode60 {
-            self.last_slot / 6
+        } else if self.finish_utc_slot != 0
+            && self.utc_sec % 10 == 0
+            && self.utc_ms_in_sec > 0
+            && self.last_slot == (self.finish_utc_slot / 10).wrapping_add(1)
+        {
+            self.finish_utc_slot / 10
         } else {
             self.last_slot
         };
+        let slot = if self.profile.mode60 { raw_slot / 6 } else { raw_slot };
+        self.unacked_tx_count = 0;
+        if d.audio_hz < 550 || d.audio_hz > 2250 {
+            self.freq_offset_warn = true;
+            self.set_notice(b"Freq off? #->WWV Cal");
+        } else if d.audio_hz >= 700 && d.audio_hz <= 2100 {
+            self.freq_offset_warn = false;
+        }
         if self.chat.on_rx_frame(d.frame, slot) {
             return;
         }
@@ -1581,20 +1676,36 @@ impl Rad950Host {
             self.chat.on_tx_done(ok);
             return;
         }
-        let slot = if self.last_slot == u32::MAX {
+        let raw_slot = if self.tx_slot != u32::MAX {
+            self.tx_slot
+        } else if self.last_slot == u32::MAX {
             0
-        } else if self.profile.mode60 {
-            if self.last_slot % 6 != 4 {
-                // Only finalize the 60 s TX minute after the 5th repeated sub-burst (:40) completes.
-                return;
-            }
-            self.last_slot / 6
         } else {
             self.last_slot
         };
+        let slot = if self.profile.mode60 {
+            if raw_slot % 6 != 4 {
+                // Only finalize the 60 s TX minute after the 5th repeated sub-burst (:40) completes.
+                return;
+            }
+            raw_slot / 6
+        } else {
+            raw_slot
+        };
         if ok {
             if let Some(rec) = self.engine.confirm_tx_completed(slot) {
+                self.unacked_tx_count = 0;
                 self.persist_qso(rec);
+            } else {
+                self.unacked_tx_count = self.unacked_tx_count.saturating_add(1);
+                if self.unacked_tx_count >= 2
+                    && !self.profile.freq_cal_done
+                    && self.profile.rx_ppm == 0
+                    && self.profile.tx_ppm == 0
+                {
+                    self.freq_offset_warn = true;
+                    self.set_notice(b"No reply? #->WWV Cal");
+                }
             }
         } else {
             self.engine.on_tx_missed_deadline(slot);
@@ -1652,7 +1763,10 @@ impl App {
         let (dial, rx_corr_hz) = self
             .rad950d
             .as_ref()
-            .map_or((RAD950_DIALS[0], 0), |h| (h.profile.dial(), h.profile.rx_corr_hz));
+            .map_or((RAD950_DIALS[0], 0), |h| {
+                let d = h.profile.dial();
+                (d, h.profile.effective_rx_corr_hz(d))
+            });
         self.out.push(RadioCmd::Rad950Rx { dial, rx_corr_hz, on: true });
     }
 
@@ -1672,7 +1786,10 @@ impl App {
             let (dial, rx_corr_hz) = self
                 .rad950d
                 .as_ref()
-                .map_or((RAD950_DIALS[0], 0), |h| (h.active_dial(), h.profile.rx_corr_hz));
+                .map_or((RAD950_DIALS[0], 0), |h| {
+                    let d = h.active_dial();
+                    (d, h.profile.effective_rx_corr_hz(d))
+                });
             self.out.push(RadioCmd::Rad950Rx { dial, rx_corr_hz, on: true });
         }
     }
@@ -1680,9 +1797,12 @@ impl App {
     /// Take any pending TX burst staged for the current slot (`(rf_freq, power, frame)`).
     pub fn rad950_take_tx(&mut self) -> Option<(Freq10, u8, Frame)> {
         let h = self.rad950d.as_deref_mut()?;
-        let tx = h.pending_tx.take()?;
+        let (rf_freq, power, frame) = h.pending_tx.take()?;
+        if !is_tx_allowed_dial(rf_freq) {
+            return None;
+        }
         h.tx_in_flight = true;
-        Some(tx)
+        Some((h.profile.apply_tx_ppm(rf_freq), power, frame))
     }
 
     /// Take any pending TX burst (either immediate cable `msg::RAD950_TX` tones or slot-scheduled `Frame`)
@@ -1690,13 +1810,19 @@ impl App {
     pub fn rad950_take_tx_tones(&mut self) -> Option<(Freq10, u8, [u8; ferrite_core::rad950::urad950::N_SYMBOLS])> {
         let h = self.rad950d.as_deref_mut()?;
         if let Some((rf_freq, power, tones)) = h.pending_link_tx.take() {
+            if !is_tx_allowed_dial(rf_freq) {
+                return None;
+            }
             h.tx_in_flight = true;
             h.tx_tones = tones;
-            return Some((rf_freq, power, tones));
+            return Some((h.profile.apply_tx_ppm(rf_freq), power, tones));
         }
         let (rf_freq, power, frame) = h.pending_tx.take()?;
+        if !is_tx_allowed_dial(rf_freq) {
+            return None;
+        }
         h.tx_in_flight = true;
-        Some((rf_freq, power, ferrite_core::rad950::urad950::encode_tones(frame)))
+        Some((h.profile.apply_tx_ppm(rf_freq), power, ferrite_core::rad950::urad950::encode_tones(frame)))
     }
 
     /// Take the `DspCmd::Rad950Finish` trigger at the end of a 10 s RX slot, preserving the slot identity for
@@ -1732,6 +1858,13 @@ impl App {
     pub fn rad950_wwv_locked(&mut self) {
         self.screen = Screen::Rad950(crate::screens::rad950::Rad950Scr::OPERATE);
         self.show_toast(b"WWV/CHU Locked", b"UTC minute aligned", false);
+    }
+
+    /// Auto-open the RAD950 Chat screen when an incoming Chat Invite arrives on Operate/Active.
+    pub fn rad950_open_incoming_chat(&mut self) {
+        if matches!(self.screen, Screen::Rad950(s) if s.page <= 1) {
+            self.screen = Screen::Rad950(crate::screens::rad950::Rad950Scr::CHAT);
+        }
     }
 
     /// Maximum sleep duration (ms) for the UI task while RAD950 is active, so `DspCmd::Rad950Finish`
@@ -1954,5 +2087,63 @@ mod tests {
         assert!(unc1 <= MAX_TX_UNCERT_MS);
         // Should be ~140 ms earlier than unshifted slot edge
         assert!(ms1 < 1000);
+    }
+
+    #[test]
+    fn wwv_freq_cal_ppm_scaling_and_field_warnings() {
+        let mut h = make_host(b"KI4NIL", *b"EN61", 4); // 12m = 24.919 MHz
+        assert_eq!(h.profile.effective_rx_corr_hz(2_491_900), 0);
+        assert_eq!(h.profile.apply_tx_ppm(2_491_900), 2_491_900);
+
+        // Simulate WWV 10 MHz (preset 0, dial 9.999 MHz) with -52.7 ppm slow crystal -> carrier at 1527 Hz (+527 Hz).
+        h.wwv_preset = 0;
+        h.wwv_status = Some(ferrite_core::wwv::WwvStatus {
+            secs: 5,
+            tick_locked: false,
+            ratio_x10: 10,
+            minute_locked: false,
+            minute_age_ms: 0,
+            carrier_hz: 1527,
+            carrier_err_hz: 527,
+            carrier_locked: true,
+        });
+        let ppm = h.apply_wwv_freq_cal().expect("carrier locked -> should save cal");
+        assert_eq!(ppm, -53);
+        assert_eq!(h.profile.rx_ppm, -53);
+        assert_eq!(h.profile.rx_corr_hz, 0);
+        assert!(h.profile.freq_cal_done);
+        // On 12m (24.919 MHz), -53 ppm -> -1320 Hz RX BFO correction.
+        assert_eq!(h.profile.effective_rx_corr_hz(2_491_900), -1320);
+        // On 10m (28.078 MHz), -53 ppm -> -1488 Hz RX BFO correction.
+        assert_eq!(h.profile.effective_rx_corr_hz(2_807_800), -1488);
+
+        // TX trim: +45 ppm on 12m (24.919 MHz) -> +1120 Hz (+112 in Freq10).
+        h.profile.tx_ppm = 45;
+        assert_eq!(h.profile.apply_tx_ppm(2_491_900), 2_491_900 + 112);
+
+        // Field warning on out-of-band audio tone (> 2250 Hz) and uncalibrated unanswered TX.
+        let mut uncal = make_host(b"KI4NIL", *b"EN61", 4);
+        assert!(!uncal.freq_offset_warn);
+        uncal.on_rx_frame(Decoded {
+            frame: Frame::Cq {
+                sender: Callsign::encode(b"NQ6N").unwrap(),
+                grid4: 0,
+                tx_pwr: 0,
+                reserved: 0,
+            },
+            audio_hz: 2610,
+            snr_db: -4,
+            time_offset_ms: 0,
+        });
+        assert!(uncal.freq_offset_warn);
+        assert_eq!(uncal.notice_bytes(), b"Freq off? #->WWV Cal");
+
+        // Uncalibrated radio getting 2 unanswered TX bursts triggers "No reply? #->WWV Cal".
+        let mut uncal2 = make_host(b"KI4NIL", *b"EN61", 4);
+        uncal2.on_tx_done(true);
+        assert!(!uncal2.freq_offset_warn);
+        uncal2.on_tx_done(true);
+        assert!(uncal2.freq_offset_warn);
+        assert_eq!(uncal2.notice_bytes(), b"No reply? #->WWV Cal");
     }
 }

@@ -12,6 +12,7 @@ use urad950::Receiver as Rad950;
 use urad950::CompactReceiver60 as Rad950_60;
 use crate::wwv::{WwvReceiver, WwvStatus};
 use urtcw::{CwDecoder, CwMeter};
+pub use uacars;
 
 /// Audio rate the DSP task feeds the decoders.
 pub const RATE_HZ: u32 = 24_000;
@@ -26,7 +27,38 @@ const CW_SPEC_COEFF_Q14: [i32; 24] = [
    -18205,-21605,-24636,-27246,-29389,-31029,-32138,-32698,
 ];
 
-/// Lightweight 24-bin CW audio spectrum (`100..2,400 Hz`, 100 Hz/bin, 10 Hz waterfall cadence).
+/// Per-bin lightweight CW skimmer state (`24 B × 24 = 576 B` inside `Decoder` union, 0 B extra RAM).
+/// Each bin independently adapts to any CW speed (`7.5..54 WPM`) via `(min_on, max_on)` element tracking.
+#[derive(Copy, Clone)]
+struct SkimBin {
+    sig_ema: u32,
+    prev_m: u32,
+    run_ms: u16,
+    min_on: u16, // tracks shortest element (dit), 22..=160 ms
+    max_on: u16, // tracks longest element (dah), 66..=480 ms
+    dit_ms: u8,  // active dit estimate, 22..=160 ms
+    pat: u8,     // urtcw::Pattern raw u8 (1 = empty)
+    tone_on: bool,
+    space_sent: bool,
+}
+
+impl SkimBin {
+    const fn new() -> Self {
+        Self {
+            sig_ema: 0,
+            prev_m: 0,
+            run_ms: 0,
+            min_on: 0,
+            max_on: 0,
+            dit_ms: 48, // ~25 WPM fallback until first 2 elements lock speed
+            pat: urtcw::Pattern::EMPTY.0,
+            tone_on: false,
+            space_sent: true,
+        }
+    }
+}
+
+/// Lightweight 24-bin CW audio spectrum + 24-channel parallel CW Skimmer (`0..3,000 Hz`, 125 Hz/bin, 8 ms envelope).
 struct CwSpectrum {
     dec_acc: i32,
     dec_cnt: u8,
@@ -36,7 +68,9 @@ struct CwSpectrum {
     s2: [i32; 24],
     peak: [u32; 24],
     floor_ema: u32,
+    med_ema: u32,
     pending: Option<[u8; 12]>,
+    skim: [SkimBin; 24],
 }
 
 impl CwSpectrum {
@@ -50,11 +84,13 @@ impl CwSpectrum {
             s2: [0; 24],
             peak: [0; 24],
             floor_ema: 32,
+            med_ema: 32,
             pending: None,
+            skim: [SkimBin::new(); 24],
         }
     }
 
-    fn push_24k(&mut self, samples: &[i16]) {
+    fn push_24k(&mut self, samples: &[i16], mut on_skim: impl FnMut(u8, u8)) {
         for &s in samples {
             self.dec_acc += s as i32;
             self.dec_cnt += 1;
@@ -71,13 +107,14 @@ impl CwSpectrum {
                 self.samp_n += 1;
                 if self.samp_n == 48 {
                     self.samp_n = 0;
-                    self.finish_8ms();
+                    self.finish_8ms(&mut on_skim);
                 }
             }
         }
     }
 
-    fn finish_8ms(&mut self) {
+    fn finish_8ms(&mut self, on_skim: &mut impl FnMut(u8, u8)) {
+        let mut mags = [0u32; 24];
         for i in 0..24 {
             let a = self.s1[i] as i64;
             let b = self.s2[i] as i64;
@@ -85,10 +122,115 @@ impl CwSpectrum {
             self.s1[i] = 0;
             self.s2[i] = 0;
             let mag = if p <= 0 { 0 } else { isqrt64(p as u64) as u32 };
+            mags[i] = mag;
             if mag > self.peak[i] {
                 self.peak[i] = mag;
             }
         }
+
+        // Instantaneous 50th-percentile noise floor across all 24 bins (13th smallest)
+        let mut sorted_m = mags;
+        for i in 0..13 {
+            let mut min_j = i;
+            for j in (i + 1)..24 {
+                if sorted_m[j] < sorted_m[min_j] {
+                    min_j = j;
+                }
+            }
+            sorted_m.swap(i, min_j);
+        }
+        let obs_med = sorted_m[12].max(16);
+        self.med_ema = ((self.med_ema as u64 * 15 + obs_med as u64) >> 4).max(16) as u32;
+        let max_all = mags.iter().copied().max().unwrap_or(0);
+        // 4.5x median noise gate (~+13 dB) + sidelobe floor (-18 dB below strongest tone) silences empty bins cleanly
+        let floor = ((self.med_ema.saturating_mul(9)) >> 1).max(max_all >> 3).max(128);
+
+        // Parallel 24-bin CW Skimmer (8 ms envelope, 2-block boxcar, key-down peak-lock, independent 7.5..54 WPM per bin)
+        for i in 1..23usize {
+            let is_peak = mags[i] >= mags[i - 1] && mags[i] >= mags[i + 1];
+            let b = &mut self.skim[i];
+            let m = (mags[i].saturating_add(b.prev_m)) >> 1;
+            b.prev_m = mags[i];
+            if m > b.sig_ema {
+                b.sig_ema = ((b.sig_ema as u64 * 3 + m as u64) >> 2) as u32;
+            } else {
+                b.sig_ema = ((b.sig_ema as u64 * 63 + m as u64) >> 6) as u32;
+            }
+            let on_thr = (b.sig_ema >> 1).max(floor);
+            let off_thr = (on_thr * 3) >> 2;
+            // Key-down peak-lock hysteresis: once key-down, stay locked until below off_thr
+            let next_on = if b.tone_on { m >= off_thr } else { is_peak && mags[i] >= on_thr && m >= on_thr };
+
+            if next_on == b.tone_on {
+                b.run_ms = b.run_ms.saturating_add(8);
+                if !b.tone_on {
+                    let dit = b.dit_ms as u16;
+                    let char_gap = dit.saturating_mul(2) + (dit >> 2);
+                    let word_gap = dit.saturating_mul(5);
+                    if b.pat > 1 && b.run_ms >= char_gap {
+                        if let Some(ch) = urtcw::decode_pattern(urtcw::Pattern(b.pat)) {
+                            on_skim(i as u8, ch);
+                            b.space_sent = false;
+                        }
+                        b.pat = urtcw::Pattern::EMPTY.0;
+                    }
+                    if !b.space_sent && b.run_ms >= word_gap {
+                        on_skim(i as u8, b' ');
+                        b.space_sent = true;
+                    }
+                    // After 4 s quiet in this bin, reset speed bounds for the next station
+                    if b.run_ms >= 4000 && (b.min_on != 0 || b.max_on != 0) {
+                        b.min_on = 0;
+                        b.max_on = 0;
+                    }
+                }
+            } else {
+                if b.tone_on {
+                    let dur = b.run_ms;
+                    if (24..=480).contains(&dur) {
+                        // Update per-bin (min_on, max_on) speed bounds without slow/fast lock-out
+                        if b.min_on == 0 {
+                            b.min_on = dur.clamp(22, 480);
+                            b.max_on = dur.clamp(22, 480);
+                        } else {
+                            if dur < b.min_on {
+                                b.min_on = dur.max(22);
+                            } else {
+                                b.min_on = (b.min_on + ((dur - b.min_on) >> 4)).min(160);
+                            }
+                            if dur > b.max_on {
+                                b.max_on = dur.min(480);
+                            } else {
+                                b.max_on = b.max_on.saturating_sub((b.max_on - dur) >> 4);
+                            }
+                        }
+                        let (split, is_dah) = if b.max_on >= (b.min_on * 9) >> 2 {
+                            // Both dits and dahs observed: exact midpoint between min_on and max_on
+                            let s = (b.min_on + b.max_on) >> 1;
+                            (s, dur >= s)
+                        } else {
+                            let s = (b.dit_ms as u16).saturating_mul(2);
+                            (s, dur >= s)
+                        };
+                        let _ = split;
+                        let obs_dit = if b.max_on >= (b.min_on * 9) >> 2 {
+                            b.min_on.clamp(22, 160)
+                        } else {
+                            (if is_dah { dur / 3 } else { dur }).clamp(22, 160)
+                        };
+                        b.dit_ms = (((b.dit_ms as u16) * 3 + obs_dit) >> 2) as u8;
+                        if let Some(p) = urtcw::Pattern(b.pat).push(is_dah) {
+                            b.pat = p.0;
+                        } else {
+                            b.pat = urtcw::Pattern::EMPTY.0;
+                        }
+                    }
+                }
+                b.tone_on = next_on;
+                b.run_ms = 8;
+            }
+        }
+
         self.blocks += 1;
         if self.blocks >= 12 {
             self.blocks = 0;
@@ -157,6 +299,7 @@ union DecoderInner {
     rad950_60: ManuallyDrop<Rad950_60>,
     wwv: ManuallyDrop<WwvReceiver>,
     cw: ManuallyDrop<CwSlot>,
+    acars: ManuallyDrop<uacars::Receiver>,
 }
 
 /// Shared decoder slot: holds one active decoder at a time inside a single `<= 13 KB` union,
@@ -178,6 +321,8 @@ pub enum Found<'a> {
     Call(&'a udsc::Call<'a>),
     Wwv(WwvStatus),
     Cw { ch: Option<u8>, meter: CwMeter },
+    CwSkim { bin: u8, ch: u8 },
+    Acars(&'a uacars::Message),
 }
 
 impl Decoder {
@@ -274,6 +419,12 @@ impl Decoder {
                     }));
                 }
                 self.kind = DecoderKind::Cw;
+            }
+            DecoderKind::Acars => {
+                unsafe {
+                    uacars::Receiver::init_in_place(core::ptr::addr_of_mut!(self.inner.acars) as *mut uacars::Receiver);
+                }
+                self.kind = DecoderKind::Acars;
             }
         }
     }
@@ -407,7 +558,14 @@ impl Decoder {
             }
             DecoderKind::Cw => {
                 let d = unsafe { &mut *self.inner.cw };
-                d.spec.push_24k(block);
+                let mut skim_out = [(0u8, 0u8); 8];
+                let mut sn = 0usize;
+                d.spec.push_24k(block, |bin, ch| {
+                    if sn < skim_out.len() {
+                        skim_out[sn] = (bin, ch);
+                        sn += 1;
+                    }
+                });
                 let mut chars = [0u8; 8];
                 let mut n = 0usize;
                 d.dec.feed(block, |ch| {
@@ -424,6 +582,13 @@ impl Decoder {
                         found(Found::Cw { ch: Some(ch), meter });
                     }
                 }
+                for &(bin, ch) in &skim_out[..sn] {
+                    found(Found::CwSkim { bin, ch });
+                }
+            }
+            DecoderKind::Acars => {
+                let d = unsafe { &mut *self.inner.acars };
+                d.push(block, |msg| found(Found::Acars(msg)));
             }
         }
     }
@@ -560,5 +725,57 @@ mod tests {
         let p = got.expect("decoded");
         assert!(!p.numeric);
         assert_eq!(p.text(), &text[..PAGE_TEXT]);
+    }
+
+    #[test]
+    fn cw_skimmer_decodes_two_simultaneous_stations() {
+        extern crate std;
+        use std::vec::Vec;
+        // Two simultaneous stations at VERY different speeds: 12 WPM (slow) + 36 WPM (contest fast)!
+        let mut k1 = urtcw::IambicKeyer::new(urtcw::KeyerConfig { wpm: 12, ..Default::default() });
+        let mut k2 = urtcw::IambicKeyer::new(urtcw::KeyerConfig { wpm: 36, ..Default::default() });
+        k1.send_text(b"CQ CQ");
+        k2.send_text(b"TEST TEST");
+
+        let mut d = Decoder::off();
+        d.switch(DecoderKind::Cw);
+
+        let mut bins: [Vec<u8>; 24] = core::array::from_fn(|_| Vec::new());
+        let mut p1 = 0.0f32;
+        let mut p2 = 0.0f32;
+        let dp1 = 2.0 * core::f32::consts::PI * 687.5 / 24_000.0; // bin 5 center
+        let dp2 = 2.0 * core::f32::consts::PI * 1562.5 / 24_000.0; // bin 12 center
+        let mut buf = [0i16; 24]; // 1 ms @ 24 kHz
+
+        for _ in 0..8000 {
+            let o1 = k1.tick(1, urtcw::PaddleInput::default());
+            let o2 = k2.tick(1, urtcw::PaddleInput::default());
+            for s in &mut buf {
+                let mut v = 0.0f32;
+                if o1.rf_key_down {
+                    v += 8000.0 * p1.sin();
+                }
+                if o2.rf_key_down {
+                    v += 8000.0 * p2.sin();
+                }
+                p1 += dp1;
+                p2 += dp2;
+                *s = v.clamp(-32767.0, 32767.0) as i16;
+            }
+            d.push(&buf, |f| {
+                if let Found::CwSkim { bin, ch } = f {
+                    if ch != b' ' {
+                        bins[bin as usize].push(ch);
+                    }
+                }
+            });
+        }
+        let s5 = core::str::from_utf8(&bins[5]).unwrap();
+        let s12 = core::str::from_utf8(&bins[12]).unwrap();
+        assert!(s5.ends_with("CQ"), "bin 5 (12 WPM) should lock and decode CQ, got {s5:?}");
+        assert!(s12.ends_with("TEST"), "bin 12 (36 WPM) should lock and decode TEST, got {s12:?}");
+        // Neighboring bins should stay silent thanks to local-peak suppression
+        assert!(bins[4].is_empty() && bins[6].is_empty());
+        assert!(bins[11].is_empty() && bins[13].is_empty());
     }
 }

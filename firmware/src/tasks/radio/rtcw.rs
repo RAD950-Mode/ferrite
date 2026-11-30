@@ -332,7 +332,14 @@ impl Radio {
         self.run(&s).await;
         // Restore `PA7=PC5=1` (SI4732 SW/SSB LNA path) cleared to `1/0` by `Act::SiInput(false)` during TX.
         si_input(SiMode::Ssb);
-        let _ = self.si_ssb_rtcw(run.dial, run.rx_corr_hz, run.bw_idx, run.agc_idx, run.nr_idx).await;
+        // Fast T/R turnaround: SI4732 stayed powered in SSB during TX, so just unmute + restore volume.
+        if self.si.mode() == Some(SiMode::Ssb) {
+            let d = &mut BusyDelay;
+            let _ = self.si.volume(SI_VOLUME, d);
+            let _ = self.si.mute(false, d);
+        } else {
+            let _ = self.si_ssb_rtcw(run.dial, run.rx_corr_hz, run.bw_idx, run.agc_idx, run.nr_idx).await;
+        }
         speaker(true);
     }
 }

@@ -341,6 +341,8 @@ fn keyed_remote_mode(app: &App, live: &LiveAll, l: &mut Line) {
         Mode::Sat => b"sat",
         Mode::Rad950 => b"rad950",
         Mode::Rtcw => b"rtcw",
+        Mode::Acars => b"acars",
+        Mode::Rfi => b"rfi",
     });
 }
 
@@ -373,6 +375,9 @@ pub fn status_line(app: &App, live: &LiveAll, l: &mut Line) {
         }
         _ if screens::xb::running(app) => l.push(b" xb=1,0,0"),
         _ => l.push(b" xb=0"),
+    }
+    if let Some(h) = app.rad950_host() {
+        let _ = uwrite!(l, " dial={}", h.profile.dial() * 10);
     }
 }
 
@@ -769,78 +774,29 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
         }
         Screen::Hf(h) => hf_lines(app, cx, h, d),
         Screen::Sat(s) => sat_lines(app, &s, d),
-        Screen::Rad950(s) => {
-            use crate::rad950::Rad950Store;
-            use ferrite_core::rad950::urad950::{frame::decode_grid4, Callsign, GRID_UNKNOWN};
-            use ferrite_core::rad950::{ActivityRow, MAX_PEERS};
-            let mut rows = [ActivityRow {
-                peer: Callsign::from_raw(0).unwrap(),
-                suffix: 0,
-                grid4: GRID_UNKNOWN,
-                snr_db: 0,
-                last_seen_slot: 0,
-                window: 0,
-                owed_reply: None,
-                logged: false,
-            }; MAX_PEERS];
-            let n = app.rad950_host().map_or(0, |h| h.engine.activity_rows(&mut rows));
-            if let Some(l) = d.ln() {
-                l.push(b"rad950 ");
-                l.push(screens::rad950::page_id(&s).as_bytes());
-                if let Some(h) = app.rad950_host() {
-                    let slot_ms = (h.utc_sec % 10) * 1000 + h.utc_ms_in_sec as u32;
-                    let coop_s = match h.profile.coop_rx {
-                        crate::rad950::CoopRxMode::Off => "off",
-                        crate::rad950::CoopRxMode::Capture => "capture",
-                    };
-                    let link_s = match h.profile.coop_link {
-                        crate::rad950::CoopLink::Usb => "usb",
-                        crate::rad950::CoopLink::Bluetooth => "bt",
+        Screen::Rad950(s) => rad950_lines(app, s, d),
+        Screen::Rfi(_) => {
+            if let Some(h) = app.rfi_host() {
+                if let Some(l) = d.ln() {
+                    let st = match h.state {
+                        crate::rfi::RfiState::Scanning => "scan",
+                        crate::rfi::RfiState::Hunting => "hunt",
                     };
                     let _ = ufmt::uwrite!(
                         l,
-                        " utc={} slot_ms={} rx={} saved={} tx={} coop={} link={} fin={} sym={} trk={} dec={}",
-                        h.utc_ready() as u8,
-                        slot_ms,
-                        n,
-                        h.store.count(),
-                        h.tx_in_flight as u8,
-                        coop_s,
-                        link_s,
-                        h.diag[0],
-                        h.diag[1],
-                        h.diag[2],
-                        h.diag[3]
+                        "rfi state={} range=\"{}\" step={}/{} count={} idx={} harm={}x khz={} rssi={} pk={} flr={}",
+                        st,
+                        h.range.label(),
+                        h.scan_idx,
+                        h.scan_len,
+                        h.count,
+                        h.idx,
+                        h.harmonic,
+                        h.target_freq() / 100,
+                        h.live_rssi,
+                        h.peak_rssi,
+                        h.floor_dbm
                     );
-                }
-            }
-            if let Some((soft_slot, sc)) = app.rad950_host().and_then(|h| {
-                (h.profile.coop_rx == crate::rad950::CoopRxMode::Capture).then_some(h.last_soft).flatten()
-            }) {
-                if let Some(sl) = d.ln() {
-                    let _ = ufmt::uwrite!(
-                        sl,
-                        "rad950_soft slot={} hz={} ms={} snr={} sc={} llr=",
-                        soft_slot,
-                        sc.audio_hz,
-                        sc.time_offset_ms,
-                        sc.snr_db,
-                        sc.sync_score
-                    );
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    for &b in &sc.llrs_4bit {
-                        sl.push(&[HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize]]);
-                    }
-                }
-            }
-            for r in &rows[..n.min(4)] {
-                if let Some(pl) = d.ln() {
-                    let mut cb = [0u8; 6];
-                    let cn = r.peer.decode(&mut cb);
-                    let cs = core::str::from_utf8(&cb[..cn]).unwrap_or("?");
-                    let gb = decode_grid4(r.grid4).unwrap_or(*b"----");
-                    let gs = core::str::from_utf8(&gb).unwrap_or("----");
-                    let _ = ufmt::uwrite!(pl, "rad950_peer {} {} {}dB", cs, gs, r.snr_db);
                 }
             }
         }
@@ -1036,6 +992,112 @@ fn body<S: ChannelStore>(app: &App, cx: &Cx<S>, d: &mut Desc) {
 /// (`row N "ISS" "15:02 72° 11"`, the selected one `sel`; " bell=5" with an alarm), or on a pass `pass "ISS"
 /// down=437.8042 up=145.9886 tone=67.0 hd=0 trim=0 tp=1 power=0 uhf_only=0 up_now=1`; the options (SAT-22) as
 /// numbered rows, as the options pages give theirs.
+#[inline(never)]
+fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
+    use crate::rad950::Rad950Store;
+    use ferrite_core::rad950::urad950::{frame::decode_grid4, Callsign, GRID_UNKNOWN};
+    use ferrite_core::rad950::{ActivityRow, MAX_PEERS};
+    let mut rows = [ActivityRow {
+        peer: Callsign::from_raw(0).unwrap(),
+        suffix: 0,
+        grid4: GRID_UNKNOWN,
+        snr_db: 0,
+        last_seen_slot: 0,
+        window: 0,
+        owed_reply: None,
+        logged: false,
+    }; MAX_PEERS];
+    let n = app.rad950_host().map_or(0, |h| h.engine.activity_rows(&mut rows));
+    if let Some(l) = d.ln() {
+        l.push(b"rad950 ");
+        l.push(screens::rad950::page_id(&s).as_bytes());
+        if let Some(h) = app.rad950_host() {
+            let slot_ms = (h.utc_sec % 10) * 1000 + h.utc_ms_in_sec as u32;
+            let coop_s = match h.profile.coop_rx {
+                crate::rad950::CoopRxMode::Off => "off",
+                crate::rad950::CoopRxMode::Capture => "capture",
+            };
+            let link_s = match h.profile.coop_link {
+                crate::rad950::CoopLink::Usb => "usb",
+                crate::rad950::CoopLink::Bluetooth => "bt",
+            };
+            let _ = ufmt::uwrite!(
+                l,
+                " utc={} slot_ms={} rx={} saved={} tx={} coop={} link={} fin={} sym={} trk={} dec={}",
+                h.utc_ready() as u8,
+                slot_ms,
+                n,
+                h.store.count(),
+                h.tx_in_flight as u8,
+                coop_s,
+                link_s,
+                h.diag[0],
+                h.diag[1],
+                h.diag[2],
+                h.diag[3]
+            );
+            if h.last_tx_err != 0 {
+                let _ = ufmt::uwrite!(l, " err={}", h.last_tx_err);
+            }
+            if h.profile.mode60 {
+                l.push(b" m60=1");
+            }
+            if h.profile.rx_corr_hz != 0 || h.profile.rx_ppm != 0 || h.profile.tx_ppm != 0 || h.freq_offset_warn {
+                let _ = ufmt::uwrite!(
+                    l,
+                    " rxoff={} rxppm={} txppm={} warn={}",
+                    h.profile.rx_corr_hz,
+                    h.profile.rx_ppm,
+                    h.profile.tx_ppm,
+                    h.freq_offset_warn as u8
+                );
+            }
+            if h.chat.is_open() {
+                let _ = ufmt::uwrite!(l, " chat_n={}", h.chat.entry_count);
+            }
+            if h.wwv_active {
+                if let Some(ws) = h.wwv_status {
+                    let _ = ufmt::uwrite!(
+                        l,
+                        " wwv_car={}Hz({})",
+                        ws.carrier_hz,
+                        ws.carrier_locked as u8
+                    );
+                }
+            }
+        }
+    }
+    if let Some((soft_slot, sc)) = app.rad950_host().and_then(|h| {
+        (h.profile.coop_rx == crate::rad950::CoopRxMode::Capture).then_some(h.last_soft).flatten()
+    }) {
+        if let Some(sl) = d.ln() {
+            let _ = ufmt::uwrite!(
+                sl,
+                "rad950_soft slot={} hz={} ms={} snr={} sc={} llr=",
+                soft_slot,
+                sc.audio_hz,
+                sc.time_offset_ms,
+                sc.snr_db,
+                sc.sync_score
+            );
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for &b in &sc.llrs_4bit {
+                sl.push(&[HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize]]);
+            }
+        }
+    }
+    for r in &rows[..n.min(4)] {
+        if let Some(pl) = d.ln() {
+            let mut cb = [0u8; 6];
+            let cn = r.peer.decode(&mut cb);
+            let cs = core::str::from_utf8(&cb[..cn]).unwrap_or("?");
+            let gb = decode_grid4(r.grid4).unwrap_or(*b"----");
+            let gs = core::str::from_utf8(&gb).unwrap_or("----");
+            let _ = ufmt::uwrite!(pl, "rad950_peer {} {} {}dB", cs, gs, r.snr_db);
+        }
+    }
+}
+
 fn sat_lines(app: &App, s: &screens::sat::SatScr, d: &mut Desc) {
     use ferrite_core::sat::data::State;
     let sh = screens::sat::shown_list(app, s);
@@ -1510,6 +1572,8 @@ pub fn id(s: Screen) -> &'static str {
         Screen::Sat(s) => screens::sat::page_id(&s),
         Screen::Rad950(s) => screens::rad950::page_id(&s),
         Screen::Rtcw(_) => "rtcw",
+        Screen::Acars(_) => "acars",
+        Screen::Rfi(_) => "rfi",
     }
 }
 

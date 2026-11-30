@@ -157,6 +157,8 @@ pub mod msg {
     /// when it has no fix of its own (GPS-3.1), for Nearby, distances and the map; never on air. 14 bytes, else
     /// `bad argument`; out of range `invalid`.
     pub const PHONE_POS: u8 = 0x37;
+    /// Queue CW text to key on RTCW (`empty` payload aborts active CW macro).
+    pub const CW_SEND: u8 = 0x38;
     /// Events this session wants pushed (LINK-46): a [`super::event`] mask (0 ends them), then optionally the UI's
     /// least gap in 100 ms units and flags ([`super::event::RENEW`]). Answer: the mask, the Live View dictionary's
     /// version, the next UI sequence number.

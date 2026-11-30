@@ -39,6 +39,12 @@ pub struct WwvStatus {
     pub minute_locked: bool,
     /// How many milliseconds ago the `:00` minute boundary occurred when `minute_locked` is true.
     pub minute_age_ms: u16,
+    /// Measured WWV/CHU AM carrier audio frequency in Hz (nominal `1000 Hz`, `0` if unlocked).
+    pub carrier_hz: u16,
+    /// Signed carrier error in Hz (`carrier_hz - 1000`; positive = radio tuned low).
+    pub carrier_err_hz: i16,
+    /// True once the AM carrier peak is clearly above the passband floor (`>= 10x` power).
+    pub carrier_locked: bool,
 }
 
 /// 24-sample Q10 (`1024 = 1.0`) cos/sin table for exact `1,000 Hz` at `24,000 Hz`.
@@ -68,6 +74,7 @@ const SIN_600: [i16; 40] = [
 
 const SAMPLES_PER_BIN: u16 = 240; // 10 ms at 24,000 Hz
 const BINS_PER_SEC: usize = 100; // 1.000 s
+const CARRIER_N: usize = 256; // 42.67 ms at 6,000 Hz (4x decimated)
 
 pub struct WwvReceiver {
     comb: [u32; BINS_PER_SEC],
@@ -85,6 +92,12 @@ pub struct WwvReceiver {
     min_high_bins: u8,
     in_min_window: bool,
     noise_ema: u32,
+    /// 6 kHz decimated audio snapshot (captured once per second) for AM carrier frequency calibration.
+    car_buf: [i16; CARRIER_N],
+    car_idx: u16,
+    car_decim: u8,
+    carrier_hz_ema: u32,
+    carrier_locked: bool,
 }
 
 impl WwvReceiver {
@@ -104,6 +117,11 @@ impl WwvReceiver {
             min_high_bins: 0,
             in_min_window: false,
             noise_ema: 0,
+            car_buf: [0; CARRIER_N],
+            car_idx: 0,
+            car_decim: 0,
+            carrier_hz_ema: 0,
+            carrier_locked: false,
         }
     }
 
@@ -112,6 +130,14 @@ impl WwvReceiver {
     pub fn feed(&mut self, samples: &[i16]) -> Option<WwvStatus> {
         let mut out = None;
         for &s in samples {
+            // Capture 256 samples at 6 kHz (4x decimated) once per second for AM carrier frequency measurement.
+            if (self.car_idx as usize) < CARRIER_N {
+                if self.car_decim == 0 {
+                    self.car_buf[self.car_idx as usize] = s;
+                    self.car_idx += 1;
+                }
+                self.car_decim = (self.car_decim + 1) & 3;
+            }
             // Square-law AM envelope demodulator: carrier (f_c) × sideband (f_c + 1000 Hz)
             // beats to exact 1,000.000 Hz regardless of SI4732 crystal / BFO offset.
             let sq = ((s as i32 * s as i32) >> 14) as i64;
@@ -207,6 +233,7 @@ impl WwvReceiver {
 
         if minute_hit {
             let ratio_x10 = self.evaluate_comb();
+            let (carrier_hz, carrier_err_hz, carrier_locked) = self.carrier_snapshot();
             return Some(WwvStatus {
                 secs: self.secs,
                 tick_locked: true,
@@ -214,21 +241,96 @@ impl WwvReceiver {
                 minute_locked: true,
                 // Window started at `peak_bin` (`:00.000`) and ended 50 bins (`500 ms`) later.
                 minute_age_ms: 500,
+                carrier_hz,
+                carrier_err_hz,
+                carrier_locked,
             });
         }
 
         if sec_wrap {
             let ratio_x10 = self.evaluate_comb();
+            self.measure_carrier();
+            let (carrier_hz, carrier_err_hz, carrier_locked) = self.carrier_snapshot();
             return Some(WwvStatus {
                 secs: self.secs,
                 tick_locked: self.tick_locked,
                 ratio_x10,
                 minute_locked: false,
                 minute_age_ms: 0,
+                carrier_hz,
+                carrier_err_hz,
+                carrier_locked,
             });
         }
 
         None
+    }
+
+    fn carrier_snapshot(&self) -> (u16, i16, bool) {
+        if self.carrier_locked && self.carrier_hz_ema > 0 {
+            let hz = ((self.carrier_hz_ema + 8) >> 4) as u16;
+            (hz, hz as i16 - 1000, true)
+        } else {
+            (0, 0, false)
+        }
+    }
+
+    /// Estimate the WWV/CHU AM carrier frequency (`300..2,100 Hz`) from the 256-sample `6 kHz` snapshot
+    /// using a 2-stage Goertzel scan (`25 Hz` coarse + `5 Hz` fine with parabolic interpolation).
+    fn measure_carrier(&mut self) {
+        if (self.car_idx as usize) < CARRIER_N {
+            return;
+        }
+        // Reset capture pointer for next second
+        self.car_idx = 0;
+
+        // Coarse scan: 300..=2100 Hz in 25 Hz steps (73 bins)
+        let mut best_hz = 1000i32;
+        let mut best_p = 0.0f32;
+        let mut sum_p = 0.0f32;
+        let mut n_bins = 0u32;
+        let mut f = 300i32;
+        while f <= 2100 {
+            let p = goertzel_power(&self.car_buf, f as f32, 6000.0);
+            sum_p += p;
+            n_bins += 1;
+            if p > best_p {
+                best_p = p;
+                best_hz = f;
+            }
+            f += 25;
+        }
+        let avg_p = (sum_p - best_p).max(1.0) / (n_bins.saturating_sub(1).max(1) as f32);
+        if best_p < avg_p * 10.0 || best_p < 1e6 {
+            return;
+        }
+
+        // Fine 5 Hz scan around best_hz (+/- 25 Hz) + parabolic interpolation
+        let mut fine_hz = best_hz;
+        let mut fine_p = 0.0f32;
+        let mut df = -25i32;
+        while df <= 25 {
+            let hz = best_hz + df;
+            let p = goertzel_power(&self.car_buf, hz as f32, 6000.0);
+            if p > fine_p {
+                fine_p = p;
+                fine_hz = hz;
+            }
+            df += 5;
+        }
+        let pm = goertzel_power(&self.car_buf, (fine_hz - 5) as f32, 6000.0);
+        let pp = goertzel_power(&self.car_buf, (fine_hz + 5) as f32, 6000.0);
+        let denom = pm - 2.0 * fine_p + pp;
+        let delta = if denom < -1.0 { (0.5 * (pm - pp) / denom).clamp(-0.5, 0.5) * 5.0 } else { 0.0 };
+        let est_hz = (fine_hz as f32 + delta).clamp(250.0, 2150.0);
+        let q4 = (est_hz * 16.0 + 0.5) as u32;
+        if !self.carrier_locked || self.carrier_hz_ema == 0 {
+            self.carrier_hz_ema = q4;
+        } else {
+            // Smooth 75% old + 25% new (tracks gently, rejects transient voice announcements)
+            self.carrier_hz_ema = (self.carrier_hz_ema * 3 + q4 + 2) >> 2;
+        }
+        self.carrier_locked = true;
     }
 
     fn evaluate_comb(&mut self) -> u16 {
@@ -257,6 +359,49 @@ impl WwvReceiver {
         }
         ratio_x10
     }
+}
+
+/// Fast `no_std` cosine approximation on `[0, 2*pi]` (max error `< 2e-5`).
+fn cos_rad(mut x: f32) -> f32 {
+    const PI: f32 = core::f32::consts::PI;
+    const TWO_PI: f32 = 2.0 * PI;
+    while x > PI {
+        x -= TWO_PI;
+    }
+    while x < -PI {
+        x += TWO_PI;
+    }
+    let sign = if x > PI * 0.5 {
+        x = PI - x;
+        -1.0
+    } else if x < -PI * 0.5 {
+        x = -PI - x;
+        -1.0
+    } else {
+        1.0
+    };
+    let x2 = x * x;
+    sign * (1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0))))
+}
+
+/// Single-bin Goertzel power with triangle window across `buf`.
+fn goertzel_power(buf: &[i16], freq_hz: f32, sr_hz: f32) -> f32 {
+    let w = 2.0 * core::f32::consts::PI * freq_hz / sr_hz;
+    let coeff = 2.0 * cos_rad(w);
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let half = (buf.len() / 2) as f32;
+    for (i, &x) in buf.iter().enumerate() {
+        let win = if (i as f32) < half {
+            (i as f32 + 1.0) / half
+        } else {
+            ((buf.len() - i) as f32) / half
+        };
+        let s0 = (x as f32) * win + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    s1 * s1 + s2 * s2 - coeff * s1 * s2
 }
 
 #[cfg(test)]
@@ -318,6 +463,17 @@ mod tests {
             assert!(tick_locked, "WWV comb should lock ticks at carrier={carrier_hz} Hz");
             assert!(locked_minute, "WWV should lock :00 minute marker at carrier={carrier_hz} Hz");
             assert!((rx.peak_bin as i32 - 37).abs() <= 1, "peak_bin={} at carrier={carrier_hz}", rx.peak_bin);
+            let (est_hz, est_err, est_locked) = rx.carrier_snapshot();
+            assert!(est_locked, "carrier estimator should lock at carrier={carrier_hz} Hz");
+            assert!(
+                (est_hz as f32 - carrier_hz).abs() <= 10.0,
+                "carrier_hz={est_hz} vs true={carrier_hz} (err={est_err})"
+            );
+            assert!(
+                (est_err as f32 - (carrier_hz - 1000.0)).abs() <= 10.0,
+                "carrier_err_hz={est_err} vs true={}",
+                carrier_hz - 1000.0
+            );
         }
     }
 

@@ -18,7 +18,8 @@ const LOG_MAGIC: [u8; 2] = *b"SL";
 const LOG_VERSION: u8 = 1;
 const CFG_MAGIC: [u8; 2] = *b"SC";
 const CFG_VERSION_V1: u8 = 1;
-const CFG_VERSION: u8 = 2;
+const CFG_VERSION_V2: u8 = 2;
+const CFG_VERSION: u8 = 3;
 
 /// Durable 64-byte RAD950 contact record stored in `RAD950_LOG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,7 +295,10 @@ impl Rad950Journal {
         for idx in (start..end).rev() {
             flash.read(addr_of(idx), &mut buf)?;
             if let Some(existing) = Rad950Contact::decode(&buf, (idx + 1) as u32) {
-                if existing.peer_id == contact.peer_id && contact.slot.abs_diff(existing.slot) < 30 {
+                if existing.peer_id == contact.peer_id
+                    && existing.dial_hz10 == contact.dial_hz10
+                    && contact.slot.abs_diff(existing.slot) < 30
+                {
                     return Ok(AppendOutcome::Duplicate);
                 }
             }
@@ -438,7 +442,7 @@ impl Rad950Journal {
 
 // ---- RAD950_CFG A/B profile store ----
 
-const CFG_BYTES: usize = 40;
+const CFG_BYTES: usize = 44;
 
 /// Persisted RAD950 station profile stored in `RAD950_CFG` (A/B sectors).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,6 +480,12 @@ pub struct Rad950CfgRecord {
     pub hext_ppm_x10: i16,
     /// True once `hext_ppm_x10` has been measured against GPS.
     pub hext_cal_valid: bool,
+    /// User BK4829 TX crystal trim in ppm (`-80..=+80`, positive = shift TX frequency up).
+    pub tx_ppm: i8,
+    /// Calibrated SI4732 RX crystal trim in ppm (`-80..=+80`, measured by WWV/CHU carrier cal).
+    pub rx_ppm: i8,
+    /// True once WWV/CHU frequency calibration or manual trim has been confirmed.
+    pub freq_cal_done: bool,
 }
 
 impl Rad950CfgRecord {
@@ -502,12 +512,15 @@ impl Rad950CfgRecord {
         b[32] = (self.card_amp as u8)
             | ((self.rdv_follow as u8) << 1)
             | (((!self.alert_tones) as u8) << 2)
-            | ((self.hext_cal_valid as u8) << 3);
+            | ((self.hext_cal_valid as u8) << 3)
+            | ((self.freq_cal_done as u8) << 4);
         b[33] = self.rdv_band_mask & 0x0F;
         b[34..36].copy_from_slice(&self.hext_ppm_x10.clamp(-2000, 2000).to_le_bytes());
+        b[36] = self.tx_ppm.clamp(-80, 80) as u8;
+        b[37] = self.rx_ppm.clamp(-80, 80) as u8;
         let mut c = Crc32::new();
-        c.update(&b[..36]);
-        b[36..40].copy_from_slice(&c.get().to_le_bytes());
+        c.update(&b[..40]);
+        b[40..44].copy_from_slice(&c.get().to_le_bytes());
         b
     }
 
@@ -523,10 +536,17 @@ impl Rad950CfgRecord {
             if c.get() != want {
                 return None;
             }
-        } else if ver == CFG_VERSION {
+        } else if ver == CFG_VERSION_V2 {
             let mut c = Crc32::new();
             c.update(&b[..36]);
             let want = u32::from_le_bytes([b[36], b[37], b[38], b[39]]);
+            if c.get() != want {
+                return None;
+            }
+        } else if ver == CFG_VERSION {
+            let mut c = Crc32::new();
+            c.update(&b[..40]);
+            let want = u32::from_le_bytes([b[40], b[41], b[42], b[43]]);
             if c.get() != want {
                 return None;
             }
@@ -539,7 +559,7 @@ impl Rad950CfgRecord {
         base_call.copy_from_slice(&b[8..14]);
         prefix.copy_from_slice(&b[16..20]);
         manual_grid.copy_from_slice(&b[22..26]);
-        let (card_rig, card_ant, card_height_m, card_amp, rdv_band_mask, rdv_follow, alert_tones, hext_cal_valid, hext_ppm_x10) = if ver >= CFG_VERSION {
+        let (card_rig, card_ant, card_height_m, card_amp, rdv_band_mask, rdv_follow, alert_tones, hext_cal_valid, hext_ppm_x10) = if ver >= CFG_VERSION_V2 {
             (
                 u16::from_le_bytes([b[28], b[29]]) & 0x3FF,
                 b[30] & 0x1F,
@@ -553,6 +573,15 @@ impl Rad950CfgRecord {
             )
         } else {
             (1, 1, 8, false, 0b1111, false, true, false, 0)
+        };
+        let (tx_ppm, rx_ppm, freq_cal_done) = if ver >= CFG_VERSION {
+            (
+                (b[36] as i8).clamp(-80, 80),
+                (b[37] as i8).clamp(-80, 80),
+                (b[32] & 16) != 0,
+            )
+        } else {
+            (0, 0, false)
         };
         Some(Self {
             gen: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
@@ -577,6 +606,9 @@ impl Rad950CfgRecord {
             alert_tones,
             hext_ppm_x10,
             hext_cal_valid,
+            tx_ppm,
+            rx_ppm,
+            freq_cal_done,
         })
     }
 }
@@ -774,6 +806,9 @@ mod tests {
             alert_tones: false,
             hext_ppm_x10: -145,
             hext_cal_valid: true,
+            tx_ppm: 44,
+            rx_ppm: -53,
+            freq_cal_done: true,
         };
         block(save_cfg(&mut flash, &mut cfg)).unwrap();
         assert_eq!(cfg.gen, 1);

@@ -89,6 +89,8 @@ pub mod autoreply;
 pub mod sat;
 pub mod rad950;
 pub mod rtcw;
+pub mod acars;
+pub mod rfi;
 pub mod scan;
 pub mod scanlists;
 pub mod scope;
@@ -185,6 +187,10 @@ pub enum Screen {
     Rad950(rad950::Rad950Scr),
     /// RTCW ("Radtel CW") HF CW transceiver mode (MENU 0 3 8).
     Rtcw(rtcw::RtcwScr),
+    /// VHF ACARS flight tracker mode (MENU 0 3 9).
+    Acars(acars::AcarsScr),
+    /// HF/VHF RFI Hunter mode (MENU 0 3 10).
+    Rfi(rfi::RfiScr),
 }
 
 /// Runs `$e` with `$s` bound to the screen's state: the one place that lists every variant.
@@ -247,6 +253,8 @@ macro_rules! each {
             Screen::Sat($s) => $e,
             Screen::Rad950($s) => $e,
             Screen::Rtcw($s) => $e,
+            Screen::Acars($s) => $e,
+            Screen::Rfi($s) => $e,
         }
     };
 }

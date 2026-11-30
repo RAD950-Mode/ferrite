@@ -19,6 +19,7 @@
 //!   nothing about connects (it is a transparent bridge, LINK-25), so silence is the only sign the phone left.
 //!   Its terminal closes, its link session starts over, and the PIN it gave ends with it.
 
+use crate::cat::Cat;
 use crate::chan::ChannelStore;
 use crate::link::{self, Route, Session};
 use crate::term::{Sink, Term};
@@ -57,6 +58,8 @@ pub enum To {
     Link(Port),
     /// The KISS TNC has this port (KISS-6): the caller's KISS decoder.
     Kiss,
+    /// Optional Kenwood TS-480 ASCII CAT on the USB cable (for N1MM+, Hamlib, etc.).
+    Cat,
     /// The cable holds the terminal: a Bluetooth terminal byte, dropped.
     Drop,
 }
@@ -94,6 +97,8 @@ pub struct Ports {
     /// room in the cable's send ring.
     audio_at: u32,
     audio_noroom: u32,
+    /// Optional Kenwood TS-480 ASCII CAT parser on the USB cable.
+    cat: Cat,
 }
 
 /// LINK-13.4: a keep-alive this often while nothing is heard (the PC knows the stream is still there).
@@ -109,7 +114,7 @@ impl Ports {
     pub const fn new() -> Self {
         let mut bt = Session::new(false);
         bt.set_max_baud(0); // LINK-15.1: Bluetooth's `BAUD` takes only the module's two rates
-        Ports { term: Term::new(), links: [Session::new(true), bt], owner: Port::Cable, bt_last: 0, bt_seen: false, cable_last: None, dropped: 0, dbg: None, now: 0, ui: ferrite_core::liveview::Track::new(), ui_owner: None, z: link::z::Zip::new(), audio_at: 0, audio_noroom: 0 }
+        Ports { term: Term::new(), links: [Session::new(true), bt], owner: Port::Cable, bt_last: 0, bt_seen: false, cable_last: None, dropped: 0, dbg: None, now: 0, ui: ferrite_core::liveview::Track::new(), ui_owner: None, z: link::z::Zip::new(), audio_at: 0, audio_noroom: 0, cat: Cat::new() }
     }
 
     /// LINK-13.4: blocks not sent for want of room in the cable's send ring (the bench's readback).
@@ -208,6 +213,9 @@ impl Ports {
         match link::route(mode, self.links[port.i()].active(now), b) {
             Route::Link => To::Link(port),
             Route::Term => {
+                if port == Port::Cable && app.rtcw.usb_cat {
+                    return To::Cat;
+                }
                 if port != self.owner {
                     if port == Port::Bt && self.term.on() {
                         self.dropped = self.dropped.wrapping_add(1);
@@ -230,6 +238,7 @@ impl Ports {
                 self.z.take(b, &mut |c| s.feed(c, now)); // LINK-51: decoded, then the session's as ever
             }
             To::Link(p) => self.links[p.i()].feed(b, now),
+            To::Cat => self.cat.feed(app, live, b),
             To::Kiss | To::Drop => {}
         }
     }
@@ -251,6 +260,7 @@ impl Ports {
             Port::Cable => self.term.poll(app, store, dev, live, now, cable),
             Port::Bt => self.term.poll(app, store, dev, live, now, bt),
         }
+        self.cat.drain(cable);
         // LINK-28: writes one port at a time; each session hears whether the other is mid-write.
         let writing = [self.links[0].writing(), self.links[1].writing()];
         self.links[0].set_other_writing(writing[1]);

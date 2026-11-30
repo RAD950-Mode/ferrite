@@ -425,6 +425,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "serde_json",
  "sgp4",
+ "uacars",
  "uafsk",
  "udsc",
  "udsp",
@@ -1318,6 +1319,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "uacars"
+version = "0.9.3"
+
+[[package]]
 name = "uafsk"
 version = "0.1.0"
 dependencies = [
@@ -1392,7 +1397,7 @@ version = "0.1.0"
 
 [[package]]
 name = "urad950"
-version = "0.1.4"
+version = "0.1.12"
 
 [[package]]
 name = "uradio-bus"

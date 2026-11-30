@@ -1538,11 +1538,12 @@ fn stops(m: Mode, c: &RadioCmd) -> bool {
         Mode::Tone => matches!(c, RadioCmd::ToneSearch { on: false, .. }),
         Mode::Counter => matches!(c, RadioCmd::Counter(false)),
         Mode::Fm => matches!(c, RadioCmd::Broadcast(BroadcastCmd::Off)),
-        Mode::Hf => matches!(c, RadioCmd::Hf { on: false, .. }),
+        Mode::Hf | Mode::Rfi => matches!(c, RadioCmd::Hf { on: false, .. }),
         Mode::Xb => matches!(c, RadioCmd::Crossband(None)),
         Mode::Sat => matches!(c, RadioCmd::SatRx(0)),
         Mode::Rad950 => matches!(c, RadioCmd::Rad950Rx { on: false, .. }),
         Mode::Rtcw => matches!(c, RadioCmd::RtcwRx { bw_on: 0, .. }),
+        Mode::Acars => matches!(c, RadioCmd::AcarsRx { flags, .. } if flags & 1 == 0),
         Mode::Off => false,
     }
 }
@@ -1570,6 +1571,8 @@ fn start(t: &mut T, m: Mode) {
         Mode::Sat => t.open(Dest::Satellites),
         Mode::Rad950 => t.open(Dest::Rad950),
         Mode::Rtcw => t.open(Dest::Rtcw),
+        Mode::Acars => t.open(Dest::Acars),
+        Mode::Rfi => t.open(Dest::RfiHunter),
         Mode::Off => {}
     }
     assert_eq!(t.app.radio.mode, m, "{m:?} runs");
@@ -1854,6 +1857,7 @@ fn random_use_keeps_modes_in_step() {
         Sat,
         Rad950,
         Rtcw,
+        Acars,
     }
     // the exclusive part (the broadcast is tracked apart: it may play beside the strip)
     fn kind(m: Mode) -> Option<Kind> {
@@ -1862,11 +1866,12 @@ fn random_use_keeps_modes_in_step() {
             Mode::Scope | Mode::Strip => Some(Kind::Sweep),
             Mode::Tone => Some(Kind::Tone),
             Mode::Counter => Some(Kind::Counter),
-            Mode::Hf => Some(Kind::Hf),
+            Mode::Hf | Mode::Rfi => Some(Kind::Hf),
             Mode::Xb => Some(Kind::Xb),
             Mode::Sat => Some(Kind::Sat),
             Mode::Rad950 => Some(Kind::Rad950),
             Mode::Rtcw => Some(Kind::Rtcw),
+            Mode::Acars => Some(Kind::Acars),
         }
     }
     // the Radio task's view: what a command starts (Some) or stops (None)
@@ -1880,6 +1885,7 @@ fn random_use_keeps_modes_in_step() {
             RadioCmd::Crossband(x) => (Kind::Xb, x.is_some()),
             RadioCmd::SatRx(f) => (Kind::Sat, *f != 0),
             RadioCmd::RtcwRx { bw_on, .. } => (Kind::Rtcw, *bw_on != 0),
+            RadioCmd::AcarsRx { flags, .. } => (Kind::Acars, flags & 1 != 0),
             _ => return None,
         })
     }

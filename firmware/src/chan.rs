@@ -44,8 +44,10 @@ pub static RAD950_RX: Channel<M, ferrite_core::rad950::urad950::Decoded, 8> = Ch
 pub static RAD950_WF: Signal<M, [u8; 12]> = Signal::new();
 /// Latest WWV/CHU time-signal sync status (1 Hz + immediate `:00` minute lock) from DSP to UI.
 pub static WWV_STATUS: Signal<M, ferrite_core::wwv::WwvStatus> = Signal::new();
-/// Decoded CW characters from DSP (`DecoderKind::Cw`) to UI.
-pub static RTCW_RX_CHAR: Channel<M, u8, 16> = Channel::new();
+/// Decoded CW characters from DSP (`DecoderKind::Cw`) to UI: `(bin, ch)` where `bin == 0xFF` is main centered decoder and `0..24` is 24-bin CW Skimmer.
+pub static RTCW_RX_CHAR: Channel<M, (u8, u8), 24> = Channel::new();
+/// Decoded VHF ACARS messages from DSP (`DecoderKind::Acars`) to UI.
+pub static ACARS_RX: Channel<M, ferrite_core::decoders::uacars::Message, 2> = Channel::new();
 /// Latest CW receive meter & zero-beat tuning indicator from DSP to UI.
 pub static RTCW_METER: Signal<M, ferrite_core::urtcw::CwMeter> = Signal::new();
 /// Lock-free RF CW key-down gate driven by the RTCW iambic keyer (`true` = ramp PA up, `false` = ramp PA down).
@@ -58,9 +60,9 @@ pub static RAD950_COOP: Signal<M, ferrite_core::rad950::CoopRxReport> = Signal::
 /// RAD950 110-symbol tone burst staged by the UI task before sending `RadioCmd::Rad950Tx` (keeps `RadioCmd <= 8 B`).
 #[cfg(feature = "tx")]
 pub static RAD950_TX: Signal<M, [u8; ferrite_core::rad950::urad950::N_SYMBOLS]> = Signal::new();
-/// RAD950 transmit completion from the Radio task to the UI task (`true` = all 110 symbols sent, `false` = aborted/refused).
+/// RAD950 transmit completion from the Radio task to the UI task (`0` = all 110 symbols sent, non-zero = error/refusal code).
 #[cfg(feature = "tx")]
-pub static RAD950_TX_DONE: Signal<M, bool> = Signal::new();
+pub static RAD950_TX_DONE: Signal<M, u8> = Signal::new();
 
 /// The Radio task's snapshot of all three slots (one copy, 308 B: the UI keeps its own).
 pub static LIVE: Watch<M, LiveAll, 2> = Watch::new();

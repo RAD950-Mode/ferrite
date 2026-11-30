@@ -28,6 +28,10 @@ pub enum Mode {
     Rad950,
     /// RTCW ("Radtel CW") HF CW mode: SI4732 narrow SSB RX + BK4829 DAC2-shaped CW TX.
     Rtcw,
+    /// VHF ACARS flight tracker mode: BK4829 chip 0 AM RX + 2400 bps MSK decoder.
+    Acars,
+    /// HF/VHF RFI Hunter mode: SI4732/BK4829 sweep + ranked harmonic foxhunt.
+    Rfi,
 }
 
 /// One remembered hit: what (a frequency, or a tone word), when it was last heard and when that stop began
@@ -278,15 +282,17 @@ impl App {
                 Screen::Scope(_) => Mode::Scope,
                 Screen::ToneSearch(_) => Mode::Tone,
                 Screen::Counter(_) => Mode::Counter,
-                Screen::Hf(_) | Screen::Crossband(_) | Screen::Rad950(_) | Screen::Rtcw(_) if self.low_power() => continue,
+                Screen::Hf(_) | Screen::Crossband(_) | Screen::Rad950(_) | Screen::Rtcw(_) | Screen::Acars(_) | Screen::Rfi(_) if self.low_power() => continue,
                 Screen::Hf(_) => Mode::Hf,
                 Screen::Sat(_) => Mode::Sat,
                 Screen::Rad950(_) => Mode::Rad950,
                 Screen::Rtcw(_) => Mode::Rtcw,
+                Screen::Acars(_) => Mode::Acars,
+                Screen::Rfi(_) => Mode::Rfi,
                 Screen::Crossband(_) if self.radio.xb_on => Mode::Xb,
                 _ => continue,
             };
-            return if keyed && !matches!(m, Mode::Hf | Mode::Xb | Mode::Sat | Mode::Rad950 | Mode::Rtcw) { Mode::Off } else { m };
+            return if keyed && !matches!(m, Mode::Hf | Mode::Xb | Mode::Sat | Mode::Rad950 | Mode::Rtcw | Mode::Acars | Mode::Rfi) { Mode::Off } else { m };
         }
         if keyed || self.low_power() {
             return Mode::Off; // TX-24: the broadcast stops before the key-up and starts again after; PWR-24.4
@@ -374,6 +380,8 @@ impl App {
             Mode::Sat => self.sat_start(),
             Mode::Rad950 => self.rad950_start(),
             Mode::Rtcw => self.rtcw_start(),
+            Mode::Acars => self.acars_start(),
+            Mode::Rfi => self.rfi_start(),
             Mode::Xb => {
                 super::xb::send_start(self);
                 self.radio.xb_log = Some(super::xb::XbLog { on: true, by: self.radio.xb_by, why: 0 }); // XB-20.6
@@ -402,6 +410,8 @@ impl App {
             Mode::Sat => self.out.push(RadioCmd::SatRx(0)),
             Mode::Rad950 => self.rad950_stop(),
             Mode::Rtcw => self.rtcw_stop(),
+            Mode::Acars => self.acars_stop(),
+            Mode::Rfi => self.rfi_stop(),
             Mode::Xb => {
                 self.out.push(RadioCmd::Crossband(None));
                 if self.radio.xb_by & super::xb::LISTEN != 0 {

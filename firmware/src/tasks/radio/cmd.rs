@@ -189,6 +189,7 @@ impl Radio {
             }
             #[cfg(feature = "tx")]
             RadioCmd::RtcwTx { freq, power, on } => self.rtcw_tx(freq, power, on).await,
+            RadioCmd::AcarsRx { freq, flags } => self.acars_rx(freq, flags).await,
             #[cfg(not(feature = "tx"))]
             RadioCmd::RtcwTx { .. } => {}
             RadioCmd::SiOpts(o) => {
