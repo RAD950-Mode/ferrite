@@ -94,6 +94,8 @@ pub struct Session {
     /// 1 the µ-law stream (decision 330), 2 or 3 the bench's raw stream (LINK-13.9); and the blocks' counter.
     audio: u8,
     audio_seq: u16,
+    /// LINK-73: the SSB patch this session began writing (`SSB_WRITE` `BEGIN`): its length and hash, until `FINISH`.
+    ssb: Option<ferrite_core::ssb::Patch>,
 }
 
 /// A `WRITE_MANY` under way (LINK-41): its records wait in `asm` (what's after the `what` byte), applied one a
@@ -164,6 +166,7 @@ impl Session {
             sub: sub::Sub::new(),
             audio: 0,
             audio_seq: 0,
+            ssb: None,
         }
     }
 
@@ -186,6 +189,7 @@ impl Session {
         self.many = None;
         self.lz = false; // LINK-51: the shared block goes back
         self.audio = 0; // LINK-13.5: listening ends with the connection
+        self.ssb = None; // LINK-73: a patch half sent is begun again
         self.unsubscribe(); // LINK-46: events end with the connection
     }
 
@@ -459,7 +463,7 @@ impl Session {
                 // UI: its first frame starts the readback, the rest go on from it (LINK-19's pages)
                 if s.p[4] == 0 {
                     s.p[4] = 1;
-                    self.run = Run::List([List::Ui, List::UiKeys, List::UiStatus, List::UiTexts][s.p[0].min(3) as usize], 0);
+                    self.run = Run::List([List::Ui, List::UiKeys, List::UiStatus, List::UiTexts, List::UiRadio][s.p[0].min(4) as usize], 0);
                 }
                 self.more(app, st, dev, live, &mut o);
                 (Status::Ok, o.a[1] == 1)
@@ -506,13 +510,13 @@ impl Session {
             // LINK-30: on Bluetooth with the PIN lock on, nothing else until AUTH.
             _ if !self.authorised(app) => Status::NotAuthorised,
             msg::INFO => info(app, st, dev, &mut o),
-            msg::READ => read(app, st.data().fix(), p, &mut o),
+            msg::READ => read(app, st.data().fix(), &|| st.data().acars_own(), p, &mut o),
             msg::USED => used(st, p, &mut o),
             msg::READ_MANY => read_many(st, p, &mut o),
             msg::LOG_READ => log_read(st, p, &mut o),
             msg::WRITE | msg::DELETE | msg::BEGIN | msg::WRITE_MANY => match self.may_write(app) {
                 Status::Ok => match ty {
-                    msg::WRITE => self.write(app, p, &mut o),
+                    msg::WRITE => self.write(app, &|op| st.data().request(op), &|| st.data().acars_own(), p, &mut o),
                     msg::WRITE_MANY => self.write_many(p),
                     msg::DELETE => self.delete(app, st, p),
                     _ => self.begin(app, p),
@@ -562,6 +566,9 @@ impl Session {
                 self.reboot |= stamp; // LINK-62: the radio restarts on the stamped layout
                 s
             }
+            // LINK-8, LINK-73: either port (past AUTH above), not while the other port writes
+            msg::SSB_WRITE if self.other_writing && p.first() != Some(&ferrite_core::link::ssb::CHECK) => Status::Busy,
+            msg::SSB_WRITE => self.ssb_write(st, p, &mut o),
             msg::REBOOT if app.radio.keyed.is_some() || live.tx.keyed => Status::Busy, // LINK-24.3: a data key-up too
             msg::REBOOT => {
                 self.reboot = true;
@@ -608,10 +615,10 @@ impl Session {
                 Status::Ok
             }
             // LINK-19: what the screen shows, as the terminal's `ui` (or `ui keys`) prints it.
-            // what=2: the compact one-line status (`ui status`), for a slow link.
+            // what=2: the compact one-line status (`ui status`), for a slow link; 4 the radio itself (LINK-19.6).
             msg::UI => match p.first().copied().unwrap_or(0) {
-                w @ (0..=3) => {
-                    self.run = Run::List([List::Ui, List::UiKeys, List::UiStatus, List::UiTexts][w as usize], 0);
+                w @ (0..=4) => {
+                    self.run = Run::List([List::Ui, List::UiKeys, List::UiStatus, List::UiTexts, List::UiRadio][w as usize], 0);
                     self.more(app, st, dev, live, &mut o);
                     Status::Ok
                 }
@@ -746,6 +753,76 @@ impl Session {
     }
 
     /// `HELLO`: the protocol, the largest payload, and whether this session may go on (0: `AUTH` first).
+    /// `SSB_WRITE` (LINK-73, HF-18): the SSB patch in records, each step queued for the store's owner, which alone
+    /// writes the region. Only the known stock patch is taken: the radio's on-screen question for another one (D15)
+    /// isn't asked over the link, so an unknown hash is refused before anything is erased.
+    fn ssb_write<S: ChannelStore>(&mut self, st: &S, p: &[u8], o: &mut Out) -> Status {
+        use crate::data::SsbWrite;
+        use ferrite_core::link::ssb::*;
+        let d = st.data();
+        let w = match p {
+            [CHECK] => {
+                if d.busy() {
+                    return Status::Busy;
+                }
+                match d.ssb() {
+                    Some(have) => {
+                        o.put(&[1]);
+                        o.put(&have.sha);
+                    }
+                    None => o.put(&[0]),
+                }
+                return Status::Ok;
+            }
+            [BEGIN, l0, l1, l2, l3, sha @ ..] if sha.len() == 32 => {
+                let len = le32(&[*l0, *l1, *l2, *l3]);
+                if !ferrite_core::ssb::len_valid(len) {
+                    return Status::BadArg;
+                }
+                let want = ferrite_core::ssb::Patch { len, sha: sha.try_into().unwrap() };
+                if want.sha != ferrite_core::ssb::KNOWN_SHA256 {
+                    o.put(b"ssb: not the stock patch Ferrite knows");
+                    return Status::Invalid;
+                }
+                if d.layout_found() != 0 {
+                    o.put(b"ssb: finish the update in Ferrite Console first");
+                    return Status::Invalid;
+                }
+                if d.ssb() == Some(want) {
+                    self.ssb = None;
+                    o.put(&[1]); // stored already: nothing written (flash wear)
+                    return Status::Ok;
+                }
+                if !d.ssb_write(SsbWrite::Begin) {
+                    return Status::Busy;
+                }
+                self.ssb = Some(want);
+                o.put(&[0]);
+                return Status::Ok;
+            }
+            [PROGRAM, o0, o1, bytes @ ..] => {
+                let Some(want) = self.ssb else { return Status::BadArg };
+                let off = u16::from_le_bytes([*o0, *o1]);
+                if !piece_ok(off as u32, bytes, want.len) {
+                    return Status::BadArg;
+                }
+                let mut b = [0xFFu8; PROGRAM_MAX];
+                b[..bytes.len()].copy_from_slice(bytes);
+                SsbWrite::Program { off, len: bytes.len() as u8, bytes: b }
+            }
+            [FINISH] => {
+                let Some(want) = self.ssb else { return Status::BadArg };
+                if !d.ssb_write(SsbWrite::Finish(want)) {
+                    return Status::Busy;
+                }
+                self.ssb = None;
+                return Status::Ok;
+            }
+            _ => return Status::BadArg,
+        };
+        if d.ssb_write(w) { Status::Ok } else { Status::Busy }
+    }
+
     fn hello<S: ChannelStore>(&mut self, app: &App, st: &S, dev: &Device, p: &[u8], o: &mut Out) -> Status {
         self.hellos = self.hellos.wrapping_add(1);
         // LINK-51: the first reserved byte's bit 0 asks for compression; granted while the shared block is free
@@ -753,7 +830,7 @@ impl Session {
         self.audio = 0; // LINK-13.5: listening ends with the session
         o.put(&[PROTOCOL, MAX_PAYLOAD as u8, self.authorised(app) as u8]);
         o.text(VERSION.as_bytes());
-        o.put(&[ferrite_core::link::build::of(dev.tx_built, app.dry_tx(), dev.bench)]); // LINK-35, TX-48
+        o.put(&[build_byte(app, dev)]); // LINK-35, TX-48, SELF-5.1
         // LINK-35.2 (decision 385): only what differs by build or session; everything else every radio has
         use ferrite_core::link::caps;
         let lz = if self.lz { caps::LZ } else { 0 };
@@ -806,7 +883,8 @@ impl Session {
         (self.session, self.cancelled, self.asm_len) = (false, false, 0);
     }
 
-    fn write(&mut self, app: &mut App, p: &[u8], o: &mut Out) -> Status {
+    /// `req` queues a store op, `own` reads your own ACARS frequencies (LINK-74).
+    fn write(&mut self, app: &mut App, req: &dyn Fn(Op) -> bool, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
         if p.len() < 7 {
             return Status::BadArg;
         }
@@ -832,6 +910,7 @@ impl Session {
             what::SETTINGS if idx == 0 => apply_settings(app, rec),
             what::APRS if idx == 0 => sub::aprs_apply(app, rec, o), // LINK-43
             what::RADIO if idx == 0 => radio_apply(app, rec), // LINK-66
+            what::ACARS_OWN if idx == 0 => acars_own_apply(app, req, own, rec, o), // LINK-74
             _ => Status::Refused,
         };
         if s == Status::Ok && self.session {
@@ -1251,7 +1330,7 @@ fn info<S: ChannelStore>(app: &App, st: &S, dev: &Device, o: &mut Out) -> Status
     o.put(&(settings_record(app, &mut Window { b: &mut [], from: 0, n: 0 }) as u16).to_le_bytes());
     o.put(&[app.set.region]);
     o.text(app.set.callsign.as_bytes());
-    o.put(&[ferrite_core::link::build::of(dev.tx_built, app.dry_tx(), dev.bench)]); // LINK-35, TX-48
+    o.put(&[build_byte(app, dev)]); // LINK-35, TX-48, SELF-5.1
     o.put(&ferrite_core::uid::bytes(dev.selftest.uid)); // LINK-35.1: the unique ID, zeros until read
     layouts(st, o); // LINK-62
     Status::Ok
@@ -1280,6 +1359,12 @@ pub(crate) fn lists_gen<S: ChannelStore>(st: &S) -> u32 {
 
 /// LINK-62, UPD-16 (decision 333): the layout this firmware stores, then the one the chip's data is in (the same
 /// when all is well; another: Console finishes the update), a byte each.
+/// LINK-35's build byte as `HELLO` and `INFO` send it: the kind, Dry TX, the bench bit and (SELF-5.1) the unofficial bit.
+fn build_byte(app: &App, dev: &Device) -> u8 {
+    use ferrite_core::link::build;
+    build::sent(build::of(dev.tx_built, app.dry_tx(), dev.bench), ferrite_core::OFFICIAL)
+}
+
 fn layouts<S: ChannelStore>(st: &S, o: &mut Out) {
     let own = ferrite_core::layout::LAYOUT_VERSION;
     let found = match st.data().layout_found() {
@@ -1366,7 +1451,8 @@ fn data_write<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> (Status, bool) 
         [PROGRAM, a0, a1, a2, a3, bytes @ ..] => {
             let addr = le32(&[*a0, *a1, *a2, *a3]);
             let n = bytes.len();
-            if n == 0 || n > PROGRAM_MAX || addr / PAGE != (addr + n as u32 - 1) / PAGE {
+            // the last byte's address checked: near the top of the address space it overflowed (found by fuzzing)
+            if n == 0 || n > PROGRAM_MAX || addr.checked_add(n as u32 - 1).is_none_or(|end| addr / PAGE != end / PAGE) {
                 return (Status::BadArg, false);
             }
             if !allowed(addr, n as u32) || !ferrite_core::layout::writable(addr, n as u32) || stores_own(addr, n as u32) {
@@ -1385,7 +1471,23 @@ fn data_write<S: ChannelStore>(st: &S, p: &[u8], o: &mut Out) -> (Status, bool) 
         }
         _ => return (Status::BadArg, false),
     };
-    if !st.data().data_write(w) {
+    // SSTV-4.5: a write inside the picture slots is a picture's: the store's own job, the store left running
+    let pic = match w {
+        DataWrite::Erase(a) => ferrite_core::layout::in_pictures(a, SECTOR),
+        DataWrite::Program { addr, len, .. } => ferrite_core::layout::in_pictures(addr, len as u32),
+        DataWrite::Stamp => false,
+    };
+    // A write the chip failed is said so, not `busy`. On the radio a write fails after its answer, so the next one
+    // tells it (and isn't queued); Console sends that one again for a while, as for `busy` (it once helped).
+    if st.data().write_failed() {
+        o.put(b"flash: a write failed");
+        return (Status::Invalid, false);
+    }
+    if !if pic { st.data().picture_write(w) } else { st.data().data_write(w) } {
+        if st.data().write_failed() {
+            o.put(b"flash: a write failed");
+            return (Status::Invalid, false);
+        }
         return (Status::Busy, false);
     }
     (Status::Ok, w == DataWrite::Stamp)
@@ -1465,7 +1567,7 @@ fn radio_apply(app: &mut App, rec: &[u8]) -> Status {
     app.change(crate::Item::Watch, watch as i32 - app.watch as i32);
     app.change(crate::Item::BatterySave, bsave as i32 - app.bsave as i32);
     if let Some(sound) = sound.filter(|&s| s != app.aprs_cfg().sound) {
-        app.set_aprs(crate::aprs::AprsCfg { sound, ..app.aprs_cfg() });
+        app.edit_aprs(sound as i32, |c, v| c.sound = v as u8);
     }
     Status::Ok
 }
@@ -1538,7 +1640,7 @@ fn name_of<const N: usize>(b: &[u8]) -> Option<Buf<N>> {
 /// commands, events or audio.
 fn transfer(ty: u8, p: &[u8]) -> bool {
     match ty {
-        msg::READ | msg::WRITE | msg::DELETE | msg::BEGIN | msg::USED | msg::READ_MANY | msg::WRITE_MANY | msg::LOG_READ | msg::HEARD | msg::MSGS | msg::STOCK_RESTORE | msg::DATA_READ | msg::DATA_WRITE => true,
+        msg::READ | msg::WRITE | msg::DELETE | msg::BEGIN | msg::USED | msg::READ_MANY | msg::WRITE_MANY | msg::LOG_READ | msg::HEARD | msg::MSGS | msg::STOCK_RESTORE | msg::DATA_READ | msg::DATA_WRITE | msg::SSB_WRITE => true,
         msg::STREAM => p.first().is_some_and(|&t| t != msg::UI),
         _ => false,
     }
@@ -1588,7 +1690,7 @@ fn record<S: ChannelStore>(st: &S, w: u8, idx: u16, win: &mut Window) -> Status 
     Status::Ok
 }
 
-fn read(app: &App, fix: Option<crate::data::Fix>, p: &[u8], o: &mut Out) -> Status {
+fn read(app: &App, fix: Option<crate::data::Fix>, own: &dyn Fn() -> [u32; crate::acars::OWN], p: &[u8], o: &mut Out) -> Status {
     if p.len() < 6 {
         return Status::BadArg;
     }
@@ -1600,6 +1702,8 @@ fn read(app: &App, fix: Option<crate::data::Fix>, p: &[u8], o: &mut Out) -> Stat
         what::SETTINGS if idx == 0 => _ = settings_record(app, &mut win),
         what::APRS if idx == 0 => sub::aprs_record(app, &mut win), // LINK-43
         what::RADIO if idx == 0 => radio_record(app, fix, &mut win), // LINK-66
+        // LINK-74: your own ACARS frequencies, from flash
+        what::ACARS_OWN if idx == 0 => own().iter().for_each(|f| win.put(&f.to_le_bytes())),
         _ => return Status::BadArg,
     }
     let total = win.n;
@@ -1758,6 +1862,40 @@ fn log_record(o: &mut Out, seq: u32, e: &crate::data::Event) -> bool {
     true
 }
 
+/// LINK-41.4 (ferrite#147): what the radio's channel editor can't produce: power past High, busy lockout past On,
+/// squelch past 9 (10 is the slot's own level), a tone word that is neither CTCSS 60.0-260.0 Hz nor DCS D000-D777,
+/// a name ending in a space. Console showed these as other values or refused the row.
+fn out_of_range(c: &Channel, name: &[u8; 16]) -> Option<&'static str> {
+    let g = &c.cfg;
+    if g.power > 2 {
+        return Some("power: 0 to 2");
+    }
+    if g.busy > 1 {
+        return Some("busy: 0 or 1");
+    }
+    if g.squelch > crate::slot::SQ_GLOBAL {
+        return Some("squelch: 0 to 9, or 10 for the slot's own");
+    }
+    if !tone_word_ok(g.rx_tone) || !tone_word_ok(g.tx_tone) {
+        return Some("tone: CTCSS 60.0-260.0 Hz or DCS D000-D777");
+    }
+    if name.iter().rev().find(|&&b| b != 0) == Some(&b' ') {
+        return Some("name: no trailing space");
+    }
+    None
+}
+
+/// A tone word as the editors write it (CHAN-3): 0 none, CTCSS in 0.1 Hz (TONE-15's range), or DCS with its code.
+fn tone_word_ok(t: u16) -> bool {
+    use crate::screens::tones::{CTCSS_MAX, CTCSS_MIN};
+    use crate::slot::{DCS_FLAG, DCS_INV};
+    match t {
+        0 => true,
+        _ if t & DCS_FLAG == 0 => (CTCSS_MIN..=CTCSS_MAX).contains(&t),
+        _ => t & !(DCS_FLAG | DCS_INV) <= 0o777,
+    }
+}
+
 /// LINK-41.1: room for one more record of a `WRITE_MANY` of `what`: the App holds no write, and for a channel the
 /// store's queue has room (behind channel writes only), for anything else the store is idle (a zone may need the
 /// one before it stored).
@@ -1777,6 +1915,26 @@ fn apply_settings(app: &mut App, rec: &[u8]) -> Status {
     if new.lpm != old.lpm {
         app.set_lpm_mode(new.lpm); // PWR-24.1: as the menu turns it (On goes in, Off comes out)
     }
+    Status::Ok
+}
+
+/// LINK-74, ACARS-3.2: your own ACARS frequencies written: each in the airband or 0, else the whole record refused
+/// with the reason; queued for the store only when it changes, and the ACARS screen's pick follows at once.
+fn acars_own_apply(app: &mut App, req: &dyn Fn(Op) -> bool, cur: &dyn Fn() -> [u32; crate::acars::OWN], rec: &[u8], o: &mut Out) -> Status {
+    use crate::acars::{OWN, OWN_RANGE};
+    if rec.len() != ferrite_core::link::ACARS_OWN_LEN {
+        return Status::BadArg;
+    }
+    let own: [u32; OWN] = core::array::from_fn(|i| le32(&rec[4 * i..]));
+    if own.iter().any(|f| *f != 0 && !OWN_RANGE.contains(f)) {
+        o.put(b"ACARS: 118.000 to 137.000 MHz");
+        return Status::Invalid;
+    }
+    // the same list again costs no erase (a change rewrites the sector: one erase)
+    if cur() != own && !req(Op::AcarsOwn(own)) {
+        return Status::Busy;
+    }
+    app.acars_own_load(&own);
     Status::Ok
 }
 
@@ -1827,8 +1985,15 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             if !st.zone_room(c.zone, idx) {
                 return invalid(o, crate::text::load(crate::term::cmd::ZONE_FULL).or(b"zone: full")); // CHAN-35
             }
-            if !crate::slot::slot_mode_ok(c.cfg.mode) || c.cfg.step as usize >= STEPS.len() {
+            // LINK-41: the radio's editors' checks: an HF channel (below 64 MHz) takes the modes HF mode has there,
+            // USB, LSB and CW included (CHAN-26; Console#50: a CHIRP CSV's SSB channels, even Console's own export,
+            // were refused)
+            let mode_ok = crate::slot::slot_mode_ok(c.cfg.mode) || c.is_hf() && crate::screens::hf::channel_mode_ok(c.rx, c.cfg.mode);
+            if !mode_ok || c.cfg.step as usize >= STEPS.len() {
                 return invalid(o, "mode or step out of range".as_bytes());
+            }
+            if let Some(m) = out_of_range(&c, &name) {
+                return invalid(o, m.as_bytes());
             }
             if let Err(m) = crate::term::cmd::check(&c) {
                 return invalid(o, m.as_bytes());
@@ -1878,6 +2043,10 @@ fn apply<S: ChannelStore>(app: &mut App, st: &S, w: u8, idx: u16, rec: &[u8], o:
             let Some(nm) = name_of::<16>(&name).filter(|n| !n.as_bytes().is_empty()) else { return invalid(o, "name: 1 to 16 printable characters".as_bytes()) };
             if c.resume > 12 {
                 return invalid(o, "resume out of range".as_bytes());
+            }
+            // LINK-41.3 (ferrite#148): a priority channel is a channel number (0-3999), as the zone editor picks it
+            if c.pri.iter().flatten().any(|&n| n >= crate::chan::MAX_CHANNELS) {
+                return invalid(o, "priority channel out of range".as_bytes());
             }
             request(st, Op::PutZone(idx, nm, c))
         }
@@ -1949,7 +2118,7 @@ pub mod state;
 mod sub;
 pub mod z;
 /// LINK-43: the APRS record's length, for Ferrite Console (which reads its layout from this crate).
-pub use sub::{APRS_REC, APRS_REPLY_AT, APRS_TEXT_AT};
+pub use sub::{APRS_REC, APRS_REPLY_AT, APRS_RETRIES_AT, APRS_TEXT_AT};
 
 #[cfg(test)]
 pub(crate) mod tests;

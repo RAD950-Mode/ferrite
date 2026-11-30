@@ -207,7 +207,7 @@ fn dtmf_dialer() {
 #[test]
 fn aprs_mode_compose() {
     let mut r = Radio::new();
-    r.run("menu 0 5 3; press OK; expect text \"APRS mode On\"");
+    r.run("menu 0 5 3; press OK; press OK; expect text \"APRS mode On\""); // APRS-29.2: Off, Tracker, On
     r.run("home; expect text \"APRS\"; press SLOT; press SLOT");
     assert_eq!(r.sim.app().active(), 2);
     r.run("down PTT; wait 300ms; up PTT; wait 300ms; expect screen \"Compose message\"");
@@ -226,10 +226,10 @@ fn aprs_heard_list() {
 #[test]
 fn message_and_led_double_flash() {
     let mut r = Radio::new();
-    r.run("menu 0 0; expect text \"Inbox 1 unread\"; home");
+    r.run("menu 0 0; expect text \"Inbox 2 unread\"; home"); // a message and a page (DEC-22)
     r.event(Event::Message);
     r.expect_text("VE3KPW-9");
-    r.run("menu 0 0; expect text \"Inbox 2 unread\"; home");
+    r.run("menu 0 0; expect text \"Inbox 3 unread\"; home");
     r.event(Event::ScreenOff).wait(500);
     assert!(r.sim.dark());
     // Over 2 s: two short green flashes 250 ms apart.
@@ -410,28 +410,50 @@ fn power_cycle_keeps_settings() {
     assert_eq!(r.sim.app().slot(0).freq(), mhz(446) + 10_000);
 }
 
-/// POCSAG on: a slot on the pager frequency decodes the fake system's pages into a toast and the inbox (DEC-4,
-/// DEC-7, DEC-18).
+/// POCSAG on: Decode (0 4 2 2) is Pager mode, slot C on the pager frequency with nothing to retune; the fake
+/// system's pages come as a toast, into the mail badge, onto C's pager card and into Messages (DEC-4, DEC-7, DEC-18,
+/// DEC-20, DEC-22).
 #[test]
 fn pocsag_page_with_popups() {
     let mut r = Radio::new();
-    r.run("menu 0 4 2 1; press OK; expect text \"Decode On\"");
-    r.run("home; press SLOT; press VM; type 439987; press OK; wait 1s");
-    r.run("wait 21s; expect text \"Pager\"");
-    r.run("menu 0 0; expect text \"Inbox 1 unread\""); // INBOX-3.1: a page is the log's, not the mail badge's
+    r.run("menu 0 4 2 2; press OK; expect text \"Decode On\"");
+    r.run("home; wait 1s; expect text \"No pages yet\"");
+    let toast = (0..44).any(|_| {
+        r.wait(500);
+        r.has("Pager 12345")
+    });
+    assert!(toast, "the page's toast (Popups on)");
+    r.run("wait 1s; expect text \"1 page\"");
+    r.run("menu 0 0; expect text \"Inbox 3 unread\""); // DEC-22: the sample's message and page, and this page
+    r.run("menu 0 5 2; expect text \"Page\"");
 }
 
 /// Popups off: a page still goes to the inbox, but no toast shows (DEC-7).
 #[test]
 fn pocsag_page_without_popups() {
     let mut r = Radio::new();
-    r.run("menu 0 4 2 1; press OK; menu 0 4 4; press OK; expect text \"Popups Off\"");
-    r.run("home; press SLOT; press VM; type 439987; press OK; wait 1s");
+    r.run("menu 0 4 2 2; press OK; menu 0 4 4; press OK; expect text \"Popups Off\"");
+    r.run("home; wait 1s");
     for _ in 0..21 {
         r.wait(1000);
-        r.expect_no_text("Pager");
+        r.expect_no_text("Pager 12345");
     }
-    r.run("menu 0 0; expect text \"Inbox 1 unread\""); // INBOX-3.1
+    r.run("menu 0 0; expect text \"Inbox 3 unread\""); // DEC-22
+}
+
+/// DEC-21: in Pager mode OK on C opens the pager list on Pages, and PTT there opens Pages; nothing keys.
+#[test]
+fn pager_card_ok_and_ptt_open_pages() {
+    let mut r = Radio::new();
+    r.run("menu 0 5 3; press LEFT; expect text \"Pager\"; home; wait 1s");
+    while r.sim.app().active() != 2 {
+        r.press(Key::Slot).wait(300);
+    }
+    r.expect_text("OK Pages");
+    r.run("press OK; expect text \"Pager slot\"; press OK; expect screen \"Event log\"; expect text \"NET TONIGHT\"");
+    r.run("home; wait 500ms");
+    r.run("down PTT; wait 300ms; expect screen \"Event log\"; up PTT");
+    assert!(!r.sim.radio().live.tx.keyed, "no key-up on the pager slot");
 }
 
 /// The crossband repeater refuses to start with both sides on one chip, and says why (XB-2).
@@ -515,11 +537,64 @@ fn strip_beside_broadcast() {
 #[test]
 fn messages_mark_all_read_and_delete_all() {
     let mut r = Radio::new();
-    r.run("menu 0 0; expect text \"Inbox 1 unread\"");
+    r.run("menu 0 0; expect text \"Inbox 2 unread\""); // a message and a page (DEC-22)
     r.run("menu 0 5 2; hold OK; expect text \"Mark all read\"; press DOWN; press DOWN; press DOWN; press DOWN; press OK; wait 300ms");
     r.run("menu 0 0; expect text \"Inbox Empty\"");
     r.run("menu 0 5 2; wait 300ms; expect text \"VE3KPW-9\"");
     r.run("menu 0 5 2; hold OK; press DOWN; press DOWN; press DOWN; press DOWN; press DOWN; press OK; wait 300ms; press OK; wait 300ms");
     r.run("menu 0 5 2; wait 300ms");
     r.expect_no_text("VE3KPW-9");
+}
+
+/// HOME-3.1: the layout changed while home is up (the terminal's `set 0 7 2`, as on black on Nov 18, 2026, or
+/// Console) repaints the whole of home: the three cards stayed behind under single + scope's one card. The screen
+/// must match, pixel for pixel, a radio that came to that layout through a screen change (MENU, BACK).
+#[test]
+fn layout_change_on_home_leaves_nothing_behind() {
+    for (to, name) in [(1, "Single + scope"), (2, "Watch + activity")] {
+        let line = format!("\r:set 0 7 2 {name}\r");
+        let mut a = Radio::new();
+        let mut b = Radio::new();
+        for r in [&mut a, &mut b] {
+            r.wait(1000);
+            r.sim.term_feed(line.as_bytes());
+            r.wait(400);
+        }
+        assert_eq!(a.sim.app().home_layout(), to);
+        a.wait(400); // the same time as b's two presses
+        b.press(Key::Menu).press(Key::Exit);
+        a.wait(600);
+        b.wait(600);
+        let (pa, pb) = (a.sim.screen_rgb(), b.sim.screen_rgb());
+        let rows: Vec<usize> = (0..320).filter(|y| (0..240).any(|x| pa[y * 240 + x] != pb[y * 240 + x])).collect();
+        assert!(rows.is_empty(), "{name}: rows {:?}..{:?} differ from a fresh home", rows.first(), rows.last());
+    }
+}
+
+/// A VFO set to FM where the region's default is NFM (Europe) stays FM through a slot switch and a power cycle
+/// (PWR-17.1); only a band change brings the new band's mode (NAV-2, VFO-4). From a Discord report (ferrite#97).
+#[test]
+fn vfo_fm_survives_slot_switch_and_power_cycle() {
+    use ferrite_core::txplan::Region;
+    let mut r = Radio::new();
+    r.sim.app_mut().settings_mut().set_region(Some(Region::Europe));
+    r.sim.term_feed(b"\r:slot a vfo 145.500 fm active\r");
+    r.wait(400);
+    let _ = r.sim.term_take();
+    r.run("home; wait 500ms");
+    let mode = |r: &Radio| (r.sim.app().slot(0).vfo_mode, r.sim.app().slot(0).cfg.mode);
+    assert_eq!(mode(&r), (true, 0), "A is a VFO on FM");
+    r.run("press SLOT; wait 300ms; press SLOT; wait 300ms; press SLOT; wait 500ms");
+    assert_eq!(r.sim.app().active(), 0, "back on A");
+    assert_eq!(mode(&r), (true, 0), "a slot switch keeps FM");
+    r.run("wait 3s");
+    r.event(Event::PowerSwitch);
+    r.wait(3000);
+    r.event(Event::PowerSwitch);
+    r.wait(4000);
+    r.expect_screen("Home");
+    assert_eq!(mode(&r), (true, 0), "a power cycle keeps FM");
+    assert_eq!(r.sim.app().slot(0).vfo, mhz(145) + 50_000);
+    r.run("press RIGHT; wait 300ms; press LEFT; wait 500ms");
+    assert_eq!(mode(&r), (true, 1), "a band change brings the band's NFM (NAV-2)");
 }

@@ -42,8 +42,9 @@ enum Tx {
     Idle,
     /// [`Aprs::frame`] (a `what`) waits for a clear moment (APRS-10, APRS-29).
     Clearing { what: &'static str },
-    /// Keyed for [`Aprs::frame`], waiting for the Radio task; whether it is a beacon (APRS-53's Sent page).
-    Keying { at_ms: u32, beacon: bool },
+    /// Keyed for [`Aprs::frame`] (a `what`: a beacon goes on APRS-53's Sent page, a KISS frame on the KISS
+    /// card's count), waiting for the Radio task; its refusal count when asked (TX-50: a new one is ours).
+    Keying { at_ms: u32, what: &'static str, refusals: u8 },
     Playing { at_ms: u32 },
 }
 
@@ -75,13 +76,10 @@ impl Aprs {
     /// A byte from the KISS port, the cable or Bluetooth (KISS-6; TERM-2's route on the cable).
     pub fn kiss_in(&mut self, b: u8) {
         let Some(r) = self.kiss.push(b) else { return };
-        if !r.for_single_port() {
-            return; // KISS-11: one port, port 0
-        }
-        // KISS-11: the shortest AX.25 frame is two addresses and a control byte (15). KISS-12: only data acts;
-        // settings change `params`, and hardware commands (PTT tests, a frequency set, a save) do nothing
-        if let kiss::Command::Data(d) = self.params.apply(&r) {
-            if self.kiss_q.is_none() && (15..=FRAME_MAX).contains(&d.len()) {
+        // KISS-11: port 0; the shortest AX.25 frame is two addresses and a control byte (15). KISS-12: only data
+        // acts; settings change `params`, and hardware commands (PTT tests, a frequency set, a save) do nothing
+        if let Some(d) = ferrite_app::aprs_live::kiss_frame(&r, &mut self.params) {
+            if self.kiss_q.is_none() {
                 let mut f = Frame { len: d.len() as u16, txdelay_10ms: self.params.tx_delay, fx25: 0, level: 1, b: [0; FRAME_MAX] };
                 f.b[..d.len()].copy_from_slice(d);
                 self.kiss_q = Some(f);
@@ -121,6 +119,7 @@ impl Aprs {
         let kiss_on = app.kiss_on(); // PWR-24: none in Low Power Mode. KISS-9: C is the APRS slot meanwhile (`App::aprs_c`)
         let on = app.aprs_on();
         let send = app.aprs_sending();
+        let paused = app.auto_tx_paused(); // TX-51: HF mode, the scope, the counter, tone search, the satellite screen
         let decode = on || kiss_on || app.aprs_flag_decode(); // APRS-22
         // KISS-13: a client's frame doesn't outlive KISS (nor wait in Low Power Mode, PWR-24).
         if !kiss_on {
@@ -132,7 +131,10 @@ impl Aprs {
         if decode != self.on && DSP.try_send(DspCmd::Decoder(if decode { DecoderKind::Afsk } else { DecoderKind::Off })).is_ok() {
             self.on = decode;
         }
-        let now_s = now_ms / 1000;
+        // Seconds since power-on from the 64-bit count, never going back: `now_ms / 1000` went back to 0 after 49.7
+        // days, and our messages being tried (APRS-13.6), a digipeat waiting and the beacon's timer then waited
+        // another 49.7 days for the clock to come round (found by fuzz_aprs_clock).
+        let now_s = embassy_time::Instant::now().as_secs() as u32;
         // Frames heard (APRS-3, APRS-6), and FX.25 blocks corrected here (APRS-44: 3 to 13 ms of this task's
         // time, not the DSP task's).
         while let Ok(h) = APRS_RX.try_receive() {
@@ -193,8 +195,18 @@ impl Aprs {
             // APRS-32: a retry heard again after a power cycle is in the store already (acked all the same).
             if let Some((from, text)) = rx.inbound.filter(|(f, t)| !store.message_heard(f.as_bytes(), rx.inbound_id.as_bytes(), t.as_bytes())) {
                 app.notify_message(from.as_bytes(), text.as_bytes()); // INBOX-3.1
-                store.message_to_us(from.as_bytes(), text.as_bytes(), rx.inbound_id.as_bytes());
+                store.message_to_us(from.as_bytes(), text.as_bytes(), rx.inbound_id.as_bytes(), rx.inbound_to.as_bytes());
                 store.log(&log_event(app.aprs_freq(), from.as_bytes(), text.as_bytes())); // INBOX-6
+            }
+            // APRS-6.4: a message to everyone: a quiet toast, and the event log ("To CQ: ...")
+            if let Some((from, to, text)) = rx.notice {
+                app.notify_notice(from.as_bytes(), to.as_bytes(), text.as_bytes());
+                let mut t = ferrite_ui::text::Buf::<80>::new();
+                t.push(b"To ");
+                t.push(to.as_bytes());
+                t.push(b": ");
+                t.push(text.as_bytes());
+                store.log(&log_event(app.aprs_freq(), from.as_bytes(), t.as_bytes()));
             }
             if let Some((peer, text, st)) = rx.state {
                 store.message_state(peer.as_bytes(), text.as_bytes(), st);
@@ -222,13 +234,18 @@ impl Aprs {
             // APRS-10.1: APRS mode or beacons turned off (or Low Power Mode, or KISS) while it waited: dropped,
             // never keyed on C's own channel.
             &Tx::Clearing { what } if !send.may_send(what) => self.tx = Tx::Idle,
+            // TX-51.2: an ack or a digipeat would be stale once the mode ends: dropped
+            &Tx::Clearing { what: "Ack" | "Digipeat" } if paused => self.tx = Tx::Idle,
+            // TX-24.2: another key-up under way (an SSTV picture, PTT): waited out, not timed against the channel;
+            // TX-51.1: so is HF mode, the scope, the counter, tone search or the satellite screen
+            Tx::Clearing { .. } if app.tx_busy() || paused => {}
             &Tx::Clearing { what } => {
-                let busy = live.slots[SLOT_C as usize].squelch_open;
+                let busy = live.slots[SLOT_C as usize].carrier; // SQL-13.1
                 let r = self.random();
                 match self.clear.poll(now_ms, busy, r) {
                     Clear::Wait => {}
                     Clear::Send => {
-                        self.tx = if transmit::data_key(app, SLOT_C, extra.cfg().power, what.as_bytes()) { Tx::Keying { at_ms: now_ms, beacon: what == "Beacon" } } else { Tx::Idle };
+                        self.tx = if transmit::data_key(app, SLOT_C, extra.cfg().power, what.as_bytes()) { Tx::Keying { at_ms: now_ms, what, refusals: live.tx.refusals } } else { Tx::Idle };
                     }
                     Clear::GiveUp => {
                         let w = what.as_bytes();
@@ -238,14 +255,30 @@ impl Aprs {
                     }
                 }
             }
-            &Tx::Keying { at_ms, beacon } => {
+            &Tx::Keying { at_ms, what, refusals } => {
                 if live.tx.keyed && live.tx.slot == SLOT_C {
                     AFSK_TX.signal(self.frame);
-                    if beacon {
+                    if what == "Beacon" {
                         extra.aprs.beacon_sent(now_s); // APRS-53: on the Sent page
                         extra.changed();
                     }
+                    if what == "KISS" {
+                        extra.kiss_sent(); // APRS-17.2: a frame that goes out, not one only asked for
+                    }
                     self.tx = Tx::Playing { at_ms: now_ms };
+                } else if let Some(why) = transmit::data_refused(&live.tx, refusals) {
+                    // TX-50: the Radio task refused it (duty limit, battery, busy channel, calibration ...): said,
+                    // and our own frames logged, as a frame the channel kept busy is; never counted as sent
+                    transmit::data_unkey(app, SLOT_C);
+                    let why = transmit::short(why).as_bytes();
+                    transmit::not_sent(app, what.as_bytes(), why);
+                    if what != "KISS" {
+                        let mut t = Buf::<48>::new();
+                        t.push(b"not sent: ");
+                        t.push(why);
+                        store.log(&log_event(app.aprs_freq(), what.as_bytes(), t.as_bytes()));
+                    }
+                    self.tx = Tx::Idle;
                 } else if now_ms.wrapping_sub(at_ms) > KEY_WAIT_MS {
                     transmit::data_unkey(app, SLOT_C); // refused by the Radio task (its toast says why)
                     self.tx = Tx::Idle;
@@ -260,17 +293,28 @@ impl Aprs {
             // KISS-2: the app's frame, exempt from the 30 s spacing, once the channel is clear (p-persistence).
             // KISS-13: a frame the channel stays busy for gives up after APRS-10's 5 s (the client resends as it
             // sees fit), so it neither waits for ever nor holds back the frames after it.
-            Tx::Idle if kiss_on && self.kiss_q.is_some() && now_ms.wrapping_sub(self.kiss_at) >= CLEAR_WAIT_MS => self.kiss_q = None,
-            Tx::Idle if kiss_on && self.kiss_q.is_some() => {
-                let busy = live.slots[SLOT_C as usize].squelch_open;
+            // TX-51.3 (HF-7): one that waited out a paused mode is refused with the reason.
+            Tx::Idle if kiss_on && self.kiss_q.is_some() && now_ms.wrapping_sub(self.kiss_at) >= CLEAR_WAIT_MS => {
+                self.kiss_q = None;
+                if let Some(why) = app.auto_tx_pause() {
+                    transmit::not_sent(app, b"KISS", why.as_bytes());
+                }
+            }
+            // TX-51.3: and while automatic transmissions are paused it just waits (within KISS-13's 5 s).
+            Tx::Idle if kiss_on && self.kiss_q.is_some() && !app.tx_busy() && !paused => {
+                let busy = live.slots[SLOT_C as usize].carrier; // SQL-13.1
                 let r = self.random();
                 if self.access.may_send(&self.params, now_ms, busy, r) {
                     self.frame = self.kiss_q.take().unwrap();
                     if transmit::data_key(app, SLOT_C, extra.cfg().power, b"KISS") {
-                        extra.kiss_sent(); // APRS-17.2
-                        self.tx = Tx::Keying { at_ms: now_ms, beacon: false };
+                        self.tx = Tx::Keying { at_ms: now_ms, what: "KISS", refusals: live.tx.refusals };
                     }
                 }
+            }
+            // TX-51.1, TX-51.2: paused, beacons and our messages wait for the mode's end; acks and digipeats go
+            Tx::Idle if paused && now_s != self.last_s => {
+                self.last_s = now_s;
+                extra.aprs.paused();
             }
             Tx::Idle if now_s != self.last_s => {
                 self.last_s = now_s;

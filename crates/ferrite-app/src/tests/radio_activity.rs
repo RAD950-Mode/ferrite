@@ -121,9 +121,80 @@ fn rx_only_build_and_battery_refuse() {
 fn radio_refusal_shows() {
     let mut t = ready();
     ptt(&mut t, true);
-    t.live.tx = ferrite_core::msg::TxLive { keyed: false, slot: 0, mic: 0, refused: Some(Refusal::Locked), dtmf_sent: 0, voice: false, ptt_stuck: 0 };
+    t.live.tx = ferrite_core::msg::TxLive { keyed: false, slot: 0, mic: 0, refused: Some(Refusal::Locked), refusals: 1, dtmf_sent: 0, voice: false, ptt_stuck: 0, mic_src: 0 };
     t.wait(100);
     assert_eq!(refused(&t), Some(Refusal::Locked));
+}
+
+/// TX-50: an earlier refusal still in the Radio task's status doesn't end the next key-up: the screen used to read it
+/// as this key-up's answer, drop its keyed state and never unkey, while the Radio task keyed (the carrier stayed up
+/// to its 605 s backstop; a review of Nov 20, 2026). Only a refusal after the key-up counts, and it unkeys too.
+#[test]
+fn an_old_refusal_doesnt_end_the_next_key_up() {
+    let mut t = ready();
+    // an earlier refusal, answered and gone
+    ptt(&mut t, true);
+    t.live.tx = ferrite_core::msg::TxLive { keyed: false, slot: 0, refused: Some(Refusal::Battery), refusals: 1, ..Default::default() };
+    t.wait(100);
+    assert_eq!(refused(&t), Some(Refusal::Battery));
+    ptt(&mut t, false);
+    t.tap(Key::Exit);
+    t.cmds();
+    // PTT again; the Radio task hasn't answered yet: its status still holds the old refusal
+    ptt(&mut t, true);
+    t.wait(100);
+    assert_eq!(refused(&t), None, "the old refusal isn't this key-up's");
+    assert!(t.app.radio.keyed.is_some(), "still keyed");
+    // let go: the unkey goes
+    t.cmds();
+    ptt(&mut t, false);
+    assert!(t.cmds().contains(&RadioCmd::Transmit { slot: 0, on: false }), "PTT up unkeys");
+    // a refusal after the key-up still ends it, with an unkey in case the Radio task keyed
+    ptt(&mut t, true);
+    t.cmds();
+    t.live.tx.refusals = 2;
+    t.wait(100);
+    assert_eq!(refused(&t), Some(Refusal::Battery));
+    assert!(t.cmds().contains(&RadioCmd::Transmit { slot: 0, on: false }), "unkeyed all the same");
+}
+
+/// TX-50: the refusal count wraps (u8): a refusal after the key-up is still taken when the count went past 255.
+#[test]
+fn a_refusal_counted_past_255_is_taken() {
+    let mut t = ready();
+    t.live.tx.refusals = 255;
+    t.wait(50);
+    ptt(&mut t, true);
+    assert_eq!(t.app.radio.refusals_at_key, 255);
+    t.live.tx = ferrite_core::msg::TxLive { keyed: false, slot: 0, refused: Some(Refusal::Battery), refusals: 0, ..Default::default() };
+    t.wait(100);
+    assert_eq!(refused(&t), Some(Refusal::Battery));
+}
+
+/// TX-50: a refusal for another slot doesn't end this one's key-up.
+#[test]
+fn another_slots_refusal_is_not_this_ones() {
+    let mut t = ready();
+    ptt(&mut t, true);
+    t.live.tx = ferrite_core::msg::TxLive { keyed: false, slot: 2, refused: Some(Refusal::Battery), refusals: 1, ..Default::default() };
+    t.wait(100);
+    assert_eq!(refused(&t), None);
+    assert!(t.app.radio.keyed.is_some());
+}
+
+/// TX-50: PTT again from the refused screen is a new key-up: the refusal it showed isn't taken again for it.
+#[test]
+fn ptt_again_from_the_refused_screen_starts_over() {
+    let mut t = ready();
+    ptt(&mut t, true);
+    t.live.tx = ferrite_core::msg::TxLive { keyed: false, slot: 0, refused: Some(Refusal::Hot), refusals: 1, ..Default::default() };
+    t.wait(100);
+    assert_eq!(refused(&t), Some(Refusal::Hot));
+    ptt(&mut t, false);
+    ptt(&mut t, true); // PTT again tries again (TxRefused's ptt)
+    t.wait(100);
+    assert_eq!(refused(&t), None, "the old refusal isn't this key-up's");
+    assert!(t.app.radio.keyed.is_some());
 }
 
 /// TX-30.3: unkey at the timeout (0 8 1, 120 s by default), home with a toast.
@@ -312,7 +383,7 @@ fn scan_screen() {
     t.tap(Key::Side(2));
     assert!(matches!(t.app.screen(), Screen::Scan(_)));
     assert!(t.cmds().contains(&RadioCmd::Scan { slot: 0, on: true }));
-    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, squelch_open: true, rssi: -80, hits: 1, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, squelch_open: true, carrier: true, rssi: -80, hits: 1, ..Default::default() };
     t.wait(100);
     assert_eq!(t.app.radio.hits[0].what, mhz(146) + 94_000, "the hit is listed");
     t.tap(Key::Star);
@@ -330,7 +401,7 @@ fn scan_hit_list() {
     t.tap(Key::Side(2));
     let (a, b) = (mhz(146) + 94_000, mhz(147) + 30_000);
     for (n, f) in [(1, a), (2, b), (3, a), (4, a)] {
-        t.live.slots[0] = SlotLive { freq: f, last_hit: f, scanning: true, squelch_open: true, rssi: -80, hits: n, ..Default::default() };
+        t.live.slots[0] = SlotLive { freq: f, last_hit: f, scanning: true, squelch_open: true, carrier: true, rssi: -80, hits: n, ..Default::default() };
         t.wait(100);
         t.live.slots[0].squelch_open = false;
         t.wait(100);
@@ -368,7 +439,7 @@ fn scan_direction() {
     t.cmds();
     t.tap(Key::Down);
     assert!(t.cmds().contains(&RadioCmd::ScanDir { slot: 0, up: false, resume: false }));
-    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, held: true, squelch_open: true, rssi: -80, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, held: true, squelch_open: true, carrier: true, rssi: -80, ..Default::default() };
     t.wait(100);
     t.tap(Key::Up);
     assert!(t.cmds().contains(&RadioCmd::ScanDir { slot: 0, up: true, resume: true }));
@@ -385,7 +456,7 @@ fn scan_skip_for_good() {
     t.app.set_channel(0, z, 0, &st);
     let c = st.zone_at(z, 1).unwrap();
     t.tap(Key::Side(2));
-    t.live.slots[0] = SlotLive { freq: c.rx, scanning: true, held: true, squelch_open: true, rssi: -80, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: c.rx, scanning: true, held: true, squelch_open: true, carrier: true, rssi: -80, ..Default::default() };
     t.wait(100);
     t.cmds();
     t.tap(Key::Hash);
@@ -397,7 +468,7 @@ fn scan_skip_for_good() {
     // A band scan (VFO) keeps no list.
     let mut t = T::new();
     t.tap(Key::Side(2));
-    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, held: true, squelch_open: true, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, held: true, squelch_open: true, carrier: true, ..Default::default() };
     t.wait(100);
     t.tap(Key::Hash);
     assert!(t.app.pop_write().is_none());
@@ -411,7 +482,7 @@ fn ptt_while_scanning() {
     let mut t = ready();
     let f0 = t.freq();
     t.tap(Key::Side(2));
-    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, held: true, squelch_open: true, rssi: -80, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: mhz(146) + 94_000, scanning: true, held: true, squelch_open: true, carrier: true, rssi: -80, ..Default::default() };
     t.wait(100);
     t.cmds();
     ptt(&mut t, true);
@@ -545,6 +616,31 @@ fn hold_0_home_channel_toast() {
     assert_eq!(toast.head.as_bytes(), b"Home channel");
     assert!(!toast.body.is_empty());
     t.app.key_up(Key::Digit(0), t.t, &s);
+}
+
+/// SQL-7.1: SIDE1 held past its long press (the hold's monitor) then the knob: the monitor ends as the level is
+/// set, so the squelch opens and closes with it (a review of Nov 20, 2026: it stayed open, "you hear it" at any
+/// level). A monitor latched with a tap stays on.
+#[test]
+fn setting_the_level_ends_the_holds_monitor() {
+    let mut t = T::new();
+    let s = store();
+    t.app.key_down(Key::Side(1), t.t, &s);
+    t.wait(800); // past the long press: the hold's monitor
+    assert!(t.cmds().contains(&RadioCmd::Monitor { slot: 0, on: true }), "monitor while held");
+    t.knob(1);
+    assert!(matches!(t.app.screen(), Screen::Squelch(_)));
+    assert!(t.cmds().contains(&RadioCmd::Monitor { slot: 0, on: false }), "ended by the knob");
+    t.app.key_up(Key::Side(1), t.t, &s);
+    assert!(!t.cmds().iter().any(|c| matches!(c, RadioCmd::Monitor { .. })), "nothing more at the release");
+    // latched with a tap first: stays on through the knob
+    t.app.key_down(Key::Side(1), t.t, &s);
+    t.app.key_up(Key::Side(1), t.t, &s);
+    t.cmds();
+    t.app.key_down(Key::Side(1), t.t, &s);
+    t.knob(1);
+    assert!(!t.cmds().contains(&RadioCmd::Monitor { slot: 0, on: false }), "a latched monitor stays");
+    t.app.key_up(Key::Side(1), t.t, &s);
 }
 
 /// SQL-10: SIDE1 + knob shows the squelch screen while SIDE1 is held.
@@ -695,7 +791,7 @@ fn crossband_repeater() {
 fn home_layouts() {
     let mut t = T::new();
     let mut fb = FrameBuffer::new();
-    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, rssi: -85, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, carrier: true, rssi: -85, ..Default::default() };
     for l in [1, 2] {
         t.app.set_layout(l);
         t.wait(3000);
@@ -960,24 +1056,68 @@ fn transmit_keeps_slot_order() {
     assert!(place(2, 2).0 + 164 <= 300 && place(HF_SLOT, 2).0 + 23 <= 300);
 }
 
-/// KEY-11: hold 7 and 8 on a channel open its editor at the Offset cell; on a VFO 7 cycles the shift.
+/// KEY-11, VFO-26.3, VFO-26.4: hold 7 opens the shift's options and hold 8 the amount entry, on a VFO and a channel alike.
 #[test]
-fn shift_and_offset_on_a_channel_open_the_editor() {
+fn shift_and_offset_open_their_editors() {
+    use crate::screens::entry::EntryFor;
     let mut t = T::new();
-    for d in [7, 8] {
-        t.tap(Key::VfoMem);
-        assert!(t.app.slot(0).on_channel());
-        t.hold(Key::Digit(d));
-        match t.app.screen() {
-            Screen::ChEdit(e) => assert_eq!(e.cell, crate::screens::chedit::OFFSET_CELL, "hold {d}"),
-            s => panic!("hold {d}: {}", s.name()),
+    for ch in [false, true] {
+        if ch {
+            t.tap(Key::VfoMem);
+            assert!(t.app.slot(0).on_channel());
         }
-        t.hold(Key::Exit);
-        t.tap(Key::VfoMem);
-        assert!(!t.app.slot(0).on_channel());
+        t.hold(Key::Digit(7));
+        assert!(matches!(t.app.screen(), Screen::Value(v) if v.item == Item::Offset), "hold 7: {}", t.app.screen().name());
+        t.app.go_home();
+        t.hold(Key::Digit(8));
+        assert!(matches!(t.app.screen(), Screen::Entry(e) if e.to == EntryFor::OffsetAmount), "hold 8: {}", t.app.screen().name());
+        t.app.go_home();
     }
+}
+
+/// VFO-26.2, VFO-26.3: hold 8 types the amount; the direction stays; + and - keep it; from simplex the band's again.
+#[test]
+fn hold_8_types_the_offset_amount() {
+    let mut t = ready();
+    tune(&mut t, 14_534_000);
+    t.app.set_shift(-60_000);
     t.hold(Key::Digit(8));
-    assert!(matches!(t.app.screen(), Screen::Value(v) if v.item == Item::Offset), "VFO: the offset editor");
+    assert!(matches!(t.app.screen(), Screen::Entry(e) if e.n == 0), "empty: the Now row shows today's");
+    for k in [Key::Digit(1), Key::Star, Key::Digit(2), Key::Menu] {
+        t.tap(k);
+    }
+    assert!(matches!(t.app.screen(), Screen::Home), "OK keeps it: {}", t.app.screen().name());
+    assert_eq!(t.app.slot(0).cfg().offset, -120_000, "1.2 MHz down, the direction kept");
+    t.app.change(Item::Offset, -1); // - to +
+    assert_eq!(t.app.slot(0).cfg().offset, 120_000, "+ keeps the amount");
+    t.app.change(Item::Offset, -1); // to simplex
+    t.app.change(Item::Offset, 2); // simplex to -: the band's again
+    assert_eq!(t.app.slot(0).cfg().offset, -60_000);
+    // Out of range: refused, the entry stays.
+    t.hold(Key::Digit(8));
+    for k in [Key::Digit(2), Key::Digit(0), Key::Digit(0), Key::Menu] {
+        t.tap(k);
+    }
+    assert!(matches!(t.app.screen(), Screen::Entry(_)), "200 MHz refused: {}", t.app.screen().name());
+}
+
+/// VFO-26, VFO-26.1: Europe's 70 cm offset is 7.6 MHz down; 2 m stays 600 kHz; the US keeps 5 MHz.
+#[test]
+fn region_offsets() {
+    use crate::slot::{band_shift, usual_shift, BAND_UHF, BAND_VHF};
+    assert_eq!(band_shift(BAND_UHF, Some(Region::Europe)), 760_000);
+    assert_eq!(usual_shift(43_900_000, Some(Region::Europe)), -760_000);
+    assert_eq!(band_shift(BAND_VHF, Some(Region::Europe)), 60_000);
+    assert_eq!(usual_shift(14_570_000, Some(Region::Europe)), -60_000);
+    assert_eq!(usual_shift(44_400_000, Some(Region::Us)), 500_000);
+    assert_eq!(band_shift(BAND_UHF, None), 500_000);
+    // A VFO turned onto + on 70 cm in Europe takes 7.6 MHz.
+    let mut t = ready();
+    t.app.set_region(Some(Region::Europe), false);
+    tune(&mut t, 43_900_000);
+    t.app.set_shift(0);
+    t.app.change(Item::Offset, 2); // simplex to -
+    assert_eq!(t.app.slot(0).cfg().offset, -760_000);
 }
 
 /// KEY-11: hold 6 (step) on a channel changes nothing and says why (VFO-8).
@@ -1079,15 +1219,6 @@ fn split_tx() {
     t.app.slots[0].cfg.reverse = true;
     assert_eq!(super::super::screens::transmit::tx_freq(&t.app, 0), 14_652_000);
     assert_eq!(t.app.slot(0).cfg().rx_of(14_652_000), 22_350_000);
-    t.app.slots[0].cfg.reverse = false;
-    // Hold 7 cycles simplex, +, - only: from split it goes to simplex, never back to split.
-    t.app.slots[0].cfg.offset = 14_652_000;
-    crate::screens::nav::shortcut(&mut t.app, 7, &store());
-    assert!(!t.app.slot(0).cfg().split);
-    for _ in 0..4 {
-        crate::screens::nav::shortcut(&mut t.app, 7, &store());
-        assert!(!t.app.slot(0).cfg().split, "hold 7 never picks split");
-    }
 }
 
 /// A channel keeps a split through the store's record, and saving it from the slot keeps it.
@@ -1156,6 +1287,19 @@ fn split_across_the_relay() {
     tune(&mut t, mhz(63) + 90_000);
     t.app.change(Item::Offset, 1);
     assert_eq!(t.app.slot(0).cfg().offset, 0, "still simplex");
+}
+
+/// TX-39.1 (decision 438): a key-up's slot outside A-C (satellite mode's, HF mode's) is named, never looked up in the
+/// slots: a refused satellite key-up drew the TX refused screen with it and faulted on black (Nov 22, 2026).
+#[test]
+fn heads_for_the_satellite_and_hf_slots() {
+    let t = ready();
+    let mut h = ferrite_ui::text::Buf::<32>::new();
+    t.app.head_text(crate::sat::SAT_SLOT, &t.live, &store(), &mut h);
+    assert_eq!(h.as_bytes(), b"Satellite");
+    t.app.head_text(3, &t.live, &store(), &mut h);
+    assert_eq!(h.as_bytes(), b"HF mode");
+    assert!(t.app.chan_name(crate::sat::SAT_SLOT, &t.live).is_empty());
 }
 
 /// HOME-4, HOME-4.3: channel mode leads with the name; the header carries the short number and the channel's zone
@@ -1419,11 +1563,11 @@ fn transmit_tones_reach_the_radio() {
     assert_eq!(t.app.slot_tones(1), (1, 2), "a VFO follows the radio's");
 }
 
-/// DEC-4: 0 4 2 3 types the capcode (digits only, 21 bits at most); empty keeps every capcode.
+/// DEC-4: 0 4 2 4 types the capcode (digits only, 21 bits at most); empty keeps every capcode.
 #[test]
-fn capcode_typed_at_0_4_2_3() {
+fn capcode_typed_at_0_4_2_4() {
     let mut t = T::new();
-    menu0(&mut t, &[4, 2, 3]);
+    menu0(&mut t, &[4, 2, 4]);
     assert!(matches!(t.app.screen(), Screen::Text(_)));
     for d in [1, 2, 3, 4, 5, 6, 7] {
         t.tap(Key::Digit(d));
@@ -1431,14 +1575,14 @@ fn capcode_typed_at_0_4_2_3() {
     t.tap(Key::Menu);
     assert_eq!(t.app.set.pocsag_cap, 1_234_567);
     t.app.screen = Screen::Home;
-    menu0(&mut t, &[4, 2, 3]);
+    menu0(&mut t, &[4, 2, 4]);
     for _ in 0..7 {
         t.tap(Key::Exit); // delete the digits
     }
     t.tap(Key::Menu);
     assert_eq!(t.app.set.pocsag_cap, 0, "empty: every capcode");
     t.app.screen = Screen::Home;
-    menu0(&mut t, &[4, 2, 3]);
+    menu0(&mut t, &[4, 2, 4]);
     for d in [9, 9, 9, 9, 9, 9, 9] {
         t.tap(Key::Digit(d));
     }
@@ -1543,7 +1687,7 @@ fn stops(m: Mode, c: &RadioCmd) -> bool {
         Mode::Sat => matches!(c, RadioCmd::SatRx(0)),
         Mode::Rad950 => matches!(c, RadioCmd::Rad950Rx { on: false, .. }),
         Mode::Rtcw => matches!(c, RadioCmd::RtcwRx { bw_on: 0, .. }),
-        Mode::Acars => matches!(c, RadioCmd::AcarsRx { flags, .. } if flags & 1 == 0),
+        Mode::Acars => matches!(c, RadioCmd::AcarsRx(0)),
         Mode::Off => false,
     }
 }
@@ -1578,9 +1722,9 @@ fn start(t: &mut T, m: Mode) {
     assert_eq!(t.app.radio.mode, m, "{m:?} runs");
 }
 
-const MODES: [Mode; 8] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Fm, Mode::Hf, Mode::Xb, Mode::Sat];
+const MODES: [Mode; 9] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Fm, Mode::Hf, Mode::Xb, Mode::Sat, Mode::Acars];
 /// The modes a screen runs (decision 352: FM broadcast is a slot in the band, which plays until it is tuned out).
-const SCREEN_MODES: [Mode; 7] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Hf, Mode::Xb, Mode::Sat];
+const SCREEN_MODES: [Mode; 8] = [Mode::Scope, Mode::Strip, Mode::Tone, Mode::Counter, Mode::Hf, Mode::Xb, Mode::Sat, Mode::Acars];
 
 /// HOME-2, SCOPE-4 and each mode's own rules: an exclusive mode stops with its screen, however the screen is left
 /// (BACK, hold BACK, the screen's timeout, PTT; the strip by leaving its layout), and only then: the Radio task
@@ -1809,11 +1953,11 @@ fn knob_holds_the_heavier_redraws() {
         t.wait(1000);
         t.app.render(&mut lcd, &t.live, &dev, &store());
         // something changes in the other slots (and the strip's centre with the knob)
-        t.live.slots[1] = SlotLive { squelch_open: true, rssi: -70, ..Default::default() };
+        t.live.slots[1] = SlotLive { squelch_open: true, carrier: true, rssi: -70, ..Default::default() };
         t.wait(1300); // the last minute's bucket ticks over
         t.app.render(&mut lcd, &t.live, &dev, &store());
         t.live.slots[1] = SlotLive::default();
-        t.live.slots[2] = SlotLive { squelch_open: true, rssi: -60, ..Default::default() };
+        t.live.slots[2] = SlotLive { squelch_open: true, carrier: true, rssi: -60, ..Default::default() };
         let f0 = t.freq();
         lcd.1.clear();
         t.knob(1);
@@ -1845,7 +1989,7 @@ fn random_use_keeps_modes_in_step() {
         Key::Menu, Key::Exit, Key::Up, Key::Down, Key::Left, Key::Right, Key::Slot, Key::VfoMem, Key::Digit(0),
         Key::Digit(1), Key::Digit(3), Key::Digit(7), Key::Star, Key::Hash, Key::Side(1), Key::Side(2),
     ];
-    const DESTS: [Dest; 8] = [Dest::BandScope, Dest::ToneSearch, Dest::Counter, Dest::HfMode, Dest::Crossband, Dest::Scan, Dest::Squelch, Dest::Satellites];
+    const DESTS: [Dest; 9] = [Dest::BandScope, Dest::ToneSearch, Dest::Counter, Dest::HfMode, Dest::Crossband, Dest::Scan, Dest::Squelch, Dest::Satellites, Dest::Acars];
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Kind {
         Sweep,
@@ -1885,7 +2029,7 @@ fn random_use_keeps_modes_in_step() {
             RadioCmd::Crossband(x) => (Kind::Xb, x.is_some()),
             RadioCmd::SatRx(f) => (Kind::Sat, *f != 0),
             RadioCmd::RtcwRx { bw_on, .. } => (Kind::Rtcw, *bw_on != 0),
-            RadioCmd::AcarsRx { flags, .. } => (Kind::Acars, flags & 1 != 0),
+            RadioCmd::AcarsRx(f) => (Kind::Acars, *f != 0),
             _ => return None,
         })
     }
@@ -1999,7 +2143,7 @@ fn random_use_keeps_modes_in_step() {
                 assert_eq!(m, Mode::Strip, "seed {seed} step {step} ({what}): only home's strip sweeps beside a broadcast");
                 assert!(!t.app.in_bcast_band(t.app.active), "seed {seed} step {step} ({what}): not with the broadcast slot active (HOME-14)");
             }
-            let mode_screen = |s: &Screen| matches!(s, Screen::Scope(_) | Screen::ToneSearch(_) | Screen::Counter(_) | Screen::Hf(_) | Screen::Crossband(_) | Screen::Sat(_));
+            let mode_screen = |s: &Screen| matches!(s, Screen::Scope(_) | Screen::ToneSearch(_) | Screen::Counter(_) | Screen::Hf(_) | Screen::Crossband(_) | Screen::Sat(_) | Screen::Acars(_));
             if t.app.screen() == Screen::Home && t.app.set.layout == 0 && !t.app.back.iter().flatten().any(mode_screen) {
                 let want = if t.app.bcast_slot().is_some() && t.app.radio.keyed.is_none() { Mode::Fm } else { Mode::Off };
                 assert_eq!(m, want, "seed {seed} step {step} ({what}): home is normal receive, or the broadcast slot's");
@@ -2156,15 +2300,26 @@ fn squelch_readback_follows_the_signal() {
     t.app.key_down(Key::Side(1), t.t, &s);
     t.knob(1);
     t.knob(-1);
-    t.live.slots[0].rssi = -121;
+    (t.live.slots[0].rssi, t.live.slots[0].rssi_raw) = (-121, -121);
     t.wait(200);
     assert!(line_of(&t, "squelch ").contains("open=0 s=\"S1\""), "{}", line_of(&t, "squelch "));
     t.live.slots[0].squelch_open = true;
-    t.live.slots[0].rssi = -70;
+    (t.live.slots[0].rssi, t.live.slots[0].rssi_raw, t.live.slots[0].carrier) = (-70, -70, true);
     t.wait(100);
     let l = line_of(&t, "squelch ");
     assert!(l.contains("open=1") && !l.contains("s=\"S1\"") && l.contains("signal +"), "{l}");
     t.app.key_up(Key::Side(1), t.t, &s);
+}
+
+/// SBAR-2.1: MENU 0 6 6's 12 h reaches the status bar (it reached only the GPS screen, a user's report Nov 19,
+/// 2026); UTC keeps 24 h.
+#[test]
+fn bar_follows_the_12_hour_clock() {
+    let t = ready();
+    let dev = Device { clock_min: Some(14 * 60 + 32), ..Default::default() };
+    assert!(!t.app.status_bar(&t.live, &dev).h12, "24 h to start");
+    t.app.set.clock = 1;
+    assert!(t.app.status_bar(&t.live, &dev).h12, "12 h");
 }
 
 /// SBAR-2: with no time source the callsign stands in the clock's place (nothing with none set); a clock wins
@@ -2190,7 +2345,7 @@ fn bar_callsign_without_a_clock() {
 
 /// MENU-31: OK (or its digit) on a frequency setting opens the frequency entry box; the digits as on home, OK or a
 /// whole frequency keeps it and BACK returns to the list; a frequency outside the setting's range is refused with the
-/// digits left to fix. 0 5 4 (APRS) and 0 4 2 2 (pager); a range preset's edges the same way.
+/// digits left to fix. 0 5 4 (APRS) and 0 4 2 3 (pager); a range preset's edges the same way.
 #[test]
 fn frequency_settings_open_the_entry_box() {
     use crate::screens::entry::{EntryFor, FreqSet};
@@ -2225,7 +2380,7 @@ fn frequency_settings_open_the_entry_box() {
     assert_eq!(t.app.aprs_freq(), mhz(145) + 49_500, "144.391 is off the grid");
     // the pager
     t.hold(Key::Exit);
-    menu0(&mut t, &[4, 2, 2]);
+    menu0(&mut t, &[4, 2, 3]);
     assert!(matches!(t.app.screen(), Screen::Entry(e) if e.to == EntryFor::Setting(FreqSet::Pager)));
     for d in [4, 3, 9, 9, 8, 7, 5] {
         t.tap(Key::Digit(d));
@@ -2236,7 +2391,7 @@ fn frequency_settings_open_the_entry_box() {
     assert_eq!(t.app.set.pocsag_freq, mhz(439) + 98_750);
     // BACK on an empty box leaves without a change
     t.hold(Key::Exit);
-    menu0(&mut t, &[4, 2, 2]);
+    menu0(&mut t, &[4, 2, 3]);
     t.tap(Key::Exit);
     assert!(matches!(t.app.screen(), Screen::Group(_)));
     assert_eq!(t.app.set.pocsag_freq, mhz(439) + 98_750);
@@ -2284,13 +2439,13 @@ fn scan_hit_length() {
     let mut t = T::new();
     t.tap(Key::Side(2));
     let f = mhz(146) + 94_000;
-    t.live.slots[0] = SlotLive { freq: f, last_hit: f, scanning: true, held: true, squelch_open: true, rssi: -80, hits: 1, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: f, last_hit: f, scanning: true, held: true, squelch_open: true, carrier: true, rssi: -80, hits: 1, ..Default::default() };
     t.wait(5000);
     t.live.slots[0].squelch_open = false;
     t.wait(1000);
     let l = t.app.radio.hits[0].len_s();
     assert!((4..=5).contains(&l), "a 5 s over: {l}");
-    t.live.slots[0] = SlotLive { freq: f, last_hit: f, scanning: true, held: true, squelch_open: true, rssi: -80, hits: 2, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: f, last_hit: f, scanning: true, held: true, squelch_open: true, carrier: true, rssi: -80, hits: 2, ..Default::default() };
     t.wait(1000);
     assert!(t.app.radio.hits[0].len_s() <= 1, "a new stop starts again");
     assert_eq!(t.app.radio.hits[0].n, 2);
@@ -2308,7 +2463,7 @@ fn channel_scan_hit_list() {
     let mut t = T::new();
     let (_, b) = on_named_zone(&mut t);
     t.tap(Key::Side(2));
-    t.live.slots[0] = SlotLive { freq: b.rx, last_hit: b.rx, scanning: true, held: true, squelch_open: true, rssi: -80, hits: 1, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: b.rx, last_hit: b.rx, scanning: true, held: true, squelch_open: true, carrier: true, rssi: -80, hits: 1, ..Default::default() };
     t.wait(200);
     t.live.slots[0].squelch_open = false;
     t.wait(100);
@@ -2365,7 +2520,7 @@ fn aprs_address_takes_the_ssid_setting() {
     assert_eq!(t.app.aprs_call().as_bytes(), b"VE3KPW-7");
     t.app.set.set_callsign(b"VE3KPW-9");
     assert_eq!(t.app.aprs_call().as_bytes(), b"VE3KPW-7", "the setting wins over one typed in");
-    t.app.set_aprs(crate::aprs::AprsCfg { ssid: 0, ..t.app.aprs_cfg() });
+    t.app.set_aprs(crate::aprs::AprsCfg { ssid: 0, ..*t.app.aprs_cfg() });
     assert_eq!(t.app.aprs_call().as_bytes(), b"VE3KPW");
     let dev = Default::default();
     let mut b = Buf::<24>::new();
@@ -2374,7 +2529,7 @@ fn aprs_address_takes_the_ssid_setting() {
     assert_eq!(crate::screens::groups::wired(&t.app, &dev, &[5, 5, 1], &mut b), Some(true));
     assert_eq!(b.as_bytes(), b"15 Generic");
     // the 0 5 5 row in the APRS group shows the address beacons send (it said "-9" whatever the SSID)
-    t.app.set_aprs(crate::aprs::AprsCfg { ssid: 7, ..t.app.aprs_cfg() });
+    t.app.set_aprs(crate::aprs::AprsCfg { ssid: 7, ..*t.app.aprs_cfg() });
     crate::screens::groups::wired(&t.app, &dev, &[5, 5], &mut b);
     assert_eq!(b.as_bytes(), b"VE3KPW-7");
     t.app.set.set_callsign(b"");
@@ -2588,4 +2743,20 @@ fn relay_cancel_toast_and_status_row() {
     t.live.slots[2].relay = false;
     t.wait(100);
     assert!(!readback(&t).iter().any(|l| l.contains("HF needs the relay")), "{:?}", readback(&t));
+}
+
+/// SQL-14.1 (ferrite#129): a monitor latched on the active slot goes off when another slot becomes active (SLOT):
+/// it kept the watch holding the old slot open, so the new active slot heard nothing.
+#[test]
+fn slot_change_turns_a_latched_monitor_off() {
+    let mut t = ready();
+    let a = t.app.active;
+    t.tap(Key::Side(1));
+    assert_ne!(t.app.monitor & 1 << a, 0, "latched");
+    let _ = t.cmds();
+    t.tap(Key::Slot);
+    assert_ne!(t.app.active, a);
+    assert_eq!(t.app.monitor, 0, "off with the slot change");
+    assert!(t.cmds().contains(&RadioCmd::Monitor { slot: a, on: false }));
+    assert!(t.app.toast_up(), "says so");
 }

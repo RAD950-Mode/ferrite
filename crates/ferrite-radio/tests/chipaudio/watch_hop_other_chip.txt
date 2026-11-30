@@ -1,0 +1,4 @@
+pin Sel(VhfRx)=0
+pin Sel(UhfRx)=1
+bk0 47=6042
+bk1 47=6142

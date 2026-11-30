@@ -9,6 +9,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "bk4829"
+version = "0.1.0"
+dependencies = [
+ "uradio-bus",
+]
+
+[[package]]
 name = "cc"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -28,7 +35,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "ferrite-app"
-version = "0.1.0"
+version = "0.9.8"
 dependencies = [
  "ferrite-core",
  "ferrite-ui",
@@ -38,12 +45,13 @@ dependencies = [
 
 [[package]]
 name = "ferrite-core"
-version = "0.1.0"
+version = "0.9.8"
 dependencies = [
  "uafsk",
  "udsc",
  "udsp",
  "upocsag",
+ "usstv",
 ]
 
 [[package]]
@@ -52,6 +60,9 @@ version = "0.0.0"
 dependencies = [
  "ferrite-app",
  "ferrite-core",
+ "ferrite-radio",
+ "ferrite-store",
+ "ferrite-ui",
  "libfuzzer-sys",
  "uafsk",
  "uaprs",
@@ -59,8 +70,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-radio"
+version = "0.9.8"
+dependencies = [
+ "bk4829",
+ "ferrite-core",
+]
+
+[[package]]
+name = "ferrite-store"
+version = "0.9.8"
+dependencies = [
+ "ferrite-app",
+ "ferrite-core",
+ "ferrite-ui",
+]
+
+[[package]]
 name = "ferrite-ui"
-version = "0.1.0"
+version = "0.9.8"
 dependencies = [
  "ferrite-core",
  "ufmt",
@@ -218,4 +246,12 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "upocsag"
+version = "0.1.0"
+
+[[package]]
+name = "uradio-bus"
+version = "0.1.0"
+
+[[package]]
+name = "usstv"
 version = "0.1.0"

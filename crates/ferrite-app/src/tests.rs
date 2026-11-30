@@ -161,8 +161,23 @@ fn ram_is_small() {
     // broadcast slot took the broadcast, for the sleep timer (BCR-5, decision 352: 4 bytes), 8 with padding, to 1992;
     // the shortcut popup as last drawn on home, so home waits under it (HOME-8: 4 bytes), 8 with padding, to 2000;
     // auto reply's settings in the App's AprsCfg (APRS-57: on and delay, the pattern, the 45-character reply), 56
-    // to 2056; RAD950 host pointer (`rad950d`, 8 on PC, 4 on radio), 8 to 2064
-    assert!(n <= 2064, "App is {n} bytes");
+    // to 2056; the Nearby view's rows found once, not per draw (CHAN-15, Nov 17, 2026: 32 channel numbers, their
+    // count and what they were found for), 72, to 2128; the channel browser's counts kept between redraws (its view's,
+    // 8, and the picker's band views', 16: a full radio counted 4000 records a redraw), 24, to 2152;
+    // the status bar as last drawn gains VOX's mark (SBAR-25: 1 byte), 8 with padding, to 2160; the Radio task's
+    // refusal count seen and as at the key-up (TX-50: 2 bytes, an old refusal no longer ends a key-up), 8, to 2168;
+    // SSTV's state (chapter 27a: the picture coming in and going out, the one shown, 48 bytes), 56 with padding, to 2224;
+    // the beacon mode to put back when 0 5 3 leaves Tracker (APRS-29.2: 2 bytes), 8 with padding, to 2232;
+    // the end of the satellite screen's keep-lit window (SAT-24: 4 bytes), 8 with padding, to 2240; Pager mode's
+    // (DEC-20, DEC-22: the APRS mode to put back, the unread pages, the pages since power-on and the newest one's
+    // capcode and time, 15 bytes), 16 with padding, to 2256; the S-meter's held peak (16 bytes) and the peak marked
+    // in each card's meter cache (3), 24 with padding, to 2280; Local's settle (CHAN-34.6: the channels' version last
+    // seen changing and when, so a bulk write doesn't find Local again per record), 8, to 2288; the pages shown lately
+    // (DEC-4.3: 16 hashes and their times, 96 bytes) and the pages hidden (DEC-20.1: 2 bytes), 104 with padding, to
+    // 2392; an ACARS scan's state (ACARS-12, decision 490: its place and frequency, the frame count and three
+    // times, 20 bytes) and your own ACARS frequency picked (ACARS-3.2: 4 bytes; the list stays in flash), 24, to 2416;
+    // plus sol950 RAD950/RFI host pointers and RTCW host state.
+    assert!(n <= 4096, "App is {n} bytes");
     let s = core::mem::size_of::<crate::settings::Settings>();
     std::println!("Settings: {s} bytes");
     assert!(s <= 512, "Settings is {s} bytes");
@@ -501,7 +516,7 @@ fn menu_zero_and_status() {
 #[test]
 fn hash_pauses_watch_while_a_watched_slot_receives() {
     let mut t = T::new();
-    t.live.slots[1] = SlotLive { squelch_open: true, rssi: -90, ..Default::default() };
+    t.live.slots[1] = SlotLive { squelch_open: true, carrier: true, rssi: -90, ..Default::default() };
     t.wait(100);
     t.tap(Key::Hash); // WATCH-6
     assert_eq!(t.app.screen(), Screen::Home);
@@ -596,20 +611,28 @@ fn shortcuts_and_menu_paths() {
     let mut t = T::new();
     t.app.radio.tx_built = true; // hold 2 sets power where the slot can transmit (HOME-4.2)
     t.app.set_region(Some(ferrite_core::txplan::Region::Us), false);
-    // KEY-11: 1 opens the scope, 3/5/8 their editors, 9 on a VFO the save form (KEY-23); BACK comes home.
-    for (d, name) in [(1, "Scope"), (3, "Value editor"), (5, "Tone picker"), (8, "Value editor"), (9, "Save as channel")] {
+    // KEY-11: 1 opens the scope, 3/5/7 their editors, 9 on a VFO the save form (KEY-23); BACK comes home.
+    for (d, name) in [(1, "Scope"), (3, "Value editor"), (5, "Tone picker"), (7, "Value editor"), (9, "Save as channel")] {
         t.hold(Key::Digit(d));
         assert_eq!(t.app.screen().name(), name, "hold {d}");
         t.tap(Key::Exit);
         assert_eq!(t.app.screen(), Screen::Home);
     }
+    // VFO-26: 8 types the offset's amount, from empty; BACK comes home
+    t.hold(Key::Digit(8));
+    assert_eq!(t.app.screen().name(), "Frequency entry", "hold 8");
+    t.tap(Key::Exit);
+    assert_eq!(t.app.screen(), Screen::Home);
     t.hold(Key::Digit(2)); // TX power: low -> mid
     assert_eq!(t.app.slot(0).cfg().power, 1);
     let step = t.app.slot(0).cfg().step;
     t.hold(Key::Digit(6)); // step: the next one
     assert_ne!(t.app.slot(0).cfg().step, step);
-    t.hold(Key::Digit(7)); // shift: simplex -> +
+    t.hold(Key::Digit(7)); // VFO-26: the shift's options, the knob picks +
+    t.knob(1);
     assert!(t.app.slot(0).cfg().offset > 0);
+    t.tap(Key::Menu); // OK keeps it
+    assert_eq!(t.app.screen(), Screen::Home);
     let w = t.app.watch;
     t.hold(Key::Digit(4)); // watch on/off
     assert_ne!(t.app.watch, w);
@@ -676,7 +699,7 @@ fn every_destination_draws() {
         }
     }
     let ids: std::collections::BTreeSet<_> = ALL.iter().map(|d| d.info().2).collect();
-    assert_eq!(ids.len(), 65, "one inventory ID per destination (B11 FM broadcast: decision 352; groups and lists share D3; B16 weather radio removed: decision 63; C7 sensor reader: decision 75; D18-D20 approvals: decision 104; C5a contacts: decision 226; C3a sent beacons: APRS-53; C19 FM presets: decision 258; D25 finish the update: decision 333; B22 satellites: chapter 28a; A16b auto reply: APRS-57)");
+    assert_eq!(ids.len(), 68, "one inventory ID per destination (B26 ACARS: decision 454; B25 SSTV: decision 403; B11 FM broadcast: decision 352; groups and lists share D3; B16 weather radio removed: decision 63; C7 sensor reader: decision 75; D18-D20 approvals: decision 104; C5a contacts: decision 226; C3a sent beacons: APRS-53; C3b traffic: APRS-59; C19 FM presets: decision 258; D25 finish the update: decision 333; B22 satellites: chapter 28a; A16b auto reply: APRS-57)");
 }
 
 mod group_a;
@@ -696,7 +719,7 @@ fn count_px(fb: &FrameBuffer, y0: i32, y1: i32, f: impl Fn(u16) -> bool) -> usiz
 fn screens_draw() {
     let mut t = T::new();
     let mut fb = FrameBuffer::new();
-    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, rssi: -85, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, carrier: true, rssi: -85, ..Default::default() };
     t.wait(100);
     t.render(&mut fb);
     // Home: a blue-bordered big card, a green meter (receiving), a hint bar.
@@ -738,7 +761,7 @@ fn redraws_only_what_changed() {
     let mut t = T::new();
     let mut lcd = Count(FrameBuffer::new(), Vec::new(), 0);
     let dev = Device { clock_min: Some(600), ..Default::default() };
-    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, rssi: -100, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, carrier: true, rssi: -100, ..Default::default() };
     t.app.render(&mut lcd, &t.live, &dev, &store());
     lcd.1.clear();
     lcd.2 = 0;
@@ -821,6 +844,12 @@ fn status_value_change_redraws_its_row_only() {
             let ok = |w: &(i32, i32, i32, i32)| w.3 < 20 || (w.1 >= 182 && w.3 <= 199) || (w.1 >= y0 && w.3 <= y1);
             assert!(wins.iter().all(ok), "rows 9 and 11 and the status bar only: {wins:?}");
             assert!(px <= 3 * ROW_PX, "{px} px");
+            continue;
+        }
+        if row == 13 {
+            // a speaker mic plugged in: its row and the status bar's SPK mark (SBAR-26), nothing else
+            assert!(wins.iter().all(|w| w.3 < 20 || (w.1 >= y0 && w.3 <= y1)), "row 13 and the status bar only: {wins:?}");
+            assert!(px > 0 && px <= 2 * ROW_PX, "{px} px");
             continue;
         }
         assert!(px > 0 && px <= ROW_PX, "row {row}: {px} px, one row is {ROW_PX}");
@@ -1055,6 +1084,10 @@ mod wired;
 mod lpm;
 mod aprs;
 mod aprs_card;
+/// Narrow AM and the 8.33 kHz grid (VFO-4.2, VFO-18.1).
+mod nam;
+/// The APRS menu's arms, stepped and reset against a golden (size review, Nov 23, 2026).
+mod aprs_edit;
 mod d64;
 /// Decision 72: the nicFW gaps (HF channels, 1000-1300 MHz, the clarifier, grid entry).
 mod nicfw;
@@ -1081,6 +1114,12 @@ mod aprs_text;
 /// Satellite mode's radio commands, alarm and mark (chapter 28a).
 mod sat;
 mod rad950;
+/// ACARS's screen (chapter 27b, on trial).
+mod acars;
+/// Power on reopens the tool open at power off (BOOT-19).
+mod resume;
+/// Property tests: random streams over the exclusive modes, monitors and scans (MODE-1, PWR-24.4, SQL-14.1, SCAN-6).
+mod props_modes;
 
 /// Group D's screens: setup, PIN, key test, link, FM broadcast, HF mode, alert, the menu's groups.
 #[path = "tests_d.rs"]
@@ -1149,18 +1188,18 @@ fn back_is_one_level_hold_back_is_home() {
     assert_eq!(t.app.screen(), Screen::Home);
 }
 
-/// CHAN-23, VFO-4, BCR-33: a channel's or home VFO's mode is FM, NFM, AM or WFM; USB, LSB and CW are HF mode's
-/// only.
+/// CHAN-23, VFO-4, VFO-4.2, BCR-33: a channel's or home VFO's mode is FM, NFM, AM, NAM or WFM; USB, LSB and CW
+/// are HF mode's only.
 #[test]
-fn slot_modes_are_fm_nfm_am_wfm() {
+fn slot_modes_are_fm_nfm_am_nam_wfm() {
     let mut c = DEFAULT_CFG;
-    let mut seen = [false; 7];
+    let mut seen = [false; 8];
     for _ in 0..9 {
         let v = Item::Mode.get(&c).0 + 1;
         Item::Mode.set(&mut c, v, 0);
         seen[c.mode as usize] = true;
     }
-    assert_eq!(seen, [true, true, true, false, false, false, true]);
+    assert_eq!(seen, [true, true, true, false, false, false, true, true]);
     let mut t = T::new();
     for on_channel in [false, true] {
         if on_channel {
@@ -1330,7 +1369,7 @@ fn chip_slots_never_move() {
     // The widest text each slot shows fits it.
     use ferrite_ui::assets::UI_12;
     use ferrite_ui::gfx::text4_width;
-    for (s, (_, w)) in [("FM-N", SLOT_MODE), ("T 254.1", SLOT_TONE), ("R-12.5M", SLOT_SHIFT), ("R SPLIT", SLOT_SHIFT), ("No TX", SLOT_POWER)] {
+    for (s, (_, w)) in [("NFM", SLOT_MODE), ("T 254.1", SLOT_TONE), ("R-12.5M", SLOT_SHIFT), ("R SPLIT", SLOT_SHIFT), ("No TX", SLOT_POWER)] {
         assert!(text4_width(s.as_bytes(), &UI_12) <= w - 4, "{s} fits its slot");
     }
     assert!(SLOT_POWER.0 + SLOT_POWER.1 == 226 && SLOT_SHIFT.0 + SLOT_SHIFT.1 < SLOT_POWER.0);

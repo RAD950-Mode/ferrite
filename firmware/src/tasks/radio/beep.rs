@@ -3,12 +3,13 @@
 use super::*;
 
 impl Radio {
-    /// SND-11: a local beep from a BK4829's tone generator, as stock does it (0x0801EB8C, 0x0801EB4C): the chip
-    /// leaves receive for the beep (REG_30 0x0302: no PLL, no PA) and comes back. It takes the chip that disturbs
-    /// least: one nobody is hearing, a sleeping one before a listening one; a heard chip only if both are heard.
-    /// Never while keyed. The task waits through it (at most `tonegen::BEEP_MAX_MS`).
+    /// SND-11: a local beep from the MCU's DAC1 into the speaker amp, as stock's key beeps. The chips keep
+    /// receiving; each tuned one only has its audio muted meanwhile (REG_47, `chip::beep_mute`), put back by the
+    /// receive tick: no chip's mode, tone register or modem is touched (SND-11.1), so no decoder needs setting up
+    /// again after it. Never while keyed. The task waits through it (at most `tonegen::BEEP_MAX_MS`).
     pub(super) async fn beep(&mut self, hz: u16, ms: u16) {
-        if self.path.keyed().is_some() || hz == 0 {
+        let playing = SPEAKER_ON.load(core::sync::atomic::Ordering::Relaxed);
+        if !ferrite_core::audioout::beep_plays(self.path.keyed().is_some(), playing, hz, ferrite_app::ALERT_HZ) {
             return;
         }
         // As stock (V0.27, Oct 12, 2026 trace): key beeps come from the MCU's DAC1 (PA4) into the speaker amp, not
@@ -20,13 +21,9 @@ impl Radio {
         // muting the chip and switching the amp off cut the audio and sounded rough on the radio (Oct 13, 2026).
         // The alert tone still sounds: the radio audio (chips and SI4732) is muted under it and put back after,
         // the amp left on.
-        let playing = SPEAKER_ON.load(core::sync::atomic::Ordering::Relaxed);
-        if playing && hz != ferrite_app::ALERT_HZ {
-            return;
-        }
         for n in 0..2u8 {
             if self.has(n) && self.tuned[n as usize].is_some() {
-                self.chip(n).af_out(AfOut::Mute);
+                radio_chip::beep_mute(&mut self.chip(n));
             }
         }
         // The SI4732 playing: the broadcast heard, or HF mode on the SI4732 (`hf`).
@@ -67,7 +64,7 @@ impl Radio {
         let playing = SPEAKER_ON.load(core::sync::atomic::Ordering::Relaxed);
         for n in 0..2u8 {
             if self.has(n) && self.tuned[n as usize].is_some() {
-                self.chip(n).af_out(AfOut::Mute);
+                radio_chip::beep_mute(&mut self.chip(n));
             }
         }
         let si_playing = playing && self.si.mode().is_some() && self.hf.map_or(self.si_heard, |h| h.si);
@@ -127,7 +124,7 @@ impl Radio {
         }
         for n in 0..2u8 {
             if self.has(n) && self.tuned[n as usize].is_some() {
-                self.chip(n).af_out(AfOut::Mute);
+                radio_chip::beep_mute(&mut self.chip(n));
             }
         }
         // The DAC on 30 ms before the first note is heard (or at once when late), the amp after it.

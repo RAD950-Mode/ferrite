@@ -108,13 +108,15 @@ pub enum Dest {
     ToneSearch,
     /// B22-B24: satellite mode (MENU 0 3 6).
     Satellites,
-    /// RAD950 10 m weak-signal mode (MENU 0 3 7).
-    Rad950,
-    /// RTCW ("Radtel CW") HF CW transceiver mode (MENU 0 3 8).
-    Rtcw,
-    /// VHF ACARS flight tracker mode (MENU 0 3 9).
+    /// B25: SSTV pictures (MENU 0 3 7).
+    Sstv,
+    /// B26: ACARS messages (MENU 0 3 8; on trial).
     Acars,
-    /// HF/VHF RFI Hunter mode (MENU 0 3 10).
+    /// RAD950 HF weak-signal mode (MENU 0 3 9).
+    Rad950,
+    /// RTCW ("Radtel CW") HF CW transceiver mode (MENU 0 3 10).
+    Rtcw,
+    /// HF/VHF RFI Hunter mode (MENU 0 3 11).
     RfiHunter,
     /// B15: frequency counter (MENU 0 3 2).
     Counter,
@@ -130,12 +132,16 @@ pub enum Dest {
     EventLog,
     /// C2: one event.
     EventDetail,
+    /// DEC-22: Pages, the event log on its POCSAG filter (MENU 0 4 2 1).
+    Pages,
     /// C3: APRS heard (MENU 0 5 1).
     AprsHeard,
     /// C4: one APRS station.
     AprsStation,
     /// C3a: our beacons and who repeated them (the APRS list's Sent, APRS-53).
     AprsSent,
+    /// C3b: every packet heard lately (the APRS list's Traffic, APRS-59).
+    AprsTraffic,
     /// C5: APRS messages (MENU 0 5 2).
     AprsMessages,
     /// C6: one APRS message.
@@ -234,19 +240,22 @@ impl Dest {
             HfMode => ("HF mode", "20a", "B12"),
             ToneSearch => ("Tone search", "22", "B14"),
             Satellites => ("Satellites", "28a", "B22"),
-            Rad950 => ("RAD950", "20b", "B25"),
-            Rtcw => ("RTCW", "20c", "B26"),
-            Acars => ("ACARS", "20d", "B27"),
-            RfiHunter => ("RFI hunter", "20e", "B28"),
+            Sstv => ("SSTV", "27a", "B25"),
+            Acars => ("ACARS", "27b", "B26"),
+            Rad950 => ("RAD950", "20b", "B27"),
+            Rtcw => ("RTCW", "20c", "B28"),
+            RfiHunter => ("RFI hunter", "20e", "B29"),
             Counter => ("Frequency counter", "22", "B15"),
             Alert => ("Alert", "23", "B17"),
             Crossband => ("Crossband repeater", "19", "B18"),
             Squelch => ("Squelch", "12", "B21"),
             EventLog => ("Event log", "24", "C1"),
             EventDetail => ("Event detail", "27", "C2"),
+            Pages => ("Pages", "27", "C1"),
             AprsHeard => ("APRS heard", "25", "C3"),
             AprsStation => ("APRS station", "25", "C4"),
             AprsSent => ("APRS sent", "25", "C3a"),
+            AprsTraffic => ("APRS traffic", "25", "C3b"),
             AprsMessages => ("APRS messages", "25", "C5"),
             AprsMessage => ("APRS message", "25", "C6"),
             Browse => ("Channel browser", "10", "C8"),
@@ -314,7 +323,7 @@ impl Dest {
 }
 
 /// Every destination once (groups and lists by one example each), for tests and the screen inventory.
-pub const ALL: [Dest; 69] = {
+pub const ALL: [Dest; 72] = {
     use Dest::*;
     [
         Entry(1), ChannelEdit, Value(Item::Squelch), Tones, Text(super::text::TextFor::Callsign), PositionEntry, SaveChannel, AddRepeater, RangePreset,
@@ -324,13 +333,13 @@ pub const ALL: [Dest; 69] = {
         Browse, Zones, RangePresets, SkipList, Waypoints, WaypointGo, GpsPosition, HfRecent, Quick,
         Advanced, Group(5), Sub(9, 1), Status, About, Calibration, KeyTest, AdvSquelch, SsbConfirm, SsbPatch,
         LinkStatus, WriteProgress, PowerOff, EmptyBattery, Mailbox,
-        Group(1), Sub(4, 2), Value(Item::Power), FinishUpdate, Satellites, AutoReply,
+        Group(1), Sub(4, 2), Value(Item::Power), FinishUpdate, Satellites, AutoReply, Sstv, Acars, AprsTraffic,
     ]
 };
 
 /// MENU 0 paths that open a screen or a third-level list (manual Appendix A). Every other path
 /// is a plain value, edited in its group's list.
-pub const MENU0: [(&[u8], Dest); 58] = [
+pub const MENU0: [(&[u8], Dest); 60] = [
     (&[1, 6], Dest::Sub(1, 6)),
     (&[1, 4], Dest::RangePresets),
     (&[1, 5], Dest::SkipList),
@@ -345,12 +354,14 @@ pub const MENU0: [(&[u8], Dest); 58] = [
     (&[3, 4], Dest::Crossband),
     (&[3, 5], Dest::ToneSearch),
     (&[3, 6], Dest::Satellites), // SAT-1
-    (&[3, 7], Dest::Rad950),
-    (&[3, 8], Dest::Rtcw),
-    (&[3, 9], Dest::Acars),
-    (&[3, 10], Dest::RfiHunter),
+    (&[3, 7], Dest::Sstv), // SSTV-1
+    (&[3, 8], Dest::Acars), // ACARS-1
+    (&[3, 9], Dest::Rad950),
+    (&[3, 10], Dest::Rtcw),
+    (&[3, 11], Dest::RfiHunter),
     (&[4, 1], Dest::EventLog),
     (&[4, 2], Dest::Sub(4, 2)),
+    (&[4, 2, 1], Dest::Pages), // DEC-22
     (&[4, 5], Dest::Sub(4, 5)),
     (&[4, 5, 2], Dest::LocationCodes),
     (&[5, 9, 9], Dest::AutoReply),
@@ -432,10 +443,12 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
         Dest::Squelch => Screen::Squelch(squelch::Squelch { floor: 0 }),
         // Group C: lists and data
         Dest::EventLog => Screen::Log(super::log::Log::new()),
+        Dest::Pages => Screen::Log(super::log::Log::pages()), // DEC-22: the log on its pager filter
         Dest::EventDetail => Screen::Log(super::log::Log { detail: true, ..super::log::Log::new() }),
-        Dest::AprsHeard => Screen::Aprs(super::aprs::Aprs { cur: Default::default(), station: false }),
-        Dest::AprsStation => Screen::Aprs(super::aprs::Aprs { cur: Default::default(), station: true }),
+        Dest::AprsHeard => Screen::Aprs(super::aprs::Aprs { cur: Default::default(), station: false, call: 0 }),
+        Dest::AprsStation => Screen::Aprs(super::aprs::Aprs { cur: Default::default(), station: true, call: 0 }),
         Dest::AprsSent => Screen::AprsSent(super::aprs::Sent { cur: Default::default() }),
+        Dest::AprsTraffic => Screen::AprsTraffic(super::aprs::Traffic { cur: Default::default(), at: None }),
         Dest::AprsMessages => Screen::Msgs(super::msgs::Msgs { cur: Default::default(), open: false }),
         Dest::AprsMessage => Screen::Msgs(super::msgs::Msgs { cur: Default::default(), open: true }),
         Dest::Compose => {
@@ -482,9 +495,10 @@ pub fn enter(dest: Dest, app: &mut App) -> Screen {
         Dest::WriteProgress => Screen::Link(Link::new(LinkPage::Progress)),
         Dest::HfMode => hf::open(app),
         Dest::Satellites => sat::open(app),
+        Dest::Sstv => super::sstv::open(app),
+        Dest::Acars => super::acars::open(app),
         Dest::Rad950 => rad950::open(app),
         Dest::Rtcw => rtcw::open(app),
-        Dest::Acars => acars::open(app),
         Dest::RfiHunter => rfi::open(app),
         Dest::Alert => Screen::Alert(super::alert::Alert { silenced: false }),
         // Every destination has its own screen now; a new one shows the placeholder until it is built.
@@ -536,37 +550,26 @@ pub fn shortcut(app: &mut App, d: u8, store: &impl ChannelStore) {
         }
         5 => app.open(Dest::Tones),
         6 => cycle(app, Item::Step), // VFO only (VFO-8): on a channel the toast says so
-        // Shift and offset: on a VFO, cycle the shift / open the offset; on a channel, its editor at that cell.
-        7 if on_ch => offset_cell(app), // Dest::ChannelEdit
-        7 => {
-            // Simplex, +, - only: split needs a TX frequency (MENU 5)
-            let cur = Item::Offset.get(app.slot(app.active).cfg()).0;
-            let to = if cur >= 2 { 0 } else { cur + 1 };
-            app.change(Item::Offset, to - cur);
-            let mut b = Buf::<16>::new();
-            app.item_text(Item::Offset, true, &mut b);
-            app.show_toast(b"Shift", b.as_bytes(), false);
-        }
-        8 if on_ch => offset_cell(app), // Dest::ChannelEdit
-        8 => app.open(Dest::Value(Item::Offset)),
+        // VFO-26 (KEY-11): 7 the shift's options (simplex, +, -, split; open until OK or BACK), 8 the offset's
+        // amount, typed; on a VFO and a channel alike (a channel through its rules, saved, EDIT-4).
+        7 => app.open(Dest::Value(Item::Offset)),
+        8 => offset_amount(app),
         // KEY-23: copy, one idea both ways. On a channel "Copy to VFO?" (VFO-23), on a VFO the save form (VFO-9).
         9 if on_ch => super::confirm::ask(app, super::confirm::Ask::CopyToVfo),
         _ => app.open(Dest::SaveChannel),
     }
 }
 
-/// Hold 7 or 8 on a channel: the channel editor at its Offset cell (KEY-11).
-fn offset_cell(app: &mut App) {
-    app.open(Dest::ChannelEdit);
-    if let Screen::ChEdit(e) = &mut app.screen {
-        e.cell = super::chedit::OFFSET_CELL;
-    }
+/// Hold 8 (VFO-26): the offset amount typed, from empty (its Now row shows the slot's).
+pub(crate) fn offset_amount(app: &mut App) {
+    app.open(Dest::Entry(0));
+    app.screen = Screen::Entry(super::entry::Entry::new(super::entry::EntryFor::OffsetAmount, None));
 }
 
 /// Hold 0: the active slot to the home channel, in channel mode, from VFO or any zone (CHAN-19, CHAN-20).
 fn home_channel(app: &mut App, store: &impl ChannelStore) {
     match app.set.home_ch.and_then(|n| store.by_num(n)) {
-        Some((c, _)) if c.is_hf() => super::hf::recall(app, &c), // CHAN-26
+        Some((c, _)) if c.hf_mode_only() => super::hf::recall(app, &c), // CHAN-26
         Some((c, pos)) => {
             let a = app.active as usize;
             let s = &mut app.slots[a];
@@ -576,7 +579,7 @@ fn home_channel(app: &mut App, store: &impl ChannelStore) {
             crate::slot::chan_label(c.num, &mut l);
             app.show_toast(b"Home channel", l.as_bytes(), false);
         }
-        None => app.show_toast(b"No home channel", b"hold ABC to set", false),
+        None => app.show_toast(b"No home channel", b"channel editor", false), // set with its Home field
     }
 }
 

@@ -74,6 +74,8 @@ enum Fake {
     Sat { up: Freq10 },
     /// RAD950 weak-signal HF mode (SI4732 USB RX / BK4829 direct-PLL 4-FSK TX).
     Rad950 { tx: bool },
+    /// ACARS (ACARS-11): the VHF chip on this frequency.
+    Acars(Freq10),
 }
 
 /// Carriers the scope and counter "hear": frequency and level (dBm).
@@ -121,6 +123,10 @@ pub struct FakeRadio {
     /// The engines, as the Radio task runs them.
     watcher: Watch,
     scans: [Scan; 3],
+    /// SCAN-27: each slot's range preset (lo, hi, step) while its scan is one, armed for the next scan; the skips.
+    preset: [Option<(Freq10, Freq10, Freq10)>; 3],
+    preset_arm: u8,
+    pub preset_skips: std::vec::Vec<Freq10>,
     /// Channel scans: the sets the UI sends and the frequencies it answers with, as the Radio task keeps them.
     chans: ferrite_core::scan::ChanScans,
     seq: TxSeq,
@@ -136,6 +142,8 @@ pub struct FakeRadio {
     power: [u8; 4],
     /// Slots at squelch 0: the noise floor holds them open, as on the radio.
     sq0: u8,
+    /// Slots a test puts a carrier on, scanning or not (the crash hunts' squelch events, a scan stopped on a hit).
+    pub carrier_on: u8,
     #[cfg(feature = "bench")]
     /// The two BK4829s' registers, for the terminal's `bk` (TERM-21).
     bk: [[u16; 128]; 2],
@@ -146,7 +154,7 @@ pub struct FakeRadio {
     #[cfg(feature = "bench")]
     txtest: Option<ferrite_core::txtest::Arm>,
     /// Slots with monitor latched: squelch held open.
-    monitor: u8,
+    pub monitor: u8,
     /// Slots with receive priority (APRS-21.1, [`RadioCmd::Awake`]).
     prio: u8,
     /// The APRS slot ([`RadioCmd::AprsSlot`]): other slots on its frequency defer to it (APRS-21.2).
@@ -154,7 +162,7 @@ pub struct FakeRadio {
     /// Quick mute (HOME-15): slots still received, never heard.
     mute: u8,
     /// Slots turned off (HOME-15.1): no chip, never heard.
-    slot_off: u8,
+    pub slot_off: u8,
     fm: u16,
     /// The broadcast plays, tuned (or a seek landed) at this time (s): as [`Fake::Fm`], or beside home's strip
     /// (MODE-5), which then has the mode report.
@@ -207,6 +215,9 @@ impl FakeRadio {
             watch: 0b111,
             watcher: Watch::new(),
             scans,
+            preset: [None; 3],
+            preset_arm: 0,
+            preset_skips: std::vec::Vec::new(),
             chans: ferrite_core::scan::ChanScans::new(),
             seq: TxSeq::new(),
             path,
@@ -217,6 +228,7 @@ impl FakeRadio {
             scope_cfg: (60, 10),
             power: [2; 4],
             sq0: 0,
+            carrier_on: 0,
             #[cfg(feature = "bench")]
             bk: fake_bk(),
             #[cfg(feature = "bench")]
@@ -280,7 +292,7 @@ impl FakeRadio {
         };
         let now = self.ms();
         let r = self.seq.key(&req, &mut self.path, now, &mut Steps::default());
-        self.live.tx = TxLive { keyed: r.is_ok(), slot, mic: 0, refused: r.err(), dtmf_sent: self.live.tx.dtmf_sent, voice: self.live.tx.voice, ptt_stuck: self.live.tx.ptt_stuck };
+        self.live.tx = TxLive { keyed: r.is_ok(), slot, mic: 0, refused: r.err(), refusals: self.live.tx.refusals.wrapping_add(r.is_err() as u8), dtmf_sent: self.live.tx.dtmf_sent, voice: self.live.tx.voice, ptt_stuck: self.live.tx.ptt_stuck, mic_src: 0 };
     }
 
     fn unkey(&mut self) {
@@ -322,11 +334,33 @@ impl FakeRadio {
                 if on {
                     s.hits = 0;
                     s.skips = 0;
-                    // The fake scans its band (a range): the fast pass (SCAN-21).
+                    // The fake scans its band (a range), or a range preset set for this scan (SCAN-27): the fast
+                    // pass (SCAN-21).
+                    if self.preset_arm & 1 << i != 0 {
+                        self.preset_arm &= !(1 << i);
+                    } else {
+                        self.preset[i] = None;
+                    }
+                    let r = range_of(self.preset[i], &self.preset_skips, s.freq);
                     self.scans[i].fast = true;
-                    self.scans[i].start(scan_pos(s.freq), now);
+                    self.scans[i].start(ferrite_core::scan::range_pos(&r, s.freq), now);
                 } else {
                     self.scans[i].stop();
+                }
+            }
+            RadioCmd::ScanRangeSet { slot, what, f } => {
+                use ferrite_core::msg::{RANGE_HI, RANGE_LO, RANGE_SKIP, RANGE_STEP};
+                let i = slot as usize % 3;
+                match what {
+                    RANGE_LO => {
+                        self.preset[i] = Some((f, f, 1));
+                        self.preset_arm |= 1 << i;
+                        self.preset_skips.clear();
+                    }
+                    RANGE_HI => self.preset[i] = self.preset[i].map(|(lo, _, st)| (lo, f.max(lo), st)),
+                    RANGE_STEP => self.preset[i] = self.preset[i].map(|(lo, hi, _)| (lo, hi, f.max(1))),
+                    RANGE_SKIP => self.preset_skips.push(f),
+                    _ => {}
                 }
             }
             RadioCmd::Watch(m) => self.watch = m,
@@ -351,7 +385,7 @@ impl FakeRadio {
                 let o = if self.chans.is_on(i) {
                     self.chans.skip_once(i, &mut self.scans[i], now)
                 } else {
-                    self.scans[i].skip_once(&scan_range(self.live.slots[i].freq), now)
+                    self.scans[i].skip_once(&range_of(self.preset[i], &self.preset_skips, self.live.slots[i].freq), now)
                 };
                 self.scan_out(i, o);
             }
@@ -365,7 +399,7 @@ impl FakeRadio {
                 let o = if self.chans.is_on(i) {
                     self.chans.dir(i, &mut self.scans[i], up, now)
                 } else {
-                    self.scans[i].dir(up, &scan_range(self.live.slots[i].freq), now)
+                    self.scans[i].dir(up, &range_of(self.preset[i], &self.preset_skips, self.live.slots[i].freq), now)
                 };
                 self.scan_out(i, o);
             }
@@ -407,7 +441,15 @@ impl FakeRadio {
                     Fake::Hf { t0, .. } => t0,
                     _ => self.now,
                 };
-                self.set(if on { Fake::Hf { t0, freq, mode } } else { Fake::Off })
+                self.set(if on { Fake::Hf { t0, freq, mode } } else { Fake::Off });
+                // HF-11: the receiver HF mode uses, the relay with it (a BK4829 at 18 MHz and up, where HF mode
+                // transmits); off, the active slot's again (WATCH-10)
+                if on && freq >= mhz(18) {
+                    let now = self.ms();
+                    self.path.rx(Rx::Bk(Sel::rx(freq)), Cause::HfReceiver, now, &mut Steps::default()).ok();
+                } else if !on {
+                    self.rx_path();
+                }
             }
             RadioCmd::HfSeek { up } => {
                 if let Fake::Hf { freq, .. } = &mut self.mode {
@@ -428,7 +470,8 @@ impl FakeRadio {
                 }
             }
             RadioCmd::Crossband(None) => self.set(Fake::Off),
-            RadioCmd::SatRx(0) => self.set(Fake::Off),
+            RadioCmd::SatRx(0) | RadioCmd::AcarsRx(0) => self.set(Fake::Off),
+            RadioCmd::AcarsRx(f) => self.set(Fake::Acars(f)),
             RadioCmd::SatRx(_) if !matches!(self.mode, Fake::Sat { .. }) => self.set(Fake::Sat { up: 0 }),
             RadioCmd::SatUp(f) => {
                 if let Fake::Sat { up } = &mut self.mode {
@@ -479,7 +522,7 @@ impl FakeRadio {
     pub fn take_page(&mut self, wanted: bool) -> Option<ferrite_core::decoders::Page> {
         use ferrite_core::decoders::{Page, PAGE_TEXT};
         const PAGES: [(u32, u16, u8, &[u8]); 3] =
-            [(1_234_567, 1200, 3, b"STN 4 RESPOND MVC HWY 417 EB AT KM 120"), (1_234_570, 512, 0, b"5551234"), (1_234_571, 2400, 2, b"")];
+            [(1_234_567, 1200, 3, b"NET TONIGHT 1930 ON 146.520 ALL WELCOME"), (1_234_570, 512, 0, b"5551234"), (1_234_571, 2400, 2, b"")];
         if !wanted {
             self.paged_at = self.now;
             return None;
@@ -605,6 +648,7 @@ impl FakeRadio {
                 ModeLive::Sat { rssi, open: rssi > -100 }
             }
             Fake::Rad950 { tx } => ModeLive::Rad950 { rx_ready: true, tx_active: tx, rssi: -108, loading: 100 },
+            Fake::Acars(freq) => ModeLive::Acars { freq, rssi: -110, open: false },
         };
         // Transmit: speech, the mic level wandering 30-85%.
         if self.live.tx.keyed {
@@ -674,7 +718,11 @@ impl FakeRadio {
         // Carriers where each slot is tuned now.
         let quiet = self.quiet;
         let sq0 = self.sq0;
+        let forced = self.carrier_on;
         let carrier = |i: usize, s: &SlotLive| -> (bool, f32) {
+            if forced & 1 << i != 0 {
+                return (true, -70.0);
+            }
             if quiet {
                 return (false, 0.0);
             }
@@ -717,7 +765,7 @@ impl FakeRadio {
                 let o = if self.chans.is_on(i) {
                     self.chans.tick(i, &mut self.scans[i], now, open)
                 } else {
-                    self.scans[i].tick(&scan_range(self.live.slots[i].freq), now, open)
+                    self.scans[i].tick(&range_of(self.preset[i], &self.preset_skips, self.live.slots[i].freq), now, open)
                 };
                 self.scan_out(i, o);
             }
@@ -727,9 +775,11 @@ impl FakeRadio {
         let relay = |f: Freq10| Sel::rx(f).relay();
         let active_relay = relay(self.live.slots[self.active as usize].freq);
         for (i, s) in self.live.slots.iter_mut().enumerate() {
-            let (_, level) = carrier(i, s);
+            let (on, level) = carrier(i, s);
             s.squelch_open = self.watcher.open(i as u8) || self.monitor & 1 << i != 0;
+            s.carrier = s.squelch_open && on; // SQL-13.1: a carrier, not level 0 or monitor
             s.rssi = if s.squelch_open { level as i16 } else if quiet { -121 } else { -121 + ((t * 0.9 + i as f32).sin() * 2.0) as i16 };
+            s.rssi_raw = if on { level as i16 } else { s.rssi }; // SQL-12.1
             s.relay = out.cancelled && self.watch & 1 << i != 0 && relay(s.freq) != active_relay; // WATCH-11
             s.heard_tone = self.hint.filter(|h| h.0 as usize == i).map_or(0, |h| h.1);
         }
@@ -746,6 +796,14 @@ const SCAN_STEP: Freq10 = 2_500;
 fn scan_range(f: Freq10) -> Range<'static> {
     let b = &BANDS[band_of(f).unwrap_or(2)];
     Range { lo: b.lo, hi: b.hi - SCAN_STEP, step: SCAN_STEP, skipped: &[] }
+}
+
+/// A slot's scan range: its range preset with the skips (SCAN-27, SCAN-10), or its band's.
+fn range_of(preset: Option<(Freq10, Freq10, Freq10)>, skips: &[Freq10], f: Freq10) -> Range<'_> {
+    match preset {
+        Some((lo, hi, step)) => Range { lo, hi, step, skipped: skips },
+        None => scan_range(f),
+    }
 }
 
 /// Where `f` is in its scan range.
@@ -803,11 +861,14 @@ pub fn device_at(secs: u64) -> Device {
             flash_id: 0xEF_4016,
             flash_mb: 4,
             cal: CalState::Ok,
+            cal_fault: Default::default(),
+            cal_at: [0; 3],
             chips: 3,
             si4732: true,
             si_rev: *b"6000D", // SELF-5: a sample
             ssb_patch: true,
             battery_trim: 0,
+            store: 1, // LINK-19.6: mounted
         },
         link: LinkLive { cable: true, baud_100: 9216, write_pct: None },
         mcu: Default::default(), // PWR-26.6: no MCU clock in the simulator ("Not measured", `mcu=0`)
@@ -932,7 +993,7 @@ impl FakeRadio {
             DebugReq::Mic(_) => DebugAns::Mic(ferrite_core::vox::MicCapture::from_samples(&[0; ferrite_core::vox::MIC_SAMPLES], 32_000)),
             // TERM-42 - TERM-46: register overrides, the meter, FSK tests and the audio pins act on real chips and pins
             #[cfg(feature = "bench")]
-            DebugReq::RxAf(_) | DebugReq::RxIf(_) | DebugReq::Hold(_) | DebugReq::Swap(_) | DebugReq::Meter(_) | DebugReq::Fsk(_) | DebugReq::SynthFsk(_) | DebugReq::Pin { .. } => {
+            DebugReq::RxAf(_) | DebugReq::RxIf(_) | DebugReq::Hold(_) | DebugReq::Swap(_) | DebugReq::Meter(_) | DebugReq::Fsk(_) | DebugReq::SynthFsk(_) | DebugReq::Pin { .. } | DebugReq::Dac { .. } => {
                 DebugAns::Refused("a bench test of the radio's chips and pins: not in the simulator")
             }
         }

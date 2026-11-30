@@ -31,6 +31,10 @@ SLOW_CALLS = {
     "chip::heard_tone": "heard-tone decode for the tone hint (TSRCH-12)",
     "gpspower": "GPS power decision, a few times a second (GPS-26 to -33)",
     "store::part_read": "the SSB patch read from SPI, once per switch to a sideband (HF-19)",
+    "chipown": "chip owner table: a claim or release once a tick per decoder, at a key-up and an unkey (TX-49.2)",
+    "Radio>::own_step": "chip owner table: a decoder's claim or release, once a tick (TX-49.2)",
+    "Radio>::tx_take": "chip owner table: a key-up takes its chip, once per key-up (TX-49.2)",
+    "Radio>::tx_release": "chip owner table: transmit lets go, once per unkey (TX-49.2)",
 }
 # Slow tables that interrupt context reads on purpose: none of them per sample or per tick. Each entry is (regex,
 # (min, max) size or None, reason). The regex is matched against the reading function and the functions inlined at
@@ -38,7 +42,7 @@ SLOW_CALLS = {
 SLOW_TABLES = [
     (r"si4732::Si4732<", None, "SI4732 command bytes: sent over the bit-banged I2C bus, far slower than the flash"),
     (r"ferrite_core::tonegen::", None, "beep gains and tone sequences: read once per setting or once per tone step"),
-    (r">::end_tone\b", None, "the end tone's step list: once per unkey"),
+    (r">::end_tone(_heard)?\b", None, "the end tone's step list: once per unkey (on air, then heard on the radio, TONE-8.1)"),
     (r"ferrite_core::txplan::", None, "the transmit plan's band tables: once per key-up"),
     (r"uafsk::fsk::Fsk<.*>::new\b", None, "the AFSK demodulator's set-up: once when a decoder starts"),
     (r"upocsag::demod::Receiver.*>::(new|batch)\b", None, "POCSAG set-up, and the baud of a batch: once per batch"),
@@ -54,8 +58,9 @@ SLOW_TABLES = [
 # happen to look like one (Oct 24, 2026: two of udsp's sine values read as uaprs::build::message's address, a false
 # "slow call" from the DSP task that came and went with the layout). Oct 27, 2026: stuck::NAMES' bytes "TT", 4, 8
 # (the side PTT bit and its length) read as a .slow_rodata address once the txeq merge grew that part, a false slow
-# table; txtest's pulse-shape taps, a false pointer into .slow_text.
-NUMBER_TABLES = re.compile(r"^(udsp::trig::(SIN|COS)|ferrite_core::stuck::NAMES|ferrite_core::txtest::(RRC|GAUSS))\b")
+# table; txtest's pulse-shape taps, a false pointer into .slow_text. Nov 25, 2026: the SSTV test card's glyph rows,
+# a false 2 KB slow table once ACARS's receiver moved the layout.
+NUMBER_TABLES = re.compile(r"^(udsp::trig::(SIN|COS)|ferrite_core::stuck::NAMES|ferrite_core::txtest::(RRC|GAUSS)|ferrite_core::sstv::GLYPHS)\b")
 
 # The tasks run by the interrupt executors (main.rs).
 IRQ_TASKS = re.compile(r"TaskStorage.*7ferrite5tasks(5radio|3dsp|5input)11___task_task.*4poll")
@@ -159,7 +164,11 @@ def main(elf, verbose):
         s = next(x for x in ro_secs if inside(a0, x))
         b = data[a0 - sec[s][0] + sec[s][1]: min(a1, sec[s][0] + sec[s][2]) - sec[s][0] + sec[s][1]]
         b = b[:16].rstrip(b"\0")  # its start: strings sit back to back, and an object's end is a guess
-        return all(32 <= c < 127 or c in (9, 10, 13) or c >= 0xA0 for c in b)
+        ok = lambda c: 32 <= c < 127 or c in (9, 10, 13) or c >= 0xA0
+        # A short log text can end before 16 bytes with an unnamed table right after it (Nov 27, 2026: "hf khz ",
+        # 7 bytes, then a table, read as a 21-byte table): a printable start of 6 bytes or more is text.
+        run_n = next((i for i, c in enumerate(b) if not ok(c)), len(b))
+        return run_n == len(b) or run_n >= 6
 
     # Interrupt context: handlers, then the interrupt executors' task polls.
     vt_addr, vt_off, vt_size = sec[".vector_table"]

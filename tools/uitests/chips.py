@@ -217,7 +217,9 @@ def turns(t, reset=False):
     ms, as the Radio task timed them at each retune: {"A": (n, ms), ...}."""
     line = "bk turns reset" if reset else "bk turns"
     out = t.cmd(line)
-    got = {m.group(1): (int(m.group(2)), int(m.group(3))) for m in re.finditer(r"\b([ABC]) (\d+) (\d+) ms", out)}
+    # Only the turns: the scan steps that follow ("; steps: A 0 0 ms ...") have the same shape.
+    head = out.split("steps:", 1)[0]
+    got = {m.group(1): (int(m.group(2)), int(m.group(3))) for m in re.finditer(r"\b([ABC]) (\d+) (\d+) ms", head)}
     if len(got) != 3:
         t.fail(f"{line}: {out!r} (a build with bk turns, decision 262)")
     return got
@@ -415,7 +417,7 @@ def scope_listen_tunes_the_chip(t):
 @test("APRS-16", "DEC-8", needs=("bench",), where="radio", pages=("Home",))
 def kept_chips_stay_awake(t):
     """APRS mode on with watch off: C (144.39) is watched, its chip kept awake beside the active one through
-    Battery Save (REG_30 never 0 on it over a few seconds); a pager decoder running (0 4 2 1 on, a slot on its
+    Battery Save (REG_30 never 0 on it over a few seconds); a pager decoder running (0 4 2 2 Decode on, a slot on its
     frequency) keeps its chip out of the sleep likewise."""
     t.bench()
     stopped = quiet(t, watch="Off", bsave="Level 1")
@@ -430,8 +432,8 @@ def kept_chips_stay_awake(t):
         t.check(0 not in s, "C's chip (0) never asleep", s)
         t.set("0 5 3", "Off")
         t.home()
-        t.set("0 4 2 1", "On")
-        f = t.get("0 4 2 2")
+        t.set("0 4 2 2", "On")
+        f = t.get("0 4 2 3")
         t.cmd(f"slot B vfo {f}")
         t.set("0 1 1", "A+B")
         time.sleep(2)

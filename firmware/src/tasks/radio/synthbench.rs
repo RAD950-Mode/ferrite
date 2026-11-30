@@ -20,6 +20,10 @@ impl Radio {
         if !self.has(n) {
             return DebugAns::Refused("that BK4829 didn't answer at start-up");
         }
+        // TX-49.2: REG_70 written directly, on transmit's own chip only (put back after)
+        if self.own.owner(n) != Use::Tx {
+            return DebugAns::Refused("that chip isn't transmit's: key up first, then synthfsk");
+        }
         let wide = !self.tx.narrow;
         let mut bk = self.chip(n);
         let f0 = bk.freq();

@@ -14,6 +14,9 @@ pub const MAX_IN_A_ROW: u32 = 3;
 pub const SETTLED_MS: u64 = 60_000;
 /// `pc` for a watchdog reset (no address).
 pub const HANG: u32 = 1;
+/// SAFE-8.3: `pc` for the main stack reaching its floor (`hal::sys::stack_at_floor`): "pc 0x2" in the cable log and
+/// the readback's `restart` line.
+pub const STACK: u32 = 2;
 
 /// [MAGIC, pc (0: none known), restarts in a row, a check word]. The stock bootloader runs between the reset and
 /// Ferrite and uses RAM of its own: a record it overwrote fails the check and reads as no record.

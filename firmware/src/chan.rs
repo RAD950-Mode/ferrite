@@ -46,8 +46,6 @@ pub static RAD950_WF: Signal<M, [u8; 12]> = Signal::new();
 pub static WWV_STATUS: Signal<M, ferrite_core::wwv::WwvStatus> = Signal::new();
 /// Decoded CW characters from DSP (`DecoderKind::Cw`) to UI: `(bin, ch)` where `bin == 0xFF` is main centered decoder and `0..24` is 24-bin CW Skimmer.
 pub static RTCW_RX_CHAR: Channel<M, (u8, u8), 24> = Channel::new();
-/// Decoded VHF ACARS messages from DSP (`DecoderKind::Acars`) to UI.
-pub static ACARS_RX: Channel<M, ferrite_core::decoders::uacars::Message, 2> = Channel::new();
 /// Latest CW receive meter & zero-beat tuning indicator from DSP to UI.
 pub static RTCW_METER: Signal<M, ferrite_core::urtcw::CwMeter> = Signal::new();
 /// Lock-free RF CW key-down gate driven by the RTCW iambic keyer (`true` = ramp PA up, `false` = ramp PA down).

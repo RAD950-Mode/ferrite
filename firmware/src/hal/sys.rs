@@ -108,6 +108,20 @@ pub fn paint_stack() {
     }
 }
 
+/// SAFE-8.3: the bottom of the main stack, kept unused: the statics are right below it (the restart record first,
+/// then the queues and the executors), and nothing stops a stack that grows past its end from writing over them.
+const FLOOR_WORDS: usize = 16;
+
+/// SAFE-8.3 (ferrite#73): the stack has reached its last [`FLOOR_WORDS`] words since power-on (their paint is gone),
+/// so it may have run into the statics. A few loads: the thread executor checks it on every turn.
+#[inline(always)]
+pub fn stack_at_floor() -> bool {
+    let bottom = stack_bottom();
+    // SAFETY: the stack's lowest words, inside RAM; plain loads of words no Rust object owns until the stack reaches
+    // them.
+    (0..FLOOR_WORDS).any(|i| unsafe { read_volatile((bottom + 4 * i) as *const u32) } != PAINT)
+}
+
 /// Bytes of the main stack never used since `paint_stack`.
 pub fn stack_free() -> u32 {
     let bottom = stack_bottom();

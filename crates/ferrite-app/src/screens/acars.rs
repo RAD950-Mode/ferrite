@@ -1,522 +1,529 @@
-//! VHF ACARS Flight Tracker UI screen (`MENU 0 3 9`):
-//! - Page 0 (Feed): Live frequency + preset bar, RSSI / RX counter, `[SCAN]` / `[MON]` badges,
-//!   and scrollable list of decoded aircraft flights & messages (newest first).
-//! - Page 1 (Detail): Full ARINC 618 metadata (Flight ID, Tail Reg, Label + meaning, Dir, Freq,
-//!   Block/Msg#, RSSI, Age, CRC status) and word-wrapped message body.
+//! ACARS (MENU 0 3 8; chapter 27b, on trial; B26): the messages heard, newest first, a two-line row each (its
+//! kind, the flight, the time; the airline, the aircraft and the label under it), and one message's page (every
+//! field, the label's meaning, the airline's name, the text wrapped and scrolled). # puts the other slot (B) in a
+//! one-line strip over the list; * shows only the messages with text (ACARS-4.2). While it is open the radio
+//! listens (ACARS-11); the simulator and `acars feed` give it sample traffic.
 
+use super::lists::*;
 use super::shared::*;
 use super::{Cx, Hints, View};
-use crate::acars::{AcarsEntry, PRESETS};
+use crate::acars::SLOT;
 use crate::chan::ChannelStore;
 use crate::keys::{KeyEvent, Press};
 use crate::{App, Screen};
-use ferrite_core::decoders::uacars;
+use ferrite_core::acars::{data_kind, label, label_text, DataKind, Msg, CUT, GAP, JOIN_MAX, NAK};
+use ferrite_core::airlines::{self, Airline};
 use ferrite_core::keys::Key;
-use ferrite_core::msg::ModeLive;
 use ferrite_ui::assets::*;
 use ferrite_ui::gfx::*;
-use ferrite_ui::panel::{Panel, W};
+use ferrite_ui::panel::Panel;
 use ferrite_ui::text::Buf;
 use ferrite_ui::widgets as w;
 use ufmt::uwrite;
 
-const CARD: u16 = 0x18E5; // dark slate card background (RGB565)
-const CARD_SEL: u16 = 0x2968; // selected row background
-const PILL_OFF: u16 = 0x2945; // muted gray badge when OFF
-const CYAN: u16 = 0x07FF;
-const MUTED: u16 = 0x9CF3;
-const TOP_Y: i32 = w::SBAR_H;
-const FOOT_Y: i32 = 296;
-const CONTENT_H: i32 = FOOT_Y - TOP_Y;
+/// The airline table not looked at yet this time the screen is open (ACARS-6).
+const UNCHECKED: u16 = u16::MAX;
+/// The strip's height (ACARS-5): the slot's line and a rule under it.
+const STRIP_H: i32 = 26;
+/// The slot the strip shows: B, on the UHF chip, while the VHF chip listens for ACARS.
+const STRIP_SLOT: u8 = 1;
 
-const PAGE_FEED: u8 = 0;
-const PAGE_DETAIL: u8 = 1;
-const VISIBLE_ROWS: usize = 5;
-
-const R_HDR: usize = 0;
-const R_RSSI: usize = 1;
-const R_SUB: usize = 2;
-const R_BODY: usize = 3;
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct AcarsScr {
-    page: u8,
-    sel: u8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Acars {
+    pub cur: Cursor,
+    /// One message's page (the selected one).
+    pub detail: bool,
+    /// ACARS-5: slot B's strip over the list.
+    pub strip: bool,
+    /// The message page's first text line shown.
+    pub line: u8,
+    /// The airline table's rows ([`UNCHECKED`] until the first draw; 0: none).
+    pub air: u16,
 }
 
+/// ACARS-1: the list, on the newest message.
 pub fn open(_app: &mut App) -> Screen {
-    Screen::Acars(AcarsScr { page: PAGE_FEED, sel: 0 })
+    Screen::Acars(Acars { cur: Cursor::default(), detail: false, strip: false, line: 0, air: UNCHECKED })
 }
 
-impl View for AcarsScr {
-    fn name(self) -> &'static str {
-        "ACARS"
+fn count(st: &impl ChannelStore) -> u16 {
+    st.data().acars().map_or(0, |a| a.len())
+}
+
+/// ACARS-4.2: the messages the list shows: all, or with `only` those with text.
+fn kept(st: &impl ChannelStore, only: bool) -> impl Fn(u16) -> bool + '_ {
+    move |i| !only || st.data().acars().and_then(|a| a.get(i, &mut [])).is_some_and(|(m, _)| m.has_text() && !m.is_data())
+}
+
+/// ACARS-4.3: a data report's kind, "Aircraft data report" or "data (#T1B)", from its label and text's start.
+fn data_text(m: &Msg, text: &[u8], b: &mut Buf<32>) -> bool {
+    match data_kind(m.label, text) {
+        Some(DataKind::Named(n)) => b.set(n.as_bytes()),
+        Some(DataKind::Sub(c)) => {
+            let _ = uwrite!(b, "data (#{})", Txt(&c));
+        }
+        None if m.is_data() => b.set(b"data"),
+        None => return false,
+    }
+    true
+}
+
+/// ACARS-3: what the radio does, for the list's header: 2 a signal on the frequency shown, 1 listening there,
+/// 0 not (yet) listening.
+fn radio_state(app: &App, live: &ferrite_core::msg::LiveAll) -> u8 {
+    match live.mode {
+        ferrite_core::msg::ModeLive::Acars { freq, open, .. } if freq == app.acars_freq() => 1 + open as u8,
+        _ => 0,
+    }
+}
+
+/// Message `i` and its text, made safe to draw: line feeds kept, other control characters as spaces.
+fn message(st: &impl ChannelStore, i: u16, text: &mut [u8; JOIN_MAX]) -> Option<(Msg, usize)> {
+    let (m, n) = st.data().acars()?.get(i, text)?;
+    for c in &mut text[..n] {
+        if *c != b'\n' && (*c < 0x20 || *c >= 0x7F) {
+            *c = b' ';
+        }
+    }
+    Some((m, n))
+}
+
+/// ACARS-6: the flight's airline from the table in the SPI flash (None: no flight, no table, not in it).
+fn airline(st: &impl ChannelStore, rows: u16, m: &Msg) -> Option<Airline> {
+    let code = m.airline().filter(|_| rows != 0 && rows != UNCHECKED)?;
+    airlines::lookup(&mut |a, b| st.data().data_read(a, b), rows, code)
+}
+
+/// The airline's name, else its code as sent (empty: no flight).
+fn airline_text(st: &impl ChannelStore, rows: u16, m: &Msg, b: &mut Buf<32>) {
+    b.clear();
+    match airline(st, rows, m) {
+        Some(a) => b.set(a.name()),
+        None => b.set(&m.airline().unwrap_or_default()),
+    }
+    if b.as_bytes() == [0, 0] {
+        b.clear();
+    }
+}
+
+/// The frequency picked (ACARS-3), as "131.550"; the active slot's (ACARS-3.1) after its name, "Slot A 131.125", so
+/// it's plain the screen follows the slot; while a scan runs (ACARS-12), the one it is on.
+pub(crate) fn freq_text(app: &App, b: &mut Buf<16>) {
+    let scan = app.radio.acars_scan.is_some();
+    if app.set.acars_freq == SLOT && !scan {
+        b.push(b"Slot ");
+        b.push(&[b'A' + app.active() % 3, b' ']);
+    }
+    let mut f = Buf::<16>::new();
+    match if scan { app.acars_freq() } else { app.acars_pick() } {
+        0 => {} // ACARS-3.2: one of your own, the store not read yet (one turn)
+        n => mhz_text(n, &mut f),
+    }
+    b.push(f.as_bytes());
+}
+
+/// Text wrapped on words, and at each line feed, into lines `wd` px wide in UI_12; `f(k, line)` for each.
+/// Returns the lines.
+#[inline(never)]
+fn lines(text: &[u8], wd: i32, f: &mut dyn FnMut(i32, &[u8])) -> i32 {
+    let mut k = 0;
+    for para in text.split(|&c| c == b'\n') {
+        let mut rest = para.trim_ascii_end();
+        if rest.is_empty() && !para.is_empty() {
+            continue;
+        }
+        loop {
+            let mut cut = rest.len();
+            if text4_width(rest, &UI_12) > wd {
+                cut = rest.iter().enumerate().filter(|&(i, &c)| c == b' ' && text4_width(&rest[..i], &UI_12) <= wd).map(|(i, _)| i).next_back().unwrap_or(0);
+                if cut == 0 {
+                    cut = w::fit(rest, &UI_12, wd).len().max(1);
+                }
+            }
+            f(k, &rest[..cut]);
+            k += 1;
+            rest = rest[cut..].strip_prefix(b" ").unwrap_or(&rest[cut..]);
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    k
+}
+
+impl Acars {
+    fn list_y(self) -> i32 {
+        HEAD_Y + if self.strip { STRIP_H } else { 0 }
     }
 
-    fn title(self, _app: &App, b: &mut Buf<10>) {
-        if self.page == PAGE_DETAIL {
-            b.set(b"ACARS MSG");
-        } else {
-            b.set(b"ACARS");
+    fn rows(self) -> u16 {
+        if self.strip { ROWS2C - 1 } else { ROWS2C }
+    }
+
+    /// ACARS-5: slot B's frequency, mode and state, one line under the status bar.
+    fn strip(app: &mut App, lcd: &mut impl Panel, live: &ferrite_core::msg::LiveAll) {
+        let s = STRIP_SLOT;
+        let mut t = Buf::<48>::new();
+        t.push(w::freq3(app.shown_freq(s, live)).as_bytes());
+        let cfg = app.slots[s as usize].cfg();
+        let _ = uwrite!(t, " \u{b7} {}", crate::slot::MODES[cfg.mode as usize % crate::slot::MODES.len()]);
+        let (state, c) = app.state(s, live);
+        // (R_HELP: the list's gate is R_LINE's number)
+        if app.dirty(R_HELP, Mix::new().h(&t).h(&state).h(&c).get()) {
+            let y = HEAD_Y;
+            ferrite_ui::canvas::banded(lcd, 0, y, 240, STRIP_H, SURFACE, |lcd| {
+                w::badge(lcd, 8, y + 6, s, false, SURFACE);
+                lcd.text4(28, y + 17, t.as_bytes(), &UI_12B, TEXT, SURFACE);
+                let sw = text4_width(state.as_bytes(), &UI_12);
+                lcd.text4(232 - sw, y + 17, state.as_bytes(), &UI_12, c, SURFACE);
+                lcd.fill(0, y + STRIP_H - 1, 240, 1, LINE);
+            });
         }
+    }
+
+    /// ACARS-4: the list.
+    fn render_list(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
+        let st = cx.store;
+        let n = count(st);
+        let only = app.set.acars_text;
+        let keep = kept(st, only);
+        let shown = (0..n).filter(|&i| keep(i)).count();
+        let now_s = app.now / 1000;
+        let (y0, vis) = (self.list_y(), self.rows());
+        let mut l = Buf::<32>::new();
+        let mut f = Buf::<16>::new();
+        freq_text(app, &mut f);
+        let _ = uwrite!(l, "{} AM \u{b7} {} {}", Txt(f.as_bytes()), shown, if only { "with text" } else if shown == 1 { "msg" } else { "msgs" });
+        // ACARS-3: what the radio does: listening on the frequency shown (a signal now: "receiving"), or not
+        // ACARS-3.1: on the slot's frequency outside the airband, a warning in its place (it still listens there)
+        let off_band = app.acars_slot_off_band() && app.radio.acars_scan.is_none();
+        let state: &[u8] = match (radio_state(app, cx.live), app.radio.acars_scan.is_some()) {
+            _ if off_band => b"not airband",
+            (2, _) => b"receiving",
+            (_, true) => b"scanning", // ACARS-12: not "not listening" for each step's retune
+            (1, false) => b"listening",
+            _ => b"not listening",
+        };
+        if app.dirty(R_TOP, Mix::new().h(&l).h(&y0).h(state).get()) {
+            head_at(lcd, y0, l.as_bytes(), state);
+        }
+        let top = y0 + 21;
+        let rows = self.cur.rows(n, vis, &keep, |row, i| {
+            let mut start = [0u8; 48];
+            let Some((m, len)) = st.data().acars().and_then(|a| a.get(i, &mut start)) else { return };
+            let age = now_s.wrapping_sub(m.at_s);
+            let (mut sub, mut name, mut when) = (Buf::<48>::new(), Buf::<32>::new(), Buf::<12>::new());
+            if !m.crc_ok() {
+                sub.push("CRC bad \u{b7} ".as_bytes());
+            }
+            let lab = label(m.label);
+            if m.is_data() && data_text(&m, &start[..len], &mut name) {
+                // ACARS-4.3: a data report: its kind and size, not its hex
+                let _ = uwrite!(sub, "{} \u{b7} {} chars", Txt(name.as_bytes()), m.text_len());
+            } else if len > 0 {
+                // ACARS-4: the text's start, on one line (the airline and the aircraft are on its page)
+                let t = start[..len].trim_ascii_start();
+                for &c in t.iter().take(48) {
+                    sub.push(&[if (0x20..0x7F).contains(&c) { c } else { b' ' }]);
+                }
+            } else if m.flight().is_empty() {
+                // no flight: the aircraft is the title, what the message is under it
+                if m.up() {
+                    sub.push("from ground \u{b7} ".as_bytes());
+                }
+                sub.push(lab.meaning.as_bytes());
+            } else {
+                airline_text(st, self.air, &m, &mut name);
+                let _ = uwrite!(sub, "{} \u{b7} {}", Txt(name.as_bytes()), Txt(m.reg()));
+            }
+            // the clock time it came, or how long ago without a clock
+            if cx.dev.clock_min.is_some() {
+                clock_text(cx.dev.clock_min, age, &mut when);
+            } else {
+                age_text(age, &mut when);
+            }
+            let title = if m.flight().is_empty() { m.reg() } else { m.flight() };
+            // ACARS-4.1: a repeat's count before its label
+            let mut lab_r = Buf::<8>::new();
+            if m.repeats > 0 {
+                let _ = uwrite!(lab_r, "{}x ", m.repeats as u16 + 1);
+            }
+            lab_r.push(&label_text(m.label));
+            let r = Row2 {
+                tag: lab.tag.as_bytes(),
+                title,
+                big: true,
+                right: when.as_bytes(),
+                sub: sub.as_bytes(),
+                sub_right: lab_r.as_bytes(),
+                sub_c: if m.crc_ok() { 0 } else { RED },
+                selected: i == self.cur.sel,
+                compact: true,
+                ..Row2::default()
+            };
+            if app.dirty(R_ROW + row, hash(&r) ^ top as u32) {
+                row2(lcd, top + row as i32 * ROW2C_H, &r, app.cue());
+            }
+        });
+        for i in rows..vis as usize {
+            if app.dirty(R_ROW + i, 1) {
+                lcd.fill(0, top + i as i32 * ROW2C_H, 240, ROW2C_H, BG);
+            }
+        }
+        let more = self.cur.more(n, vis, rows, &keep);
+        app.scroll_cue(lcd, (0, vis as usize), top, vis as i32 * ROW2C_H, more, self.cur.top as u32, vis as u32, shown as u32);
+        if n == 0 {
+            app.empty(lcd, b"No messages yet", b"They show here as they're heard");
+        } else if shown == 0 {
+            app.empty(lcd, b"No messages with text", b"* shows them all");
+        }
+    }
+
+    /// ACARS-7: one message.
+    fn render_detail(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
+        let st = cx.store;
+        let mut text = [0u8; JOIN_MAX];
+        let Some((m, len)) = message(st, self.cur.sel, &mut text) else {
+            return app.empty(lcd, b"No such message", b"The list changed");
+        };
+        let text = &text[..len];
+        let now_s = app.now / 1000;
+        let age = now_s.wrapping_sub(m.at_s);
+        let air = airline(st, self.air, &m);
+        let lab = label(m.label);
+        // the heading: the flight (or the aircraft), the airline and aircraft, the label's chip
+        let title = if m.flight().is_empty() { m.reg() } else { m.flight() };
+        let mut who = Buf::<48>::new();
+        match air {
+            Some(a) => who.push(a.name()),
+            None if m.up() => who.push(b"From a ground station"),
+            None => {}
+        }
+        if !m.flight().is_empty() {
+            if !who.is_empty() {
+                who.push(" \u{b7} ".as_bytes());
+            }
+            who.push(m.reg());
+        }
+        let mut chip = Buf::<40>::new();
+        let mut kind = Buf::<32>::new();
+        let meaning = if m.is_data() && data_text(&m, text, &mut kind) { kind.as_bytes() } else { lab.meaning.as_bytes() };
+        let _ = uwrite!(chip, "{} \u{b7} {}", Txt(&label_text(m.label)), Txt(meaning));
+        if app.dirty(R_TOP, Mix::new().h(&title).h(&who).h(&chip).get()) {
+            ferrite_ui::canvas::banded(lcd, 0, 20, 240, 70, BG, |lcd| {
+                lcd.text4(8, 42, title, &UI_15B, if m.crc_ok() { TEXT } else { RED }, BG);
+                lcd.text4(8, 61, w::fit(who.as_bytes(), &UI_12, 224), &UI_12, SUB, BG);
+                lcd.fill(0, 89, 240, 1, LINE);
+            });
+            super::parts::path_chip(lcd, 8, 67, w::fit(chip.as_bytes(), &UI_12B, 210), BG);
+        }
+        // the rows: label, value, colour (each a line, two for a long airline name)
+        let mut rows: [(&[u8], Buf<40>, u16); 5] = Default::default();
+        // Airline: its name and ICAO code, else the code as sent
+        let b = &mut rows[0].1;
+        match (air, m.airline()) {
+            (Some(a), _) => {
+                let _ = uwrite!(b, "{} \u{b7} {}", Txt(a.name()), Txt(a.icao()));
+            }
+            (None, Some(c)) => {
+                let _ = uwrite!(b, "{} (not in the table)", Txt(&c));
+            }
+            (None, None) => b.set(b"-"),
+        }
+        // From: the aircraft or a ground station, and the (first) block
+        let _ = uwrite!(rows[1].1, "{} \u{b7} block {}", if m.up() { "ground" } else { "aircraft" }, m.block as char);
+        // Message: its number (downlinks) and the blocks joined
+        let b = &mut rows[2].1;
+        let no = ferrite_core::acars::field(&m.msgno);
+        b.set(if no.is_empty() { b"-" } else { no });
+        if m.blocks > 1 {
+            let _ = uwrite!(b, " \u{b7} {} blocks", m.blocks);
+        }
+        // Heard: the clock time (else how long ago) and the frequency
+        let (mut when, mut f) = (Buf::<12>::new(), Buf::<16>::new());
+        if cx.dev.clock_min.is_some() {
+            clock_text(cx.dev.clock_min, age, &mut when);
+        } else {
+            age_text(age, &mut when);
+            when.push(b" ago");
+        }
+        mhz_text(m.freq, &mut f);
+        let _ = uwrite!(rows[3].1, "{} \u{b7} {}", Txt(when.as_bytes()), Txt(f.as_bytes()));
+        if m.repeats > 0 {
+            // ACARS-4.1: a repeat, the last time
+            let _ = uwrite!(rows[3].1, " \u{b7} {}x", m.repeats as u16 + 1);
+        }
+        // Check: the CRC, blocks missing, parity; the mode and the acknowledgement
+        let b = &mut rows[4].1;
+        rows[4].2 = if !m.crc_ok() {
+            b.push(b"CRC bad");
+            RED
+        } else if m.flags & (GAP | CUT) != 0 {
+            b.push(if m.flags & GAP != 0 { b"blocks missing" } else { b"text cut" });
+            AMBER
+        } else {
+            b.push(b"CRC ok");
+            TEXT
+        };
+        if m.parity > 0 {
+            let _ = uwrite!(b, " \u{b7} {} parity", m.parity);
+        }
+        let _ = uwrite!(b, " \u{b7} mode {}", m.mode as char);
+        if m.ack != NAK {
+            let _ = uwrite!(b, " \u{b7} ack {}", m.ack as char);
+        }
+        for (k, l) in [&b"Airline"[..], b"From", b"Message", b"Heard", b"Check"].into_iter().enumerate() {
+            rows[k].0 = l;
+            if k < 4 {
+                rows[k].2 = TEXT;
+            }
+        }
+        // the text, wrapped, from the line scrolled to; its scroll cue first, so the rows never draw another page's
+        let ty = 90 + rows.iter().map(|r| w::kv_h(&w::KV_DETAIL, r.1.as_bytes(), 0)).sum::<i32>() + 6;
+        let shown = ((w::HINT_Y - 2 - ty) / 17).max(1);
+        let total = lines(text, 220, &mut |_, _| {});
+        let max = (total - shown).clamp(0, 255) as u8;
+        if self.line > max {
+            app.screen = Screen::Acars(Acars { line: max, ..self });
+        }
+        app.scroll_cue(lcd, (0, 0), ty, shown * 17, total > shown, self.line.min(max) as u32, shown as u32, total as u32);
+        let mut y = 90;
+        for (k, (l, v, c)) in rows.iter().enumerate() {
+            y = app.kv(lcd, k, y, 0, &w::KV_DETAIL, l, v.as_bytes(), *c, false);
+        }
+        let skip = self.line.min(max) as i32;
+        if app.dirty(R_NOTE, Mix::new().h(&text).h(&ty).h(&skip).get()) {
+            ferrite_ui::canvas::banded(lcd, 0, ty - 6, 240, w::HINT_Y - ty + 6, BG, |lcd| {
+                if text.is_empty() {
+                    lcd.text4(8, ty + 13, b"No text", &UI_12, DIM, BG);
+                }
+                lines(text, 220, &mut |k, s| {
+                    if (skip..skip + shown).contains(&k) {
+                        lcd.text4(8, ty + 13 + (k - skip) * 17, s, &UI_12, TEXT, BG);
+                    }
+                });
+            });
+        }
+    }
+}
+
+impl View for Acars {
+    fn name(self) -> &'static str {
+        if self.detail { "ACARS message" } else { "ACARS" }
+    }
+
+    fn title(self, _: &App, b: &mut Buf<10>) {
+        b.set(b"ACARS");
     }
 
     fn own_arrows(self) -> bool {
         true
     }
 
-    fn hints(self, _app: &App) -> Hints {
-        if self.page == PAGE_DETAIL {
-            Hints::new(&[("EXIT", "Back"), ("Up/Dn", "Msg"), ("#", "Mon")])
-        } else {
-            Hints::new(&[("MENU", "Open"), ("*", "Scan"), ("#", "Mon")])
-        }
-    }
-
-    fn key(mut self, app: &mut App, ev: KeyEvent, _store: &impl ChannelStore) {
-        if !matches!(ev.press, Press::Short | Press::Repeat) {
-            return;
-        }
-        if self.page == PAGE_DETAIL {
-            let count = app.acars_host().map_or(0, |h| h.count);
-            match ev.key {
-                Key::Exit => {
-                    self.page = PAGE_FEED;
-                    app.redraw_all();
-                }
-                Key::Up => {
-                    if self.sel > 0 {
-                        self.sel -= 1;
-                    }
-                }
-                Key::Down => {
-                    if (self.sel as usize) + 1 < count as usize {
-                        self.sel += 1;
-                    }
-                }
-                Key::Hash if ev.press == Press::Short => {
-                    let on = if let Some(h) = app.acars_host_mut() {
-                        h.toggle_monitor();
-                        h.monitor
-                    } else {
-                        false
-                    };
-                    app.acars_retune();
-                    app.show_toast(b"ACARS Audio", if on { b"Monitor ON" } else { b"Monitor OFF" }, false);
-                }
-                _ => {}
+    fn key(self, app: &mut App, e: KeyEvent, st: &impl ChannelStore) {
+        use Press::*;
+        let n = count(st);
+        let keep = kept(st, app.set.acars_text);
+        match (e.key, e.press, self.detail) {
+            (Key::Up | Key::Down, Short | Repeat, _) => self.knob(app, if e.key == Key::Up { -1 } else { 1 }, st),
+            // ACARS-3: ◀▶ step through the frequencies, your own (ACARS-3.2), then the active slot's (ACARS-3.1); the
+            // radio retunes (App::reconcile_mode). A scan stops first (ACARS-12).
+            (Key::Left | Key::Right, Short | Repeat, false) => {
+                let d = if e.key == Key::Left { -1 } else { 1 };
+                app.radio.acars_scan = None;
+                let own = st.data().acars_own();
+                app.set.acars_freq = crate::acars::step(&own, app.set.acars_freq, d);
+                app.acars_own_load(&own);
             }
-            app.screen = Screen::Acars(self);
-            return;
-        }
-
-        // PAGE_FEED
-        let count = app.acars_host().map_or(0, |h| h.count);
-        match ev.key {
-            Key::Exit if ev.press == Press::Short => {
-                app.back();
-                return;
+            // ACARS-12: SIDE2 scans the ACARS frequencies, and stops (SCAN-1's key)
+            (Key::Side(2), Short, _) => app.acars_scan_toggle(st),
+            // ACARS-7: ◀▶ the newer and older message
+            (Key::Left | Key::Right, Short | Repeat, true) if n > 0 => {
+                let d = if e.key == Key::Left { -1 } else { 1 };
+                let cur = self.cur.step(d, n, self.rows(), &keep);
+                app.screen = Screen::Acars(Acars { cur, line: 0, ..self });
             }
-            Key::Menu if ev.press == Press::Short => {
-                if count > 0 {
-                    if self.sel >= count {
-                        self.sel = count - 1;
-                    }
-                    self.page = PAGE_DETAIL;
-                    app.redraw_all();
-                } else {
-                    app.show_toast(b"ACARS", b"No messages yet", false);
-                }
+            (Key::Menu, Short, false) if self.cur.sel < n && keep(self.cur.sel) => app.screen = Screen::Acars(Acars { detail: true, line: 0, ..self }),
+            (Key::Hash, Short, false) => app.screen = Screen::Acars(Acars { strip: !self.strip, cur: self.cur.shown(n, if self.strip { ROWS2C } else { ROWS2C - 1 }, &keep), ..self }),
+            // ACARS-4.2: * shows only the messages with text, or all again (kept in the settings)
+            (Key::Star, Short, false) => {
+                app.set.acars_text = !app.set.acars_text;
+                let cur = Cursor::first(n, &kept(st, app.set.acars_text));
+                app.screen = Screen::Acars(Acars { cur, ..self });
             }
-            Key::Up => {
-                if self.sel > 0 {
-                    self.sel -= 1;
-                }
-            }
-            Key::Down => {
-                if (self.sel as usize) + 1 < count as usize {
-                    self.sel += 1;
-                }
-            }
-            Key::Left => {
-                if let Some(h) = app.acars_host_mut() {
-                    h.scan = false;
-                    h.step_preset(-1);
-                }
-                app.acars_retune();
-            }
-            Key::Right => {
-                if let Some(h) = app.acars_host_mut() {
-                    h.scan = false;
-                    h.step_preset(1);
-                }
-                app.acars_retune();
-            }
-            Key::Star if ev.press == Press::Short => {
-                let on = if let Some(h) = app.acars_host_mut() {
-                    h.toggle_scan();
-                    h.scan
-                } else {
-                    false
-                };
-                app.acars_retune();
-                app.show_toast(b"ACARS Scan", if on { b"Scanning US freqs" } else { b"Scan OFF" }, false);
-            }
-            Key::Hash if ev.press == Press::Short => {
-                let on = if let Some(h) = app.acars_host_mut() {
-                    h.toggle_monitor();
-                    h.monitor
-                } else {
-                    false
-                };
-                app.acars_retune();
-                app.show_toast(b"ACARS Audio", if on { b"Monitor ON" } else { b"Monitor OFF" }, false);
-            }
-            Key::Digit(0) if ev.press == Press::Short => {
-                if let Some(h) = app.acars_host_mut() {
-                    h.clear();
-                }
-                self.sel = 0;
-                app.show_toast(b"ACARS", b"Feed cleared", false);
-            }
-            Key::Digit(d) if ev.press == Press::Short && (1..=9).contains(&d) => {
-                let idx = (d - 1) as usize;
-                if idx < PRESETS.len() {
-                    if let Some(h) = app.acars_host_mut() {
-                        h.scan = false;
-                        h.preset = idx as u8;
-                    }
-                    app.acars_retune();
-                }
-            }
+            (Key::Exit, Short, true) => app.screen = Screen::Acars(Acars { detail: false, ..self }),
+            (Key::Exit, Short, false) => app.back(),
             _ => {}
         }
-        app.screen = Screen::Acars(self);
     }
 
-    fn knob(mut self, app: &mut App, delta: i32, _store: &impl ChannelStore) {
-        if delta == 0 {
-            return;
-        }
-        let count = app.acars_host().map_or(0, |h| h.count);
-        if count > 0 {
-            let max = count as i32 - 1;
-            self.sel = (self.sel as i32 + delta).clamp(0, max) as u8;
+    fn knob(self, app: &mut App, d: i32, st: &impl ChannelStore) {
+        if self.detail {
+            // ACARS-7: the text scrolls a line a click (held at its end when drawn)
+            app.screen = Screen::Acars(Acars { line: (self.line as i32 + d).clamp(0, 255) as u8, ..self });
         } else {
-            if let Some(h) = app.acars_host_mut() {
-                h.scan = false;
-                h.step_preset(if delta > 0 { 1 } else { -1 });
-            }
-            app.acars_retune();
+            let cur = self.cur.step(d, count(st), self.rows(), &kept(st, app.set.acars_text));
+            app.screen = Screen::Acars(Acars { cur, ..self });
         }
-        app.screen = Screen::Acars(self);
-    }
-
-    fn ptt(self, app: &mut App, down: bool) {
-        if down {
-            app.show_toast(b"ACARS", b"Receive-only mode", false);
-        }
-        app.screen = Screen::Acars(self);
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
-        let rssi = match cx.live.mode {
-            ModeLive::Acars { rssi, .. } => rssi,
-            _ => -127,
+        let st = cx.store;
+        if self.air == UNCHECKED {
+            // ACARS-6: the table is checked once each time the screen opens (Console may have written it)
+            let me = Acars { air: airlines::check(&mut |a, b| st.data().data_read(a, b)).unwrap_or(0), ..self };
+            app.screen = Screen::Acars(me);
+            return me.render(app, lcd, cx);
+        }
+        app.page(lcd, (self.detail, self.strip));
+        if self.strip && !self.detail {
+            Self::strip(app, lcd, cx.live);
+        }
+        // everything else changes with the messages, the selection, the frequency or the age shown
+        let ver = st.data().acars().map_or(0, |a| a.version());
+        let now_s = app.now / 1000;
+        // without a clock the list shows ages: by the second for the first minute
+        let newest = st.data().acars().and_then(|a| a.get(0, &mut [])).map(|(m, _)| now_s.wrapping_sub(m.at_s));
+        let tick = if cx.dev.clock_min.is_some() && !self.detail {
+            0
+        } else if newest.is_some_and(|a| a < 60) {
+            now_s
+        } else {
+            now_s / 60
         };
-        if self.page == PAGE_DETAIL {
-            let (count, now_s, total) = match app.acars_host() {
-                Some(h) => (h.count, h.now_s, h.total_rx),
-                None => (0, 0, 0),
-            };
-            let dh = Mix::new()
-                .n(PAGE_DETAIL as u32)
-                .n(self.sel as u32)
-                .n(count as u32)
-                .n(total)
-                .n(now_s / 5) // refresh age every 5s
-                .get();
-            if app.dirty(R_BODY, dh) {
-                self.draw_detail(app, lcd);
-            }
-            return;
-        }
-
-        let (preset, freq, pname, scan, mon, total, count, now_s) = match app.acars_host() {
-            Some(h) => (h.preset, h.freq(), h.preset_name(), h.scan, h.monitor, h.total_rx, h.count, h.now_s),
-            None => (0, PRESETS[0].0, PRESETS[0].1, false, false, 0, 0, 0),
-        };
-
-        // Region 0: Left header (frequency + AM) — only repaints when frequency changes
-        let hdr_y = TOP_Y;
-        let hdr_h = Mix::new().n(PAGE_FEED as u32).n(freq).get();
-        if app.dirty(R_HDR, hdr_h) {
-            lcd.fill(0, hdr_y, 130, 24, CARD);
-            let mut fbuf = Buf::<24>::new();
-            let mhz = freq / 100_000;
-            let khz = (freq % 100_000) / 100;
-            let _ = uwrite!(fbuf, "{}.", mhz);
-            if khz < 100 {
-                let _ = uwrite!(fbuf, "0");
-            }
-            if khz < 10 {
-                let _ = uwrite!(fbuf, "0");
-            }
-            let _ = uwrite!(fbuf, "{} AM", khz);
-            lcd.text4(6, hdr_y + 17, fbuf.as_bytes(), &UI_14, CYAN, CARD);
-        }
-
-        // Region 1: Right header (RSSI quantized to 2 dB + RX count) — tiny 110x24 box, zero flicker
-        let rssi_q = (rssi / 2) * 2;
-        let rssi_h = Mix::new().n(PAGE_FEED as u32).n((rssi_q as i32 + 200) as u32).n(total).get();
-        if app.dirty(R_RSSI, rssi_h) {
-            lcd.fill(130, hdr_y, W - 130, 24, CARD);
-            let mut sbuf = Buf::<20>::new();
-            let _ = uwrite!(sbuf, "{}dBm RX:{}", rssi_q, total);
-            let sw = text4_width(sbuf.as_bytes(), &UI_12);
-            lcd.text4(W - sw - 6, hdr_y + 16, sbuf.as_bytes(), &UI_12, TEXT, CARD);
-        }
-
-        // Region 2: Preset name + always-visible SCAN & MON status pills
-        let sub_y = hdr_y + 24;
-        let sub_h = Mix::new()
-            .n(PAGE_FEED as u32)
-            .n(preset as u32)
-            .n(scan as u32)
-            .n(mon as u32)
-            .get();
-        if app.dirty(R_SUB, sub_h) {
-            lcd.fill(0, sub_y, W, 21, BG);
-            let mut pbuf = Buf::<28>::new();
-            let _ = uwrite!(pbuf, "< {} {}/{} >", pname, preset + 1, PRESETS.len());
-            lcd.text4(6, sub_y + 15, pbuf.as_bytes(), &UI_12, AMBER, BG);
-
-            let mon_w = text4_width(b"MON", &UI_12) + 8;
-            let scan_w = text4_width(b"SCAN", &UI_12) + 8;
-            let mon_x = W - mon_w - 4;
-            let scan_x = mon_x - scan_w - 4;
-
-            let (sbg, sfg) = if scan { (AMBER, BG) } else { (PILL_OFF, MUTED) };
-            lcd.fill(scan_x, sub_y + 3, scan_w, 15, sbg);
-            lcd.text4(scan_x + 4, sub_y + 15, b"SCAN", &UI_12, sfg, sbg);
-
-            let (mbg, mfg) = if mon { (GREEN, BG) } else { (PILL_OFF, MUTED) };
-            lcd.fill(mon_x, sub_y + 3, mon_w, 15, mbg);
-            lcd.text4(mon_x + 4, sub_y + 15, b"MON", &UI_12, mfg, mbg);
-
-            lcd.fill(0, sub_y + 20, W, 1, 0x3186);
-        }
-
-        // Region 3: Feed body (only repaints when messages/selection change, or every 5s when non-empty)
-        let body_y = sub_y + 21;
-        let age_bucket = if count > 0 { now_s / 5 } else { 0 };
-        let body_h = Mix::new()
-            .n(PAGE_FEED as u32)
-            .n(self.sel as u32)
-            .n(count as u32)
-            .n(total)
-            .n(age_bucket)
-            .get();
-        if app.dirty(R_BODY, body_h) {
-            self.draw_feed_body(app, lcd, body_y);
-        }
-    }
-}
-
-impl AcarsScr {
-    fn draw_feed_body(self, app: &App, lcd: &mut impl Panel, list_y: i32) {
-        lcd.fill(0, list_y, W, FOOT_Y - list_y, BG);
-        let Some(h) = app.acars_host() else {
-            lcd.text4(12, list_y + 30, b"ACARS", &UI_14, CYAN, BG);
-            return;
-        };
-        let count = h.count as usize;
-        let now_s = h.now_s;
-        let sel = (self.sel as usize).min(count.saturating_sub(1));
-
-        if count == 0 {
-            lcd.fill(8, list_y + 18, W - 16, 114, CARD);
-            lcd.text4(18, list_y + 42, b"VHF ACARS DECODER", &UI_14, CYAN, CARD);
-            lcd.text4(18, list_y + 64, b"2400 bps MSK / ARINC 618", &UI_12, TEXT, CARD);
-            lcd.text4(18, list_y + 84, b"Waiting for aircraft bursts...", &UI_12, MUTED, CARD);
-            lcd.text4(18, list_y + 108, b"<>:Freq  *:Scan  #:Audio", &UI_12, AMBER, CARD);
-            return;
-        }
-
-        let scroll = if sel >= VISIBLE_ROWS { sel + 1 - VISIBLE_ROWS } else { 0 };
-        for row in 0..VISIBLE_ROWS {
-            let idx = scroll + row;
-            if idx >= count {
-                break;
-            }
-            let e = &h.entries[idx];
-            let ry = list_y + 2 + (row as i32) * 38;
-            let is_sel = idx == sel;
-            let bg = if is_sel { CARD_SEL } else if row & 1 == 0 { CARD } else { BG };
-            lcd.fill(2, ry, W - 4, 36, bg);
-            if is_sel {
-                lcd.fill(2, ry, 3, 36, CYAN);
-            }
-
-            // Row line 1: Flight (or Reg) + Reg + [Label] + Age
-            let flight = e.msg.flight_trimmed();
-            let reg = e.msg.reg_trimmed();
-            let mut hbuf = Buf::<24>::new();
-            if !flight.is_empty() {
-                push_bytes(&mut hbuf, flight);
-                let _ = uwrite!(hbuf, " ");
-                push_bytes(&mut hbuf, reg);
-            } else if !reg.is_empty() {
-                push_bytes(&mut hbuf, reg);
-            } else {
-                hbuf.set(b"AIRCRAFT");
-            }
-            lcd.text4(8, ry + 14, hbuf.as_bytes(), &UI_12, AMBER, bg);
-
-            // Right side: [LBL] + age
-            let mut abuf = Buf::<14>::new();
-            let _ = uwrite!(abuf, "[");
-            push_byte(&mut abuf, e.msg.label[0]);
-            push_byte(&mut abuf, e.msg.label[1]);
-            let _ = uwrite!(abuf, "] ");
-            fmt_age(&mut abuf, now_s.saturating_sub(e.rx_s));
-            let aw = text4_width(abuf.as_bytes(), &UI_12);
-            lcd.text4(W - aw - 6, ry + 14, abuf.as_bytes(), &UI_12, CYAN, bg);
-
-            // Row line 2: Message text preview (or label description)
-            let mut prev = Buf::<36>::new();
-            let txt = e.msg.text_bytes();
-            if !txt.is_empty() {
-                for &c in txt.iter().take(34) {
-                    push_byte(&mut prev, if c == b'\r' || c == b'\n' { b' ' } else { c });
-                }
-            } else {
-                push_bytes(&mut prev, uacars::label_desc(e.msg.label).as_bytes());
-            }
-            lcd.text4(8, ry + 31, prev.as_bytes(), &UI_12, TEXT, bg);
-        }
-    }
-
-    fn draw_detail(self, app: &App, lcd: &mut impl Panel) {
-        lcd.fill(0, TOP_Y, W, CONTENT_H, BG);
-        let Some(h) = app.acars_host() else {
-            lcd.text4(12, TOP_Y + 30, b"No messages", &UI_14, MUTED, BG);
-            return;
-        };
-        if h.count == 0 {
-            lcd.text4(12, TOP_Y + 30, b"No messages", &UI_14, MUTED, BG);
-            return;
-        }
-        let idx = (self.sel as usize).min(h.count as usize - 1);
-        let e: AcarsEntry = h.entries[idx];
-        let age = h.now_s.saturating_sub(e.rx_s);
-
-        // Top flight/reg banner
-        let y0 = TOP_Y;
-        lcd.fill(0, y0, W, 26, CARD);
-        let mut tbuf = Buf::<26>::new();
-        let fl = e.msg.flight_trimmed();
-        let rg = e.msg.reg_trimmed();
-        if !fl.is_empty() {
-            push_bytes(&mut tbuf, fl);
-            let _ = uwrite!(tbuf, " / ");
-        }
-        push_bytes(&mut tbuf, if rg.is_empty() { b"UNKNOWN" } else { rg });
-        lcd.text4(8, y0 + 18, tbuf.as_bytes(), &UI_14, AMBER, CARD);
-
-        let mut ibuf = Buf::<10>::new();
-        let _ = uwrite!(ibuf, "{}/{}", idx + 1, h.count);
-        let iw = text4_width(ibuf.as_bytes(), &UI_12);
-        lcd.text4(W - iw - 6, y0 + 17, ibuf.as_bytes(), &UI_12, MUTED, CARD);
-
-        // Metadata lines
-        let mut y = y0 + 42;
-        let mut l1 = Buf::<36>::new();
-        let _ = uwrite!(l1, "LBL:");
-        push_byte(&mut l1, e.msg.label[0]);
-        push_byte(&mut l1, e.msg.label[1]);
-        let _ = uwrite!(l1, " ");
-        push_bytes(&mut l1, uacars::label_desc(e.msg.label).as_bytes());
-        lcd.text4(8, y, l1.as_bytes(), &UI_12, CYAN, BG);
-        y += 16;
-
-        let mut l2 = Buf::<38>::new();
-        let dir = if e.msg.is_downlink() { "AIR->GND" } else { "GND->AIR" };
-        let mhz = e.freq / 100_000;
-        let khz = (e.freq % 100_000) / 100;
-        let _ = uwrite!(l2, "{} {}.", dir, mhz);
-        if khz < 100 {
-            let _ = uwrite!(l2, "0");
-        }
-        if khz < 10 {
-            let _ = uwrite!(l2, "0");
-        }
-        let _ = uwrite!(l2, "{} {}dBm ", khz, e.rssi);
-        fmt_age(&mut l2, age);
-        lcd.text4(8, y, l2.as_bytes(), &UI_12, MUTED, BG);
-        y += 16;
-
-        let mut l3 = Buf::<36>::new();
-        let _ = uwrite!(l3, "BLK:");
-        push_byte(&mut l3, e.msg.block_id);
-        let _ = uwrite!(l3, " MSG:");
-        push_bytes(&mut l3, &e.msg.msg_no);
-        let _ = uwrite!(l3, " {}", if e.msg.errors > 0 { "1-BIT FIX" } else { "CRC OK" });
-        lcd.text4(8, y, l3.as_bytes(), &UI_12, GREEN, BG);
-        y += 8;
-
-        lcd.fill(6, y, W - 12, 1, 0x3186);
-        y += 16;
-
-        // Word-wrapped body text (up to 10 lines of 32 chars)
-        let body = e.msg.text_bytes();
-        if body.is_empty() {
-            lcd.text4(8, y, b"(No text body / ACK frame)", &UI_12, MUTED, BG);
-            return;
-        }
-        let mut line = Buf::<34>::new();
-        let mut lines = 0usize;
-        for &ch in body {
-            if ch == b'\r' {
-                continue;
-            }
-            if ch == b'\n' || line.as_bytes().len() >= 32 {
-                lcd.text4(8, y, line.as_bytes(), &UI_12, TEXT, BG);
-                line = Buf::new();
-                y += 16;
-                lines += 1;
-                if lines >= 10 || y > FOOT_Y - 4 {
-                    break;
-                }
-                if ch == b'\n' {
-                    continue;
+        // ACARS-4.2: a selection on a message the filter hides (the list moved under it) goes to the next shown;
+        // with none shown it stays (the empty page): stepping again drew again for ever, and the stack overflowed
+        if !self.detail && app.set.acars_text {
+            let (n, k) = (count(st), kept(st, true));
+            if self.cur.sel < n && !k(self.cur.sel) {
+                let cur = self.cur.step(1, n, self.rows(), &k);
+                if k(cur.sel) {
+                    let me = Acars { cur, ..self };
+                    app.screen = Screen::Acars(me);
+                    return me.render(app, lcd, cx);
                 }
             }
-            push_byte(&mut line, ch);
         }
-        if !line.as_bytes().is_empty() && lines < 10 && y <= FOOT_Y - 4 {
-            lcd.text4(8, y, line.as_bytes(), &UI_12, TEXT, BG);
+        // the header's radio state (ACARS-3) redraws as it changes
+        let radio = radio_state(app, cx.live);
+        if !app.gate((self, ver, (app.set.acars_freq, app.acars_freq(), app.radio.acars_scan.is_some(), app.set.acars_text, radio), cx.dev.clock_min, tick)) {
+            return;
+        }
+        if self.detail {
+            self.render_detail(app, lcd, cx)
+        } else {
+            self.render_list(app, lcd, cx)
         }
     }
-}
 
-fn push_byte<const N: usize>(b: &mut Buf<N>, c: u8) {
-    let ch = if (0x20..=0x7E).contains(&c) { c as char } else { ' ' };
-    let _ = uwrite!(b, "{}", ch);
-}
-
-fn push_bytes<const N: usize>(b: &mut Buf<N>, s: &[u8]) {
-    for &c in s {
-        push_byte(b, c);
-    }
-}
-
-fn fmt_age<const N: usize>(b: &mut Buf<N>, s: u32) {
-    if s < 60 {
-        let _ = uwrite!(b, "{}s", s);
-    } else if s < 3600 {
-        let _ = uwrite!(b, "{}m", s / 60);
-    } else {
-        let _ = uwrite!(b, "{}h", s / 3600);
+    fn hints(self, app: &App) -> Hints {
+        if self.detail {
+            Hints::new(&[(ARROWS_LR, "Prev/next"), (ARROWS_UD, "Scroll"), ("BACK", "List")])
+        } else {
+            // three at most (KEY-9): *'s hint (text only, ACARS-4.2) gives way to the scan's (ACARS-12); the header
+            // still says which messages are shown
+            let scan = if app.radio.acars_scan.is_some() { "Stop" } else { "Scan" };
+            Hints::new(&[("OK", "Open"), (ARROWS_LR, "Freq"), ("SIDE2", scan)])
+        }
     }
 }

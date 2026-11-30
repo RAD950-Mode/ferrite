@@ -12,6 +12,9 @@ description = "The firmware tasks' hardware steps apart from the MCU: the RF pat
 tx = ["bk4829/tx"]
 # The bench builds' `txtest suite` register steps (decision 151).
 bench = ["ferrite-core/bench"]
+# The chip owner simulator (`chipsim`, TX-49.2 to TX-49.5): the Radio task's use of the two chips on the register
+# model, for the host tests and the `chip_owner` fuzz target. Never in the firmware.
+sim = ["tx"]
 
 [dependencies]
 ferrite-core.workspace = true
@@ -20,7 +23,8 @@ bk4829.workspace = true
 [dev-dependencies]
 # The host tests cover the transmit steps too. Dev-dependencies never reach the firmware's build (`cargo fw`
 # builds `-p ferrite` for the radio, which takes `tx` only from its own feature).
-ferrite-radio = { path = ".", features = ["tx"] }
+ferrite-radio = { path = ".", features = ["tx", "sim"] }
+ferrite-fuzzkit.workspace = true
 ferrite-store.workspace = true
 
 [lints]

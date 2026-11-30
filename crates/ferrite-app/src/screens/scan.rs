@@ -66,6 +66,94 @@ pub fn side2(app: &mut App, store: &impl ChannelStore) {
     app.screen = crate::Screen::Scan(Scan { slot: a, list: false, sel: 0 });
 }
 
+/// SCAN-27 (ferrite#83): SIDE2 on a range preset in MENU 0 1 4: the active slot's VFO on the preset (where it is,
+/// if that's inside the range; else its start), at the preset's mode and step, then a scan of the preset's range
+/// at its step, its skipped frequencies left out (SCAN-10) and its own resume rule (SCAN-24). A scan already
+/// running there stops first; refused as SIDE2 on home is (Low Power Mode, an off slot).
+pub fn preset(app: &mut App, i: u8, store: &impl ChannelStore) {
+    use ferrite_core::msg::{RANGE_HI, RANGE_LO, RANGE_STEP};
+    let d = store.data();
+    let Some(p) = d.preset(i) else { return };
+    let a = app.active;
+    if app.low_power() {
+        return app.lpm_refuse(); // PWR-24.4
+    }
+    if app.off_refuse(a) {
+        return; // HOME-15.4
+    }
+    if app.scan_mask & 1 << a != 0 {
+        app.stop_scan(a, store);
+    }
+    let cur = app.slot(a).freq();
+    let f = if !app.slot(a).on_channel() && (p.start..=p.end).contains(&cur) { cur } else { p.start };
+    app.set_vfo(a, f);
+    let mut c = app.slot(a).cfg;
+    (c.mode, c.narrow, c.step) = (p.mode, p.narrow, p.step);
+    app.set_vfo_cfg(a, c);
+    // the slot's retune and settings first: a retune stops a scan, so it goes before the scan starts
+    app.sync_now(a);
+    app.radio.clear_hits();
+    app.radio.hits_seen = 0;
+    app.radio.zones = 0;
+    app.last_hit[a as usize] = 0;
+    let step = crate::slot::STEPS[p.step as usize % crate::slot::STEPS.len()].0;
+    app.out.push(RadioCmd::ScanRangeSet { slot: a, what: RANGE_LO, f: p.start });
+    app.out.push(RadioCmd::ScanRangeSet { slot: a, what: RANGE_HI, f: p.end });
+    app.out.push(RadioCmd::ScanRangeSet { slot: a, what: RANGE_STEP, f: step });
+    // the skips (up to 48) and then the start, a few each tick ([`feed_range`]); the queue holds 32 commands
+    app.range_feed = Some((a, i, 0, crate::chanscan::preset_resume(app, p.resume)));
+    app.range_scan = Some((a, i));
+    feed_range(app, store);
+    app.screen = crate::Screen::Scan(Scan { slot: a, list: false, sel: 0 });
+}
+
+/// SCAN-27: the waiting preset scan's next skips to the Radio task, [`FEED_SKIPS`] a tick, then its resume rule
+/// and its start (and SCAN-26's direction) once they are all there.
+pub(crate) fn feed_range(app: &mut App, store: &impl ChannelStore) {
+    use ferrite_core::msg::RANGE_SKIP;
+    let Some((a, i, next, resume)) = app.range_feed else { return };
+    let total = store.data().preset(i).map_or(0, |p| p.skips);
+    let to = (next + FEED_SKIPS).min(total);
+    for j in next..to {
+        if let Some(s) = store.data().preset_skip(i, j) {
+            app.out.push(RadioCmd::ScanRangeSet { slot: a, what: RANGE_SKIP, f: s });
+        }
+    }
+    if to < total {
+        app.range_feed = Some((a, i, to, resume));
+        return;
+    }
+    app.range_feed = None;
+    app.out.push(RadioCmd::ScanResume { slot: a, code: resume });
+    app.out.push(RadioCmd::Scan { slot: a, on: true });
+    if app.set.scan_down {
+        app.out.push(RadioCmd::ScanDir { slot: a, up: false, resume: false }); // SCAN-26
+    }
+}
+
+/// SCAN-17: a range scan's hit added to its preset's skipped list (SCAN-10), the scan told to leave it out now
+/// and go on; refused with a toast when the 48 are full.
+fn preset_skip(app: &mut App, s: u8, i: u8, f: ferrite_core::freq::Freq10, store: &impl ChannelStore) {
+    use crate::data::{Op, SKIP_CHUNK};
+    use ferrite_core::msg::RANGE_SKIP;
+    let d = store.data();
+    let Some(p) = d.preset(i) else { return };
+    if p.skips as usize >= ferrite_core::link::PRESET_SKIPS_MAX {
+        return app.show_toast(b"Skip list full", b"48 per preset", false);
+    }
+    let mut fs = [0; SKIP_CHUNK];
+    fs[0] = f;
+    if !d.request(Op::PresetSkips { preset: i, at: p.skips, count: p.skips + 1, f: fs }) {
+        return app.show_toast(b"Not saved", b"try again", false);
+    }
+    app.out.push(RadioCmd::ScanRangeSet { slot: s, what: RANGE_SKIP, f });
+    app.out.push(RadioCmd::ScanSkip { slot: s });
+    app.show_toast(b"Skipped", crate::slot::mhz3(f).as_bytes(), false);
+}
+
+/// SCAN-27: skips sent each tick while a preset scan waits to start.
+const FEED_SKIPS: u8 = 8;
+
 /// The hits listed (SCAN-23): those kept, newest first.
 fn listed(app: &App) -> u8 {
     app.radio.hits.iter().take_while(|h| h.what != 0).count() as u8
@@ -392,13 +480,17 @@ fn hit_list(s: Scan, app: &mut App, lcd: &mut impl Panel, store: &impl ChannelSt
 }
 
 /// SCAN-17: # on a hit sets the channel's Skip flag (CHAN-4), so no scan stops there again, and the scan goes
-/// on. A band scan has no list to keep it in: \* still skips it for this scan.
-fn lasting_skip(app: &mut App, s: u8, store: &impl ChannelStore) {
+/// on. A range preset's scan adds it to the preset's skipped list (SCAN-10, up to 48). A band scan has no list to
+/// keep it in: \* still skips it for this scan.
+pub(crate) fn lasting_skip(app: &mut App, s: u8, store: &impl ChannelStore) {
     let f = app.scan_hit[s as usize];
     if f == 0 {
         return app.show_toast(b"Nothing to skip", b"", false);
     }
     let sl = *app.slot(s);
+    if let Some((_, i)) = app.range_scan.filter(|r| r.0 == s && app.scan_mask & 1 << s != 0) {
+        return preset_skip(app, s, i, f, store);
+    }
     if !sl.on_channel() {
         return app.show_toast(b"No skip list", b"* skips it once", false);
     }

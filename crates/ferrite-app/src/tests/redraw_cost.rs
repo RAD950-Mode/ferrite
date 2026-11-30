@@ -71,7 +71,7 @@ fn dev() -> Device {
 /// Home with A receiving, drawn once whole.
 fn home() -> (T, Probe) {
     let mut t = T::new();
-    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, rssi: -100, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, carrier: true, rssi: -100, ..Default::default() };
     let mut p = Probe::new();
     t.app.render(&mut p, &t.live, &dev(), &store());
     (t, p)
@@ -93,6 +93,51 @@ fn a_still_home_frame_costs_nothing() {
         t.wait(100);
         let runs = frame(&mut t, &mut p);
         assert_eq!((p.bytes(), p.windows, p.calls, runs), (0, 0, 0, 0), "nothing changed, nothing drawn");
+    }
+}
+
+/// The S-meter's held peak costs the panel next to nothing, watch and single layouts: while it's held and while the
+/// meter is still, frames send nothing; letting it go is one frame, one segment; a closed squelch's still meter
+/// takes no peak and sends nothing afterwards (the closed meter is empty, SQL-12.4); a running scan marks none.
+#[test]
+fn a_held_peak_costs_one_segment_to_let_go() {
+    for layout in [0, 1] {
+        let (mut t, mut p) = home();
+        t.app.set_layout(layout);
+        t.wait(300); // settled on A's signal
+        frame(&mut t, &mut p);
+        let step = |t: &mut T, p: &mut Probe| {
+            t.wait(100);
+            frame(t, p);
+            p.bytes()
+        };
+        t.live.slots[0].rssi = -73;
+        assert!(step(&mut t, &mut p) > 0, "layout {layout}: the bar up");
+        t.live.slots[0].rssi = -100;
+        assert!(step(&mut t, &mut p) > 0, "layout {layout}: the bar down, the peak marked");
+        let costs: Vec<u64> = (0..30).map(|_| step(&mut t, &mut p)).collect();
+        let drawn: Vec<_> = costs.iter().enumerate().filter(|(_, &b)| b > 0).collect();
+        assert_eq!(drawn.len(), 1, "layout {layout}: one frame lets the peak go: {costs:?}");
+        let (at, &bytes) = drawn[0];
+        assert!((17..=19).contains(&at), "layout {layout}: about 2 s after the peak: frame {at}");
+        assert!(bytes <= 2 * 64 + 4 * 11, "layout {layout}: one 8 x 8 segment: {bytes} bytes");
+        // closed: the meter falls to the clamped level once, then the still meter sends nothing and holds no peak
+        (t.live.slots[0].squelch_open, t.live.slots[0].carrier, t.live.slots[0].rssi) = (false, false, -121);
+        step(&mut t, &mut p);
+        t.wait(2_100);
+        frame(&mut t, &mut p);
+        for _ in 0..30 {
+            assert_eq!(step(&mut t, &mut p), 0, "layout {layout}: a closed, still meter sends nothing");
+        }
+        // a running scan: a new position each frame, open and strong on every other one, never a peak marked
+        t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, scanning: true, chan: 1, rssi: -73, ..Default::default() };
+        for k in 2..20u16 {
+            t.live.slots[0].rssi = if k % 2 == 0 { -73 } else { -100 };
+            (t.live.slots[0].chan, t.live.slots[0].freq) = (k, t.freq() + 2_500 * k as u32);
+            step(&mut t, &mut p);
+            let a = t.app.active() as usize;
+            assert_eq!(t.app.drawn.meter[a].map_or(0, |m| m.2), 0, "layout {layout}: no peak on a running scan");
+        }
     }
 }
 
@@ -152,7 +197,10 @@ fn new_screens_drop_the_clear() {
         // without the clear, most of the area has one write fewer (outlines and rounded corners keep a background)
         let fewer = area.clone().filter(|&i| new.1[i] < old.1[i]).count();
         fresh += (fewer > area.len() / 2) as u32;
-        saved += old.2 - new.2;
+        // a screen too big to record (SSTV's picture, 240 x 192 pushed row by row) may spend a few bytes more on its
+        // windows; its writes are checked above
+        assert!(new.2 <= old.2 + 64, "{dest:?}: {} bytes vs {}", new.2, old.2);
+        saved += old.2.saturating_sub(new.2);
     }
     // the few screens too big to record clear first, as before
     assert!(fresh as usize >= dests.len() * 9 / 10, "{fresh} of {} screens without the clear", dests.len());

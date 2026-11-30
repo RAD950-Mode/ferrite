@@ -4,6 +4,16 @@ Everything the radio hears off the air goes through these decoders. A hostile or
 
 The fuzz targets live in `ferrite/fuzz/`, a workspace of its own. They are not part of `cargo test`, clippy or the firmware build.
 
+## In the normal tests
+
+- The targets' bodies are in `fuzz/src/harness.rs`; `crates/ferrite-app/tests/fuzz_packets.rs` runs the same functions in `cargo nextest run`, seeded and mutated (`crates/ferrite-fuzzkit`).
+- Every other untrusted input has its own `fuzz_*` test: the link, the terminal, the store, settings, updates, NMEA, the drivers, the other decoders, text entry.
+- Besides no panic, the receive paths are checked for getting stuck (ferrite#73): each `*_recovers` test feeds garbage, then a good frame or signal, and wants it decoded (back to idle within a stated bound); the `*_clock` tests jump the clock (late turns, hours, the millisecond count's wrap) and want queues drained and rings within their sizes.
+- `FERRITE_FUZZ_SCALE=N` runs N times the cases. `FERRITE_FUZZ_CASE=SEED` runs one failing case alone.
+- `FERRITE_FUZZ_SEED=N` mixes N into every target's seed: new cases each long run, e.g. `FERRITE_FUZZ_SCALE=100 FERRITE_FUZZ_SEED=$RANDOM cargo nextest run fuzz` on the Xeon.
+- A case that never returns is caught by a watchdog (five times the target's time limit, at least 10 s): it prints and saves the input, then aborts the test.
+- A failure prints its seed and input and saves it under `target/fuzz-found/`. Copy it into `fuzz/regress/TARGET/` to keep it: those run first, every time.
+
 ## Running
 
 - Needs the pinned nightly (`rust-toolchain.toml`) and cargo-fuzz: `cargo install cargo-fuzz --locked`.
@@ -16,7 +26,9 @@ The fuzz targets live in `ferrite/fuzz/`, a workspace of its own. They are not p
 ## Seeds
 
 - `tools/fuzz.sh seeds` rebuilds the corpora (the first run does it on its own).
-- They come from the TNC2 test packets: `digimodes/uaprs/tests/spec_packets.txt`, and when present `../testdata/aprs/*.hex` (the WA8LMF CD and the APRS suite) and `../testdata/fx25/msgs.txt`.
+- They come from the TNC2 test packets: `digimodes/uaprs/tests/spec_packets.txt`, and when present the test data's `aprs/*.hex` (the WA8LMF CD and the APRS suite) and `fx25/msgs.txt`.
+- ACARS's come from the sample traffic (`ferrite_app::acars::sample`) and, when present, the test data's `acars/*.wav` in 3 s windows at their own rate.
+- The test data: `TESTDATA` if set, else `../testdata-private` if present, else `../testdata` (the public FerriteFW/testdata; its `fetch/all.sh` adds the WA8LMF CD).
 - `fuzz/src/bin/seeds.rs` turns each packet into every target's format: AX.25 bytes, KISS, HDLC bits, FX.25 blocks and bit streams, and AFSK audio at 24 kHz.
 
 ## Targets
@@ -31,6 +43,10 @@ The fuzz targets live in `ferrite/fuzz/`, a workspace of its own. They are not p
 | `hdlc_bits` | the HDLC deframer bit by bit, plain and with soft-decision repair |
 | `afsk_audio` | the radio's AFSK decoder (`ferrite_core::decoders`, 24 kHz) on any audio, FX.25 blocks corrected |
 | `aprs_live` | `AprsLive::receive` and `tick`: the radio's whole receive path, digipeater on |
+| `acars` | ACARS frames through `ferrite_core::acars::parse` and the RAM log (copies, joined blocks, the text pool) |
+| `acars_audio` | the ACARS receiver (`ferrite_core::acarsrx`) on any audio at 12 to 48 kHz, in blocks; every frame it gives into the screen |
+| `acars_screen` | the ACARS screen: frames heard (raw, or built with a good CRC), keys, the knob, time, the radio's state, `*` and `#`; every message's page drawn |
+| `aprs_screen` | APRS to the screen on the radio's own records (ferrite#73): frames through the APRS task's receive path, the store's queue (heard rows, messages, the log), power cycles (the heard list restored from its rows), keys, the knob, time and every APRS screen drawn; seeded with DMR radios' beacon shapes |
 
 ## A crash
 
@@ -39,3 +55,5 @@ The fuzz targets live in `ferrite/fuzz/`, a workspace of its own. They are not p
 3. Add a unit test with the input (or a hand-written packet showing the same thing) next to the code. Its doc comment says fuzzing found it.
 
 Builds run with debug assertions and overflow checks, so an overflow that would wrap silently on the radio still shows up.
+
+A stack overflow (unbounded recursion) aborts the host test process instead of failing one case: the radio reboots on the same input. `acars_screen` found one (Nov 27, 2026): `*` on with no message to show made the list draw itself again for ever (`fuzz/regress/acars_screen/`).

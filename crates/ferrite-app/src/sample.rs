@@ -78,26 +78,51 @@ const fn at(lat: i32, lon: i32) -> Option<Pos> {
 }
 
 // call, symbol, position, age s, via, course and speed, altitude, times heard, comment, last message, its minute
-type StationRow = (&'static str, Sym, Option<Pos>, u32, &'static str, Option<(u16, u16)>, Option<i32>, u16, &'static str, &'static str, Option<u16>);
+type StationRow = (&'static str, Sym, Option<Pos>, u32, &'static str, Option<(u16, u16)>, Option<i32>, u16, &'static str);
+/// APRS-59: the Traffic page's made-up packets, oldest first: age s, kind, source, addressee (or a third
+/// party's sender), text (an ack's number, an object's name), times heard in a row. They match the stations above
+/// and the inbox below.
+type TrafficRow = (u32, crate::aprs_traffic::Kind, &'static str, &'static str, &'static str, u8);
+const TRAFFIC: [TrafficRow; 15] = {
+    use crate::aprs_traffic::Kind::*;
+    [
+        (6000, Position, "VA3TCJ", "", "", 1),
+        (4800, Message, "VA3RTX", "VA7FER-9", "Net at 8 tonight?", 1),
+        (4500, Position, "VE3TOS-5", "", "", 1),
+        (3600, Position, "VA3MAR", "", "", 2),
+        (3120, Status, "VE3XK-9", "", "", 1),
+        (2040, Position, "VE3JLH", "", "", 1),
+        (1500, Object, "VE3RSB-1", "", "CLUBNET", 1),
+        (1260, ThirdParty, "VE2GPA-10", "VE3ABC-9", "", 1),
+        (900, Message, "VA3ZZB-7", "VE3JLH", "QSY 446.100", 1),
+        (720, Position, "VA3ZZB-7", "", "", 1),
+        (540, Weather, "VE3OBW", "", "", 3),
+        (300, Telemetry, "VE3RSB-1", "", "", 1),
+        (260, Ack, "VE3KPW-9", "VA7FER-9", "12", 1),
+        (240, Position, "VA3RTX", "", "", 1),
+        (120, Message, "VE3KPW-9", "VA7FER-9", "On my way", 1),
+    ]
+};
+
 const STATIONS: [StationRow; 11] = [
-    ("VE3KPW-9", Sym::Car, at(454_467_741, -756_572_082), 120, "", Some((92, 54)), Some(87), 6, "Mobile, on 146.520", "On my way", Some(14 * 60 + 10)),
-    ("VA3RTX", Sym::Home, at(454_633_076, -758_249_370), 240, "VE3RSB-1*", None, Some(102), 14, "Ron, Kanata. QRV 2 m/70 cm", "Net at 8 tonight?", Some(13 * 60 + 12)),
-    ("VE3RSB-1", Sym::Digi, at(456_158_696, -755_964_076), 300, "", None, Some(212), 31, "Fill-in digi, Gatineau", "", None),
-    ("VE3OBW", Sym::Wx, at(452_778_355, -757_716_987), 540, "VE3RSB-1*", None, Some(95), 9, "270/007g012t072r004h65b10123 Ottawa WX", "", None),
-    ("VA3ZZB-7", Sym::Ht, at(454_243_110, -756_744_871), 720, "", Some((10, 4)), Some(71), 3, "On foot", "", None),
-    ("VE2GPA-10", Sym::IGate, at(455_383_826, -752_396_720), 1260, "WIDE2*", None, None, 22, "RX-only iGate", "", None),
-    ("VE3JLH", Sym::Home, at(454_662_798, -756_436_661), 2040, "", None, Some(78), 5, "", "", None),
-    ("VE3XK-9", Sym::Car, None, 3120, "", None, None, 1, "Status only", "", None),
-    ("VA3MAR", Sym::Boat, at(453_671_612, -756_049_365), 3600, "VE3RSB-1*,WIDE2-1", Some((245, 13)), Some(58), 4, "Rideau canal", "", None),
-    ("VE3TOS-5", Sym::Truck, at(452_277_209, -764_557_333), 4500, "VE3RSB-1,WIDE2*", Some((70, 96)), Some(120), 2, "Hwy 417 east", "", None),
-    ("VA3TCJ", Sym::Home, at(453_969_925, -756_844_914), 6000, "", None, None, 8, "Tim, Glebe", "", None),
+    ("VE3KPW-9", Sym::Car, at(454_467_741, -756_572_082), 120, "", Some((92, 54)), Some(87), 6, "Mobile, on 146.520"),
+    ("VA3RTX", Sym::Home, at(454_633_076, -758_249_370), 240, "VE3RSB-1*", None, Some(102), 14, "Ron, Kanata. QRV 2 m/70 cm"),
+    ("VE3RSB-1", Sym::Digi, at(456_158_696, -755_964_076), 300, "", None, Some(212), 31, "Fill-in digi, Gatineau"),
+    ("VE3OBW", Sym::Wx, at(452_778_355, -757_716_987), 540, "VE3RSB-1*", None, Some(95), 9, "270/007g012t072r004h65b10123 Ottawa WX"),
+    ("VA3ZZB-7", Sym::Ht, at(454_243_110, -756_744_871), 720, "", Some((10, 4)), Some(71), 3, "On foot"),
+    ("VE2GPA-10", Sym::IGate, at(455_383_826, -752_396_720), 1260, "WIDE2*", None, None, 22, "RX-only iGate"),
+    ("VE3JLH", Sym::Home, at(454_662_798, -756_436_661), 2040, "", None, Some(78), 5, ""),
+    ("VE3XK-9", Sym::Car, None, 3120, "", None, None, 1, "Status only"),
+    ("VA3MAR", Sym::Boat, at(453_671_612, -756_049_365), 3600, "VE3RSB-1*,WIDE2-1", Some((245, 13)), Some(58), 4, "Rideau canal"),
+    ("VE3TOS-5", Sym::Truck, at(452_277_209, -764_557_333), 4500, "VE3RSB-1,WIDE2*", Some((70, 96)), Some(120), 2, "Hwy 417 east"),
+    ("VA3TCJ", Sym::Home, at(453_969_925, -756_844_914), 6000, "", None, None, 8, "Tim, Glebe"),
 ];
 
 // source, age s, frequency, slot, unread, id, x, y, position, name, text
 type EventRow = (Src, u32, Freq10, u8, bool, u32, u16, u16, Option<Pos>, &'static str, &'static str);
 const EVENTS: [EventRow; 6] = [
     (Src::Aprs, 120, mhz(144) + 39_000, 2, true, 0, 0, 0, None, "VE3KPW-9", "On my way"),
-    (Src::Pocsag, 380, mhz(439) + 98_750, 2, true, 1_234_567, 1200, 3, None, "", "STN 4 RESPOND MVC HWY 417 EB AT KM 120"),
+    (Src::Pocsag, 380, mhz(439) + 98_750, 2, true, 1_234_567, 1200, 3, None, "", "NET TONIGHT 1930 ON 146.520 ALL WELCOME"),
     (Src::Same, 840, mhz(162) + 55_000, 2, true, 0, 0, 0, None, "", "ZCZC-WXR-SVR-035001-035003+0045-2761410-KOTT/NWS-"),
     (Src::Pocsag, 2820, mhz(439) + 98_750, 2, false, 1_234_571, 1200, 0, None, "", "MEETING MOVED TO 1930"),
     (Src::Aprs, 4800, mhz(144) + 39_000, 2, false, 0, 0, 0, None, "VA3RTX", "Net at 8 tonight?"),
@@ -178,6 +203,8 @@ pub fn owner_card(s: &mut Settings) {
 
 /// The sample radio's records. Cells hold what requests change.
 pub struct Sample {
+    /// APRS-59.10: the packets dropped as malformed, and the last one's reason (tests set it).
+    pub malformed: Cell<(u16, &'static str)>,
     /// The sample channels, then room for the ones the app saves.
     chans: [Cell<Option<Channel>>; CHANNELS.len() + 16],
     /// Recent (CHAN-25).
@@ -192,11 +219,15 @@ pub struct Sample {
     lists: Cell<[u32; 3]>,
     dtmf: [Cell<Option<Dtmf>>; DTMF_MEMS as usize],
     dtmf_names: [Cell<Buf<10>>; DTMF_MEMS as usize],
+    /// ACARS-3.2: your own ACARS frequencies (none in the sample).
+    acars_own: Cell<[Freq10; crate::acars::OWN]>,
     events_read: Cell<u32>,
     /// Events logged since (DTMF heard, [`Sample::log_dtmf`]), newest first, ahead of the sample's.
     logged: Cell<u16>,
     events_cleared: Cell<bool>,
     msgs_read: Cell<u32>,
+    /// APRS-6.4: messages to everyone, put here by tests (none in the simulators' sample data).
+    notes: Cell<[Option<crate::data::Notice>; crate::aprs_live::NOTICES]>,
     /// APRS-46.1: sample messages deleted one by one, a bit each (by their place in `MESSAGES`).
     msgs_del: Cell<u32>,
     /// The reset (Op::Wipe) took the sample messages.
@@ -225,6 +256,8 @@ pub struct Sample {
     pos_set: [Cell<Option<PosSet>>; 8],
     no_positions: Cell<bool>,
     pub call: Cell<Option<Buf<10>>>,
+    /// ACARS (chapter 27b): the sample traffic, heard just before power-on (ACARS-8).
+    pub acars: crate::acars::AcarsLive,
 }
 
 /// A channel's position as set since: its number and the position (None: cleared).
@@ -235,6 +268,14 @@ fn txt<const N: usize>(s: &str) -> Buf<N> {
 }
 
 impl Sample {
+    /// APRS-6.4, tests: a message to everyone heard, at the front.
+    pub fn add_notice(&self, n: crate::data::Notice) {
+        let mut a = self.notes.get();
+        a.rotate_right(1);
+        a[0] = Some(n);
+        self.notes.set(a);
+    }
+
     /// A beacon asked for (tests: APRS-17.8).
     #[cfg(test)]
     pub(crate) fn beacon_asked(&self) -> bool {
@@ -242,6 +283,21 @@ impl Sample {
     }
 
     pub fn new() -> Self {
+        let s = Self::blank();
+        crate::acars::sample::feed(&s.acars, usize::MAX, crate::acars::FREQS[0], 0);
+        // APRS-59: Traffic's made-up packets, at their ages before the start
+        let t = &s.aprs.traffic;
+        for &(ago_s, kind, src, to, text, times) in &TRAFFIC {
+            t.set_now(0u32.wrapping_sub(ago_s));
+            for k in 0..times {
+                t.push(kind, k % 2 == 1, src.as_bytes(), to.as_bytes(), text.as_bytes());
+            }
+        }
+        t.set_now(0);
+        s
+    }
+
+    fn blank() -> Self {
         let zc = |z: usize| ZoneCfg { scan_all: z == 1, shown: z != 5, resume: if z == 3 { 11 } else { 0 }, dwell: 255, pri: [if z == 1 { Some(11) } else { None }, None], ..ZoneCfg::default() };
         Sample {
             chans: core::array::from_fn(|i| Cell::new(CHANNELS.get(i).copied())),
@@ -259,10 +315,12 @@ impl Sample {
             // Two DTMF memories (chapter 17): a repeater's autopatch and a link code.
             dtmf: core::array::from_fn(|i| Cell::new([Dtmf::parse(b"*79"), Dtmf::parse(b"12345#")].get(i).copied().flatten())),
             dtmf_names: core::array::from_fn(|i| Cell::new(Buf::from(if i == 0 { &b"Link on"[..] } else { b"" }))),
+            acars_own: Cell::new([0; crate::acars::OWN]),
             events_read: Cell::new(0),
             logged: Cell::new(0),
             events_cleared: Cell::new(false),
             msgs_read: Cell::new(0),
+            notes: Cell::new([None; crate::aprs_live::NOTICES]),
             msgs_del: Cell::new(0),
             msgs_gone: Cell::new(false),
             aprs: aprs::AprsSim::new(),
@@ -283,11 +341,13 @@ impl Sample {
             skips_gone: Cell::new(0),
             kiss: Cell::new((0, 0)),
             heard_cleared: Cell::new(false),
+            malformed: Cell::new((0, "")),
             version: Cell::new(1),
             fix: Cell::new(Some(Fix { pos: HERE, three_d: true, alt_m: 74, speed_kmh: 0, heading: 0, hdop_x10: 9, used: 9, age_s: 1, utc_s: 18 * 3600 + 32 * 60 + 5, phone: false })),
             call: Cell::new(Some(txt("VA7FER-9"))),
             pos_set: core::array::from_fn(|_| Cell::new(None)),
             no_positions: Cell::new(false),
+            acars: crate::acars::AcarsLive::new(),
         }
     }
 
@@ -500,6 +560,14 @@ impl Data for Sample {
         self.version.get()
     }
 
+    fn acars(&self) -> Option<&crate::acars::AcarsLive> {
+        Some(&self.acars)
+    }
+
+    fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
+        Some(&self.aprs.traffic)
+    }
+
     fn events(&self) -> u16 {
         self.logged.get() + if self.events_cleared.get() { 0 } else { EVENTS.len() as u16 }
     }
@@ -528,9 +596,9 @@ impl Data for Sample {
             return None;
         }
         let Some(k) = i.checked_sub(self.aprs.stations()) else { return self.aprs.station(i) };
-        let (call, sym, pos, ago_s, via, course, alt_m, times, comment, msg, msg_min) = STATIONS[k as usize];
+        let (call, sym, pos, ago_s, via, course, alt_m, times, comment) = STATIONS[k as usize];
         let ago_s = ago_s + self.aprs.now_s();
-        Some(Station { call: txt(call), sym, pos, ago_s, via: txt(via), course, alt_m, times, comment: txt(comment), msg: txt(msg), msg_min, fx25: None, device: None })
+        Some(Station { call: txt(call), sym, pos, ago_s, via: txt(via), course, alt_m, times, comment: txt(comment), msg: Buf::new(), msg_min: None, msg_to: Default::default(), fx25: None, device: None, mic_e: 0 })
     }
     fn callsign(&self) -> Option<Buf<10>> {
         self.call.get()
@@ -548,7 +616,20 @@ impl Data for Sample {
         let &(inbound, peer, text, ago_s, state) = MESSAGES.get(k)?;
         let ago_s = ago_s + self.aprs.now_s();
         let state = if state == MsgState::Unread && self.msgs_read.get() & 1 << k != 0 { MsgState::Read } else { state };
-        Some(Message { inbound, peer: txt(peer), text: txt(text), ago_s, state })
+        Some(Message { inbound, peer: txt(peer), text: txt(text), ago_s, state, to: Buf::new() })
+    }
+    fn notices(&self) -> u16 {
+        self.notes.get().iter().flatten().count() as u16
+    }
+    fn notice(&self, i: u16) -> Option<crate::data::Notice> {
+        self.notes.get().iter().flatten().nth(i as usize).copied()
+    }
+    fn notice_read(&self, i: u16) -> bool {
+        let mut n = self.notes.get();
+        let Some(m) = n.iter_mut().flatten().nth(i as usize) else { return false };
+        let was = core::mem::replace(&mut m.unread, false);
+        self.notes.set(n);
+        was
     }
     fn draft(&self) -> Draft {
         self.draft.get()
@@ -570,6 +651,9 @@ impl Data for Sample {
     }
     fn kiss_counts(&self) -> (u16, u16) {
         self.kiss.get()
+    }
+    fn aprs_malformed(&self) -> (u16, &'static str) {
+        self.malformed.get()
     }
 
     fn contacts(&self) -> u16 {
@@ -647,6 +731,9 @@ impl Data for Sample {
     fn dtmf_name(&self, i: u8) -> Buf<10> {
         self.dtmf_names.get(i as usize).map_or(Buf::new(), |c| c.get())
     }
+    fn acars_own(&self) -> [Freq10; crate::acars::OWN] {
+        self.acars_own.get()
+    }
 
     fn request(&self, op: Op) -> bool {
         self.lists_moved(op.lists());
@@ -676,6 +763,9 @@ impl Data for Sample {
             }
             Op::MessagesReadAll => {
                 self.msgs_read.set(u32::MAX);
+                // DEC-22: the pages shown among the messages are read with them
+                let pages = EVENTS.iter().enumerate().filter(|(_, e)| e.0 == Src::Pocsag).fold(0u32, |m, (i, _)| m | 1 << i);
+                self.events_read.set(self.events_read.get() | pages);
                 (0..self.sent_n()).for_each(|i| self.aprs.read(i));
                 true
             }
@@ -727,6 +817,10 @@ impl Data for Sample {
                 self.dtmf.get(i as usize).map(|c| c.set(d)).is_some()
             }
             Op::DtmfName(i, n) => self.dtmf_names.get(i as usize).map(|c| c.set(n)).is_some(),
+            Op::AcarsOwn(own) => {
+                self.acars_own.set(own);
+                true
+            }
             Op::NewPreset => match self.presets.iter().find(|p| p.get().is_none()) {
                 Some(c) => {
                     c.set(Some(RangePreset { name: txt("New range"), start: mhz(144), end: mhz(148), step: 10, mode: 0, narrow: true, skips: 0, resume: 0 }));
@@ -919,6 +1013,7 @@ impl Data for Sample {
                 self.aprs.clear_heard();
                 true
             }
+            Op::AcceptCal => true, // the sample has no calibration lock
             Op::Wipe => {
                 self.chans.iter().for_each(|c| c.set(None));
                 self.zones.set(0);

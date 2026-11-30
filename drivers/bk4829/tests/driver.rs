@@ -1,7 +1,7 @@
 //! The driver against a register-file model: stock's start-up word for word, the receive features' register
 //! values, and that nothing a receive-only build can call sets a transmit bit.
 
-use bk4829::{dcs_codeword, int, reg, AfOut, Bandwidth, Bk4829, Bus, Demod, Fsk, Squelch, POWER_BEEP};
+use bk4829::{dcs_codeword, int, reg, AfOut, Bandwidth, Bk4829, Bus, Demod, Fsk, Squelch};
 
 #[derive(Default)]
 struct Regs {
@@ -89,11 +89,13 @@ fn squelch_and_meters() {
     assert_eq!(r.regs[0x4F], 0x2F2E, "the table's reset value for the same thresholds");
     assert_eq!(r.regs[0x4D], 0xA020, "delays kept");
     assert_eq!(r.regs[0x4E], 0x3808);
-    // SQL-17: the open delay alone changes (scan steps 0, ordinary receive stock's 7).
+    // SQL-17, SQL-17.1: the open delay alone changes, bits 15:12 (scan steps 0, ordinary receive stock's 3); the
+    // close delay in 11:8 stays.
+    r.regs[0x4E] = 0x3815;
     Bk4829::new(&mut r).open_delay(0);
-    assert_eq!(r.regs[0x4E], 0x0008);
-    Bk4829::new(&mut r).open_delay(7);
-    assert_eq!(r.regs[0x4E], 0x3808);
+    assert_eq!(r.regs[0x4E], 0x0815);
+    Bk4829::new(&mut r).open_delay(3);
+    assert_eq!(r.regs[0x4E], 0x3815);
 }
 
 #[test]
@@ -174,6 +176,7 @@ fn ffsk() -> Fsk {
         sync4: true,
         crc: 0xA730,
         scramble: true,
+        rx_invert: false,
         len: 28,
     }
 }
@@ -250,8 +253,6 @@ fn receive_never_keys() {
     bk.interrupts_enable(0xFFFF);
     bk.demod(Demod::Am);
     bk.demod(Demod::Fm);
-    let g = bk.beep_on(1000);
-    bk.beep_off(g);
     bk.freq_scan(true);
     bk.freq_scan_result();
     bk.freq_scan(false);
@@ -260,9 +261,6 @@ fn receive_never_keys() {
     bk.off();
     for &(reg, v) in &r.writes {
         match reg {
-            // The local beep's REG_30 has the transmit DSP (stock's mode 3) but no PLL, PA gain or microphone: no
-            // carrier, nothing radiates (checked below).
-            reg::POWER if v == POWER_BEEP => {}
             reg::POWER => assert_eq!(v & 0b1110, 0, "REG_30 {v:#06x}"),
             reg::SUBTONE if v == bk4829::DCS_RX_NORMAL || v == bk4829::DCS_RX_INVERTED => {}
             reg::SUBTONE => assert_eq!(v & 0x8000, 0),
@@ -271,41 +269,6 @@ fn receive_never_keys() {
             _ => {}
         }
     }
-}
-
-#[test]
-fn beep_cannot_radiate() {
-    assert_eq!(POWER_BEEP & 0x00F0, 0, "PLL/VCO off");
-    assert_eq!(POWER_BEEP & 0b1100, 0, "PA gain and microphone off");
-}
-
-/// Stock's local beep (0x0801EB8C with 0, then 0x0801EB4C), V0.29's tone gain.
-#[test]
-fn beep_matches_stock() {
-    let mut r = Regs::new();
-    r.regs[0x48] = 0xB2BF;
-    let mut bk = Bk4829::new(&mut r);
-    let g = bk.beep_on(1000);
-    assert_eq!(g, 0xB2BF);
-    assert_eq!(r.regs[0x71], 10324, "1000 Hz x 10.32444");
-    assert_eq!(r.regs[0x70], 0x9700, "tone 1 on, gain 0x17");
-    assert_eq!((r.regs[0x30], r.regs[0x47], r.regs[0x48]), (0x0302, 0x6342, 0xB0A3));
-    let mut bk = Bk4829::new(&mut r);
-    bk.beep_off(g);
-    assert_eq!((r.regs[0x70], r.regs[0x48], r.regs[0x47] & 0x0F00), (0, 0xB2BF, 0));
-}
-
-/// A beep at another tone gain only changes REG_70's gain field; the rest is stock's beep.
-#[test]
-fn beep_gain_is_the_tone_field() {
-    let mut r = Regs::new();
-    let mut bk = Bk4829::new(&mut r);
-    bk.beep_on_gain(1000, 0x2D);
-    assert_eq!(r.regs[0x70], 0x8000 | 0x2D << 8);
-    assert_eq!(r.regs[0x30], 0x0302, "still the beep's REG_30: nothing radiates");
-    let mut bk = Bk4829::new(&mut r);
-    bk.beep_on_gain(1000, 0xFF);
-    assert_eq!(r.regs[0x70] >> 8, 0x80 | 0x7F, "the gain is 7 bits");
 }
 
 /// Stock's receive-path modes 7 (FM) and 6 (AM), V0.27 0x0801DED8.
@@ -590,4 +553,16 @@ fn tx_start_and_sidetone_off() {
     bk.sidetone(true);
     bk.sidetone(false);
     assert_eq!(r.writes, [(0x30, 0), (0xFF, 50), (0x47, 0x6342), (0x47, 0x6042)]);
+}
+
+/// The frequency read back from registers holding any bits saturates instead of overflowing (found by fuzzing).
+#[test]
+fn freq_read_back_never_overflows() {
+    let mut bk = Bk4829::new(Regs::new());
+    bk.write(reg::FREQ_LO, 0xFFFF);
+    bk.write(reg::FREQ_HI, 0xFFFF);
+    assert_eq!(bk.freq(), u32::MAX);
+    bk.write(reg::FREQ_LO, 0x5BC0);
+    bk.write(reg::FREQ_HI, 0x00DD); // 14,506,944 x 10 Hz
+    assert_eq!(bk.freq(), 145_069_440);
 }

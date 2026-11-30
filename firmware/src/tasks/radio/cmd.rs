@@ -27,9 +27,11 @@ impl Radio {
         if let Some((i, f)) = self.chans.cmd(&c, &mut self.scans, now) {
             self.slots[i].freq = f;
             self.live.slots[i].freq = f;
+            self.scan_look(i); // SCAN-28
         }
         match c {
             RadioCmd::ScanChans { slot, .. } => {
+                self.chans_start(slot as usize % SLOTS); // SCAN-28
                 let sl = &mut self.live.slots[slot as usize % SLOTS];
                 (sl.scanning, sl.hits, sl.skips) = (true, 0, 0);
                 log(b"scan start (channels) slot ", slot as u32);
@@ -38,12 +40,13 @@ impl Radio {
             | RadioCmd::ScanPrio { .. }
             | RadioCmd::ScanResume { .. }
             | RadioCmd::ScanEntry { .. }
+            | RadioCmd::ScanEntryLook { .. }
             | RadioCmd::ScanEntryTx { .. } => {}
             RadioCmd::TuneSlot { slot, freq } => {
                 let i = slot as usize % SLOTS;
                 (self.slots[i].freq, self.slots[i].clar) = (freq, 0); // VFO-22: a retune clears the clarifier
                 self.scans[i].stop();
-                self.chans.off(i);
+                self.chans_off(i);
                 let sl = &mut self.live.slots[i];
                 (sl.freq, sl.scanning) = (freq, false);
                 if slot == self.active && self.hf.is_none() {
@@ -72,12 +75,14 @@ impl Radio {
             }
             RadioCmd::PauseWatch(secs) => self.watcher.pause(now, secs),
             RadioCmd::Scan { slot, on } => self.scan(slot, on),
+            RadioCmd::ScanRangeSet { slot, what, f } => self.scan_range_set(slot, what, f),
             RadioCmd::ScanSkip { slot } => {
                 let i = slot as usize % SLOTS;
                 let o = if self.chans.is_on(i) {
                     self.chans.skip_once(i, &mut self.scans[i], now)
                 } else {
-                    self.scans[i].skip_once(&self.ranges[i], now)
+                    let r = Range { skipped: if self.preset_slot as usize == i { &self.preset_skips[..self.preset_n as usize] } else { &[] }, ..self.ranges[i] };
+                    self.scans[i].skip_once(&r, now)
                 };
                 self.scan_out(i, o);
             }
@@ -86,7 +91,8 @@ impl Radio {
                 let o = if self.chans.is_on(i) {
                     self.chans.dir(i, &mut self.scans[i], up, now)
                 } else {
-                    self.scans[i].dir(up, &self.ranges[i], now)
+                    let r = Range { skipped: if self.preset_slot as usize == i { &self.preset_skips[..self.preset_n as usize] } else { &[] }, ..self.ranges[i] };
+                    self.scans[i].dir(up, &r, now)
                 };
                 self.scan_out(i, o);
             }
@@ -103,7 +109,7 @@ impl Radio {
                 self.beep_level = [5, 7, 9][i];
             }
             #[cfg(feature = "tx")]
-            RadioCmd::MicGain(g) => self.tx.mic = g.clamp(1, 9),
+            RadioCmd::MicGain(g) => self.tx.mic = g.clamp(1, ferrite_core::vox::MIC_MAX),
             #[cfg(feature = "tx")]
             RadioCmd::TxTimeout(s) => self.tx.timeout_s = s.clamp(30, 600),
             #[cfg(not(feature = "tx"))]
@@ -189,7 +195,6 @@ impl Radio {
             }
             #[cfg(feature = "tx")]
             RadioCmd::RtcwTx { freq, power, on } => self.rtcw_tx(freq, power, on).await,
-            RadioCmd::AcarsRx { freq, flags } => self.acars_rx(freq, flags).await,
             #[cfg(not(feature = "tx"))]
             RadioCmd::RtcwTx { .. } => {}
             RadioCmd::SiOpts(o) => {
@@ -226,9 +231,10 @@ impl Radio {
                 speaker(false);
                 log(b"shutdown: chips off at ms ", now_ms() as u32);
             }
-            RadioCmd::Counter(on) => self.counter(on),
+            RadioCmd::Counter(on) => self.counter(on).await,
             RadioCmd::Lease => {} // MODE-3: renewed above (`Lease::note`)
             RadioCmd::Same(on) => self.same_on = on,
+            RadioCmd::Pager(baud) => self.pager.baud = baud, // DEC-23
             RadioCmd::DtmfRx(on) => self.dtmf_on = on,
             RadioCmd::Beep { hz, ms } => self.beep(hz, ms).await,
             RadioCmd::Chime { sound, level } => self.chime(sound, level).await,
@@ -300,7 +306,8 @@ impl Radio {
                 self.tx.region = Some((r, extend));
             }
             RadioCmd::SatRx(f) => self.sat_rx(f).await,
-            RadioCmd::SatUp(f) => self.sat_up(f),
+            RadioCmd::AcarsRx(f) => self.acars_rx(f).await,
+            RadioCmd::SatUp(f) => self.sat_up(f).await,
             RadioCmd::SatTone { tone, hd, power } => self.sat_tone(tone, hd, power),
             #[cfg(feature = "tx")]
             RadioCmd::Transmit { slot: sat::SAT_SLOT, on } if self.sat.is_some() => {

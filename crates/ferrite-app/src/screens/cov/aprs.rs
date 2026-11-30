@@ -6,7 +6,7 @@ use crate::data::Data;
 use crate::screens::aprs::Aprs;
 
 fn station(t: &mut T, i: u16) -> String {
-    t.app.screen = Screen::Aprs(Aprs { cur: crate::screens::lists::Cursor { sel: i, top: i.saturating_sub(3) }, station: true });
+    t.app.screen = Screen::Aprs(Aprs { cur: crate::screens::lists::Cursor { sel: i, top: i.saturating_sub(3) }, station: true, call: 0 });
     t.draw();
     t.texts()
 }
@@ -54,7 +54,7 @@ fn no_position_and_no_fix() {
     t.s.fix.set(None);
     let s = station(&mut t, 0);
     assert!(s.contains("No GPS fix here"), "{s}");
-    t.app.screen = Screen::Aprs(Aprs { cur: Default::default(), station: false });
+    t.app.screen = Screen::Aprs(Aprs { cur: Default::default(), station: false, call: 0 });
     t.draw();
     t.shows("VE3KPW-9");
 }

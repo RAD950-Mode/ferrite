@@ -60,6 +60,7 @@ const NAME: u8 = 1;
 const FREQ: u8 = 2;
 const GRID0: u8 = 3;
 /// The Offset cell (shift and offset), where hold 7 and 8 open the editor on a channel.
+#[cfg(test)]
 pub(crate) const OFFSET_CELL: u8 = GRID0 + 3;
 /// Grid geometry: 3 columns of 72 at 77 apart, 4 rows of 29 at 34 apart (HomeEditCh).
 const GX: i32 = 7;
@@ -243,11 +244,14 @@ impl View for ChEdit {
             w::tag(lcd, 232, 25, b"EDIT", BLUE, BG);
         }
         if app.dirty(R_NOTE, Mix::new().h(&ch.name).h(&(cell == NAME)).get()) {
-            field_box(lcd, 7, 46, 226, 22, b"Name", ch.name(), cell == NAME, false);
+            // 20 tall, as the zone box: the 46 px digits reach up to row 68 (ferrite#33: the box touched them)
+            field_box(lcd, 7, 46, 226, 20, b"Name", ch.name(), cell == NAME, false);
         }
         // Regions: the grid takes 1-12, so the frequency uses R_SUB.
-        if app.dirty(R_SUB, Mix::new().h(&ch.rx).h(&(cell == FREQ)).get()) {
-            w::freq(lcd, 7, 232, 102, ch.rx, &DIG_46, &DIG_28, TEXT, SUB, BG);
+        // VFO-18.2: on the airband with the 8.33 kHz step, the channel name
+        let rx = if ch.cfg.step == crate::slot::STEP_833 { ferrite_core::freq::shown_833(ch.rx) } else { ch.rx };
+        if app.dirty(R_SUB, Mix::new().h(&rx).h(&(cell == FREQ)).get()) {
+            w::freq(lcd, 7, 232, 102, rx, &DIG_46, &DIG_28, TEXT, SUB, BG);
             lcd.fill(7, 104, 225, 2, if cell == FREQ { BLUE } else { BG });
         }
         for (i, c) in CELLS.into_iter().enumerate() {

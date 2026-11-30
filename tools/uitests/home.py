@@ -25,7 +25,7 @@ def hold_back_goes_home(t):
 
 @test("HOME-4", "VFO-20", smoke=True, pages=("Home", "Quick"))
 def active_card_fields(t):
-    """The active card: letter, VFO/channel and band, frequency, mode chip (FM, FM-N, AM), tones, shift, power."""
+    """The active card: letter, VFO/channel and band, frequency, mode chip (FM, NFM, AM, WFM), tones, shift, power."""
     t.cmd("slot A vfo 146.52 fm low tone 100.0 offset -0.6")
     u = t.ui()
     a = u.cards["A"]
@@ -34,7 +34,7 @@ def active_card_fields(t):
     t.eq(a["freq"], "146.52000", "the frequency")
     t.eq((a["mode"], a["tone"], a["shift"], a["power"]), ("FM", "T 100.0", "-600k", "LOW"),
          "chips: mode, tone, shift; the power shows at Low too")
-    for word, chip in (("nfm", "FM-N"), ("am", "AM"), ("fm", "FM")):
+    for word, chip in (("nfm", "NFM"), ("am", "AM"), ("fm", "FM")):
         t.cmd(f"slot A {word}")
         t.eq(t.ui().cards["A"]["mode"], chip, f"mode {word}: the chip")
     u = t.keys("MENU")
@@ -210,10 +210,10 @@ def star_quick_mute(t):
 
 @test("HOME-17", "HOME-17.1", "KEY-18", pages=("Home", "Scan"))
 def quick_menu(t):
-    """Hold * on home: the quick menu (PTT A Reverse, PTT B Night red, PF1 GPS, PF2 Bluetooth, Knob
+    """Hold * on home: the quick menu (PTT A Reverse, PTT B Night/day, PF1 GPS, PF2 Bluetooth, Knob
     Brightness); the knob changes the brightness, PF1 steps GPS (off, auto, on); BACK closes it. Not while scanning."""
     u = t.press("STAR", long=True)
-    t.eq([q[:2] for q in u.qmenu], [["Knob", "Brightness"], ["PTT A", "Reverse"], ["PTT B", "Night red"],
+    t.eq([q[:2] for q in u.qmenu], [["Knob", "Brightness"], ["PTT A", "Reverse"], ["PTT B", "Night/day"],
                                      ["PF1", "GPS"], ["PF2", "Bluetooth"]], "the quick menu, the knob first (HOME-17.1)")
     b0 = int(u.qmenu[0][2])
     g0 = u.qmenu[3][2]

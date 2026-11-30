@@ -10,7 +10,7 @@ use super::shared::*;
 use super::{Cx, Hints, View};
 use crate::chan::ChannelStore;
 use crate::keys::{KeyEvent, Press};
-use crate::slot::{band_near, Item, BANDS, QUICK};
+use crate::slot::{band_near, Item, QUICK};
 use crate::{App, MENU_TIMEOUT_MS};
 use ferrite_core::keys::Key;
 use ferrite_ui::assets::*;
@@ -34,6 +34,14 @@ impl Value {
 }
 
 /// The setting's value index on the active slot (or radio-wide), and how many values it has.
+/// VFO-16: Split's TX frequency typed (entry, prefilled with today's); its OK or BACK returns. OK on Split opens it
+/// from the value editor and the quick list alike (VFO-26: the toast says "OK sets the TX frequency").
+pub(crate) fn split_entry(app: &mut App) {
+    let tx = app.slot(app.active).cfg().offset.max(0) as ferrite_core::freq::Freq10;
+    app.open(super::nav::Dest::Entry(0));
+    app.screen = crate::Screen::Entry(super::entry::Entry::with_freq(super::entry::EntryFor::SplitTx, tx));
+}
+
 pub(crate) fn cur(app: &App, item: Item) -> (i32, i32) {
     match item {
         Item::Watch => (app.watch as i32, 3),
@@ -51,12 +59,34 @@ pub(crate) fn text_of(app: &App, item: Item, i: i32, b: &mut Buf<16>) {
         Item::BatterySave => {
             let _ = uwrite!(b, "Level {}", i);
         }
+        Item::Offset if i == 3 => b.set(b"Split"), // VFO-16: its TX frequency is typed (OK)
         _ => {
             let mut c = *app.slots[app.active as usize].cfg();
-            let shift = BANDS[band_near(app.slots[app.active as usize].freq())].shift;
+            let shift = crate::slot::band_shift(band_near(app.slots[app.active as usize].freq()), app.set.region());
             item.set(&mut c, i, shift);
             item.text(&c, true, b);
         }
+    }
+}
+
+/// VFO-26.6: under the Offset editor's value, where that choice transmits ("TX 147.120").
+fn tx_line(app: &App, i: i32, b: &mut Buf<24>) {
+    let s = &app.slots[app.active as usize];
+    let mut c = *s.cfg();
+    let shift = crate::slot::band_shift(band_near(s.freq()), app.set.region());
+    Item::Offset.set(&mut c, i, shift);
+    b.set(b"TX ");
+    b.push(w::freq3(c.tx_of(s.freq())).as_bytes());
+}
+
+/// VFO-4.1: what the Mode editor shows after the mode's name: its channel width, or what it is for.
+pub(crate) fn mode_width(name: &[u8]) -> &'static str {
+    match name {
+        b"FM" => " \u{b7} 25 kHz",
+        b"NFM" => " \u{b7} 12.5 kHz",
+        b"WFM" => " \u{b7} broadcast",
+        b"NAM" => " \u{b7} 8.33 kHz", // VFO-4.1, VFO-4.2: the narrow filter, for 8.33 kHz channels
+        _ => "",
     }
 }
 
@@ -89,11 +119,7 @@ impl View for Value {
             (Key::Hash, Short) => app.reset(item), // MENU-18
             (Key::Star, Short) => app.do_undo(),   // MENU-22
             // VFO-16: OK on Split sets its TX frequency (entry, prefilled); entry's OK or BACK returns here.
-            (Key::Menu, Short) if item == Item::Offset && app.slot(app.active).cfg().split => {
-                let tx = app.slot(app.active).cfg().offset.max(0) as ferrite_core::freq::Freq10;
-                app.open(super::nav::Dest::Entry(0));
-                app.screen = crate::Screen::Entry(super::entry::Entry::with_freq(super::entry::EntryFor::SplitTx, tx));
-            }
+            (Key::Menu, Short) if item == Item::Offset && app.slot(app.active).cfg().split => split_entry(app),
             (Key::Menu, Short) => app.back(), // MENU-20: OK keeps
             (Key::Exit, Short) => {
                 // MENU-20: BACK restores the old value
@@ -120,6 +146,10 @@ impl View for Value {
         let qi = QUICK.iter().position(|&q| q == item);
         let mut vt = Buf::<16>::new();
         text_of(app, item, v, &mut vt);
+        if item == Item::Mode {
+            // VFO-4.1: the mode with its width, so FM and NFM read apart (the heading's default stays the name)
+            vt.push(mode_width(vt.as_bytes()).as_bytes());
+        }
         let grey = app.greyed(item);
         // The box's frame and heading: number, name, default and whose.
         let mut def = Buf::<32>::new();
@@ -146,14 +176,22 @@ impl View for Value {
                 }
                 h.push(item.name().as_bytes());
                 let hw = w::field(b, 14, 120, BOX_Y + 6, BOX_Y + 24, BOX_Y + 19, h.as_bytes(), const { &w::st(&UI_12B, TEXT, BG, Align::Left) });
-                w::field(b, 22 + hw, 204 - hw, BOX_Y + 6, BOX_Y + 24, BOX_Y + 19, def.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Right) });
+                // "default " goes when the whole doesn't fit beside the name ("5 Offset" with "default Simplex ·
+                // channel" was 175 px in 148): the value and whose still read as the default there
+                let d = def.as_bytes();
+                let d = if text4_width(d, &UI_12) > 204 - hw { d.strip_prefix(b"default ".as_slice()).unwrap_or(d) } else { d };
+                w::field(b, 22 + hw, 204 - hw, BOX_Y + 6, BOX_Y + 24, BOX_Y + 19, d, const { &w::st(&UI_12, SUB, BG, Align::Right) });
             });
             for r in [R_FREQ, R_SUB, R_INFO] {
                 app.drawn.hash[r] = 0; // inside the box just cleared
             }
         }
         // The value, large, between the arrows; greyed with why (MENU-14).
-        if app.dirty(R_FREQ, Mix::new().h(&vt).h(&grey).get()) {
+        let mut txl = Buf::<24>::new();
+        if item == Item::Offset {
+            tx_line(app, v, &mut txl);
+        }
+        if app.dirty(R_FREQ, Mix::new().h(&vt).h(&grey).h(&txl).get()) {
             let (y0, y1) = (BOX_Y + 28, BOX_Y + 70);
             // Squelch's level bars start at BOX_Y + 68: the band stops above them, as they draw only when they change.
             let bot = if item == Item::Squelch { BOX_Y + 68 } else { y1 };
@@ -168,6 +206,9 @@ impl View for Value {
                     w::field(b, 40, 160, y0 + 10, y0 + 30, y0 + 25, vt.as_bytes(), &w::st(&UI_12B, col, BG, Align::Center));
                     text4_width(vt.as_bytes(), &UI_12B)
                 };
+                if !txl.is_empty() {
+                    w::field(b, 40, 160, y0 + 30, y0 + 42, y0 + 40, txl.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Center) });
+                }
                 let ax = (tw / 2 + 22).min(96);
                 b.tri(120 - ax - 10, y0 + 14, 12, 2, SUB);
                 b.tri(120 + ax, y0 + 14, 12, 3, SUB);
@@ -230,7 +271,7 @@ impl Value {
                 w::field(b, 15, 200, y + 23, y + 40, y + 36, b"Signal now", const { &w::st(&UI_12, SUB, BG, Align::Left) });
             });
         }
-        let rssi = cx.live.slots[app.active as usize].rssi;
+        let rssi = cx.live.slots[app.active as usize].rssi_raw; // SQL-12.1, SQL-12.4: the level as read, open or closed
         // Where audio opens: the levels spread over the bar (the level table has no values yet: SQL-1).
         let open = 15 + 10 + v * 19;
         let level = (w::meter_level(rssi) as i32 * 210 / w::METER_SEGS as i32).clamp(0, 210);

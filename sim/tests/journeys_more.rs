@@ -141,8 +141,9 @@ fn gps_power_backoff_and_beacon_wake() {
     assert_eq!(r.sim.device().gps, GpsState::Fix, "a fix within the last minutes: solid");
     let n = r.sim.gps().unwrap().standbys().len();
     // APRS mode with a beacon every 10 minutes.
+    // APRS-29.2: Off, Tracker, On first (Tracker's own beacon mode is put back as it leaves), then the beacon mode
+    r.run("menu 0 5 3; press OK; press OK");
     r.sim.store().data().request(Op::AprsCfg(ferrite_app::aprs::AprsCfg { beacon: 5, ..ferrite_app::aprs::AprsCfg::DEFAULT }));
-    r.run("menu 0 5 3; press OK");
     r.home();
     assert!(r.sim.app().aprs_on());
     let (mut before, mut awake_before) = (0, 0);
@@ -208,4 +209,93 @@ fn gps_nmea_set_follows_wakes_and_screens() {
     r.home();
     coarse(&mut r, 70_000, |_| {});
     assert_eq!(r.sim.gps().unwrap().sets().last().unwrap().1, "$PCAS03,1,0,5,5,1,0,0,0*02");
+}
+
+/// Issue #41, CHAN-26.1: a CB zone (26.965, 27.005 MHz) is a home slot's like any other: ◀▶ reaches it, leaves it
+/// and comes back to it, ▲▼ steps its channels, and the zones page (hold V/M) puts the slot on it. Below 18 MHz
+/// stays HF mode's (`hf_channels`). It read "No channels / HF or hidden only" coming back with ◀▶.
+#[test]
+fn cb_zone_on_a_home_slot() {
+    use ferrite_app::chan::{Channel, ChannelStore};
+    use ferrite_app::data::ZoneCfg;
+    let mut r = Radio::new();
+    {
+        let s = r.sim.store();
+        let z = s.zones();
+        assert!(s.add_zone(b"CB", &ZoneCfg { shown: true, ..ZoneCfg::default() }));
+        for (num, f, name) in [(100u16, 2_696_500, "CB 1"), (101, 2_700_500, "CB 3")] {
+            let mut n = [0u8; 16];
+            n[..name.len()].copy_from_slice(name.as_bytes());
+            let c = Channel { num, zone: z, rx: f, name: n, cfg: ferrite_app::slot::DEFAULT_CFG, flags: 0, tones: 0 };
+            assert!(s.put_with_position(c, None));
+        }
+    }
+    r.wait(300);
+    r.press(Key::VfoMem).wait(300); // A to channel mode
+    let mut found = false;
+    for _ in 0..12 {
+        r.press(Key::Right).wait(300);
+        if r.has("26.965") {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "◀▶ reaches the CB zone:\n{}", r.text());
+    r.press(Key::Down).wait(300);
+    r.expect_text("27.005");
+    r.press(Key::Right).wait(300);
+    r.expect_no_text("27.005");
+    r.press(Key::Left).wait(300);
+    r.expect_no_text("No channels");
+    assert!(r.has("26.965") || r.has("27.005"), "back in the CB zone:\n{}", r.text());
+    // the zones page: OK on CB
+    r.press(Key::Right).wait(300);
+    r.hold(Key::VfoMem).wait(300);
+    r.expect_screen("Zones");
+    for _ in 0..40 {
+        if r.text().lines().any(|l| l.contains("> CB") || l.starts_with("CB")) {
+            break;
+        }
+        r.press(Key::Down).wait(100);
+    }
+    r.press(Key::Menu).wait(300);
+    r.expect_screen("Home");
+    r.expect_no_text("No channels");
+    assert!(r.has("26.965") || r.has("27.005"), "the zones page put A on CB:\n{}", r.text());
+}
+
+/// SCAN-27, SCAN-10 (ferrite#83): a range preset scanned from MENU 0 1 4 with SIDE2: the slot walks only the
+/// preset's range at its step, never a skipped frequency, and BACK leaves the scan running on home.
+#[test]
+fn a_range_preset_scans_its_range() {
+    use ferrite_app::chan::ChannelStore;
+    use ferrite_app::data::{Op, RangePreset, SKIP_CHUNK};
+    let mut r = Radio::new();
+    let d = r.sim.store().data();
+    while d.presets() > 0 {
+        assert!(d.request(Op::DeletePreset(0)));
+    }
+    let step = ferrite_app::slot::STEPS.iter().position(|s| s.0 == 2_500).unwrap() as u8;
+    let p = RangePreset { name: ferrite_ui::text::Buf::from(b"TEST AIR"), start: 11_800_000, end: 12_100_000, step, mode: 2, narrow: false, skips: 0, resume: 1 };
+    assert!(d.request(Op::PutPreset(0, p)));
+    let mut f = [0u32; SKIP_CHUNK];
+    (f[0], f[1], f[2]) = (11_802_500, 11_805_000, 11_807_500);
+    assert!(d.request(Op::PresetSkips { preset: 0, at: 0, count: 3, f }));
+    r.run("menu 0 1 4; press SIDE2");
+    // the sample's active slot is A (slot C already scans the airband band, the sample's own)
+    r.wait(1000);
+    let a = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..200 {
+        r.wait(100);
+        let s = &r.sim.radio().live.slots[a];
+        assert!(s.scanning, "still scanning");
+        seen.insert(s.freq);
+    }
+    assert!(seen.len() > 10, "it moves: {} frequencies", seen.len());
+    for &f in &seen {
+        assert!((11_800_000..=12_100_000).contains(&f), "inside the preset: {f}");
+        assert_eq!((f - 11_800_000) % 2_500, 0, "on its 25 kHz step: {f}");
+        assert!(![11_802_500, 11_805_000, 11_807_500].contains(&f), "a skipped frequency: {f}");
+    }
 }

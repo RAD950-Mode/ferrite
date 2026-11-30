@@ -124,12 +124,17 @@ pub struct Out {
     pub hold: Option<u8>,
     /// The chip on a slot running a range scan (SCAN-21), for [`Hop`]'s turns.
     pub scan: Option<u8>,
+    /// Chips with a priority slot among their slots, a bit each, whichever slot they are on now: beside a range
+    /// scan its chip still gets its turns of the receive path (SCAN-21, decision 450).
+    pub prio_chips: u8,
     /// Slots deferring to the APRS slot (APRS-21.2): no chip of their own, their squelch the APRS slot's.
     pub defer: u8,
     /// The slot they defer to.
     pub defer_to: Option<u8>,
     /// WATCH-17.3: APRS first ([`Cfg::first`]), for [`Hop`]'s dwell.
     pub first: bool,
+    /// WATCH-17.5: each chip's squelch rising, as [`Watch::rising`] last set it (for [`Hop`]).
+    pub rising: [bool; 2],
     /// WATCH-16.2: watched slots left out this tick by a key-up or a relay cancel (not by turns on a shared chip).
     pub dropped: u8,
 }
@@ -170,6 +175,8 @@ pub struct Watch {
     last: [u8; 2],
     /// APRS-21.4: when the APRS slot's last data frame ended ([`Watch::after_tx`]).
     after_tx: Option<u32>,
+    /// WATCH-17.5: each chip's squelch rising ([`Watch::rising`]).
+    rising: [bool; 2],
 }
 
 fn after(now: u32, t: u32) -> bool {
@@ -178,7 +185,7 @@ fn after(now: u32, t: u32) -> bool {
 
 impl Watch {
     pub const fn new() -> Self {
-        Watch { on: [None; 2], since: [0; 2], open: 0, closed_at: [0; SLOTS], recent: 0, pause_until: None, listening: [false; 2], got: [0; 2], last: [0; 2], after_tx: None }
+        Watch { on: [None; 2], since: [0; 2], open: 0, closed_at: [0; SLOTS], recent: 0, pause_until: None, listening: [false; 2], got: [0; 2], last: [0; 2], after_tx: None, rising: [false; 2] }
     }
 
     /// Pause for `secs` (WATCH-6, WATCH-16); 0 resumes now.
@@ -194,6 +201,22 @@ impl Watch {
     /// Squelch open on a slot, as last heard.
     pub fn open(&self, slot: u8) -> bool {
         self.open & 1 << slot != 0
+    }
+
+    /// SQL-21: an exclusive mode reads only the slots in `read`: every other slot's squelch is closed, so it isn't
+    /// left open from before the mode and holds no chip when the watch takes its turns again. Not a close the
+    /// slot heard: no hang time ([`HOLD_MS`]) follows.
+    pub fn unread(&mut self, read: u8) {
+        self.open &= read;
+    }
+
+    /// WATCH-17.5: each chip's squelch is rising: its own bit reads open and the debounce before it opens
+    /// (SQL-18.7) is still counting. Such a chip keeps its slot and the receive path past the dwell, as stock never
+    /// hops while the bit reads open: the bit comes some 48 ms after a retune and the count needs 30 ms more, past
+    /// a watched slot's 70 ms turn, so without this a watched slot never opened (black, Nov 21, 2026). It lasts at
+    /// most the count, so it can't hold a chip for long. The Radio task sets it before each [`Watch::turn`].
+    pub fn rising(&mut self, r: [bool; 2]) {
+        self.rising = r;
     }
 
     /// A tick: `sq` is each chip's squelch since the last one (for the slot it was on), `keyed` any slot
@@ -288,6 +311,11 @@ impl Watch {
                     self.since[n as usize] = now;
                 }
             }
+            // WATCH-17: the slot on this chip in its hold (closed within HOLD_MS, the latest to close), not muted;
+            // none beside a priority slot (APRS-21.1: the hold doesn't keep it from its turns).
+            let held = (0..SLOTS as u8)
+                .filter(|&x| p.is_none() && mine(x) && self.recent & !c.muted & 1 << x != 0)
+                .min_by_key(|&x| now.wrapping_sub(self.closed_at[x as usize]));
             let next = match cur {
                 // APRS-21.4: just after our own frame the priority slot has the chip, whatever was on it
                 _ if after && p.is_some() => p,
@@ -298,10 +326,10 @@ impl Watch {
                     self.open &= !(1 << s);
                     p
                 }
-                // Open, or closed within the hold: it keeps the chip (a muted slot only for its dwell, HOME-15). The
-                // hold doesn't keep a priority slot from its turns (APRS-21.1).
+                // Open: it keeps the chip (a muted slot only for its dwell, HOME-15).
                 Some(s) if open & !c.muted & 1 << s != 0 => Some(s),
-                Some(s) if self.recent & !c.muted & 1 << s != 0 && p.is_none() => Some(s),
+                // WATCH-17.5: its squelch rising: the turn waits for the count
+                Some(s) if self.rising[n as usize] && listened[n as usize] && c.muted & 1 << s == 0 => Some(s),
                 Some(s) => {
                     if now.wrapping_sub(self.since[n as usize]) < dwell(Some(s), active, prio, p.is_none() && prio & listen != 0, c.first) {
                         Some(s)
@@ -315,7 +343,17 @@ impl Watch {
                             (1..=SLOTS as u8).map(|i| (l + i) % SLOTS as u8).find(|&x| x != p && mine(x)).or(Some(p))
                         }
                     } else {
-                        (1..=SLOTS as u8).map(|i| (s + i) % SLOTS as u8).find(|&x| mine(x))
+                        match held {
+                            // WATCH-17 (ferrite#294, decision 497): the slot in its hold has the chip back after
+                            // each other slot's turn; it kept the chip the whole 2 s, and the others were deaf
+                            Some(h) if h != s => Some(h),
+                            // after its own turn, the next of the others, round from the last that had one
+                            Some(h) => {
+                                let l = self.last[n as usize];
+                                (1..=SLOTS as u8).map(|i| (l + i) % SLOTS as u8).find(|&x| x != h && mine(x)).or(Some(h))
+                            }
+                            None => (1..=SLOTS as u8).map(|i| (s + i) % SLOTS as u8).find(|&x| mine(x)),
+                        }
                     }
                 }
                 None => (0..SLOTS as u8).map(|i| (active + i) % SLOTS as u8).find(|&x| mine(x)),
@@ -323,11 +361,13 @@ impl Watch {
             if next != self.on[n as usize] {
                 self.since[n as usize] = now;
                 self.got[n as usize] = now; // retuned to another slot: reacquiring
-                if let Some(x) = next.filter(|&x| prio & 1 << x == 0) {
+                // (the held slot's turns aren't counted: the others go round past it)
+                if let Some(x) = next.filter(|&x| prio & 1 << x == 0 && held != Some(x)) {
                     self.last[n as usize] = x;
                 }
             }
             self.on[n as usize] = next;
+            out.prio_chips |= (p.is_some() as u8) << n;
         }
         if let Some(p) = to {
             // APRS-21.2: a deferring slot's squelch is the APRS slot's.
@@ -336,6 +376,7 @@ impl Watch {
         }
         out.chip = self.on;
         out.first = c.first;
+        out.rising = self.rising;
         out.scan = (0..2u8).find(|&n| self.on[n as usize].is_some_and(|s| s == active && c.scan & 1 << s != 0));
         let open = self.open | c.held & set;
         // APRS-21.4: held as if open while the window lasts, so the path stays on it and its decoder hears it
@@ -389,16 +430,15 @@ impl BcastTurn {
     }
 }
 
-/// SCAN-21 (decision 189): chip `c`'s turn on the receive path while it scans and the other chip's slot has no
-/// priority: [`SCAN_TURN_MS`]. None otherwise (the ordinary dwell).
 /// WATCH-17.2: the other chip has a priority slot (the path's turn on chip `c` is the short one).
 fn beside(out: &Out, c: u8) -> bool {
     out.chip[(c ^ 1) as usize].is_some_and(|x| out.prio & 1 << x != 0)
 }
 
+/// SCAN-21 (decisions 189, 450): chip `c`'s turn on the receive path while it scans and the other chip has no
+/// priority slot among its slots (whichever it is on now): [`SCAN_TURN_MS`]. None otherwise (the ordinary dwell).
 fn scan_dwell(out: &Out, c: u8) -> Option<u32> {
-    let other = out.chip[(c ^ 1) as usize];
-    (out.scan == Some(c) && !other.is_some_and(|s| out.prio & 1 << s != 0)).then_some(SCAN_TURN_MS)
+    (out.scan == Some(c) && out.prio_chips & 1 << (c ^ 1) == 0).then_some(SCAN_TURN_MS)
 }
 
 /// The receive path select (the RF path machine's one RX select, SAFE-11) between the two chips while both have a
@@ -435,6 +475,8 @@ impl Hop {
                 let heard = out.hold.or_else(|| out.audio.and_then(|s| (0..2u8).find(|&n| out.chip[n as usize] == Some(s))));
                 match (heard, self.cur) {
                     (Some(n), _) => Some(n),
+                    // WATCH-17.5: the chip whose squelch is rising keeps the path
+                    (None, Some(c)) if out.rising[c as usize] => Some(c),
                     (None, Some(c)) => {
                         let s = out.chip[c as usize];
                         let was_prio = self.slot.is_some_and(|x| out.prio & 1 << x != 0);
@@ -465,7 +507,7 @@ impl Hop {
     /// that chip's supplies on a tick early, so their settle overlaps the dwell instead of delaying the hop.
     pub fn due(&self, now: u32, out: &Out, active: u8, within: u32) -> Option<u8> {
         let c = self.cur?;
-        if out.chip.iter().any(Option::is_none) || out.hold.is_some() || out.audio.is_some_and(|s| out.chip.contains(&Some(s))) {
+        if out.chip.iter().any(Option::is_none) || out.hold.is_some() || out.rising[c as usize] || out.audio.is_some_and(|s| out.chip.contains(&Some(s))) {
             return None;
         }
         let dwell = scan_dwell(out, c).unwrap_or_else(|| dwell(out.chip[c as usize], active, out.prio, beside(out, c), out.first));
@@ -549,10 +591,33 @@ impl TurnClock {
     }
 }
 
+/// SQL-12.4: the slots whose level is read (a bit per slot): the active one, the watched ones, and any a chip is
+/// tuned to now (a scan's or the APRS slot's). A slot outside it keeps no reading, so its S-meter shows empty rather
+/// than frozen at its last level.
+pub fn listened(watch_set: u8, active: u8, tuned: &[Option<u8>; 2]) -> u8 {
+    tuned.iter().flatten().filter(|&&s| s < 8).fold(watch_set | 1 << (active & 7), |m, &s| m | 1 << s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::freq::mhz;
+
+    /// SQL-21: C open when an exclusive mode starts (a packet under way) is closed by it, A (the mode's slot) kept;
+    /// no hang time follows, and the watch's turns after the mode leave C closed until it is heard open again.
+    #[test]
+    fn unread_slots_close_for_an_exclusive_mode() {
+        let c = Cfg { set: 0b101, active: 0, freq: [mhz(146) + 55_000, mhz(147), mhz(144) + 39_000], muted: 0, off: 0, held: 0, prio: 0, aprs: 0, scan: 0, first: false, swap: 0 };
+        let mut w = Watch::new();
+        w.open = 0b101;
+        w.unread(0b001);
+        assert!(w.open(0), "the mode's own slot is kept");
+        assert!(!w.open(2) && !w.open(1), "C closed by the mode");
+        assert_eq!(w.recent & 1 << 2, 0, "no hang time: C was never heard closing");
+        let out = w.turn(1_000, &c, [false; 2], [false; 2], false);
+        assert!(!w.open(2), "nothing heard since: still closed");
+        assert_ne!(out.audio, Some(2));
+    }
 
     /// WATCH-17.1, WATCH-17: A (146.55, active) and B (147.00) both on chip 0, watch A+B, nothing heard, in the
     /// Radio task's 10 ms ticks: the turn clock fed at each retune counts turns of 150 ms on A and 70 ms on B, C
@@ -711,9 +776,13 @@ mod tests {
         assert_eq!(o.audio, Some(1), "B first among the watched");
         let o = w.tick(5_000, &c, [true, true], false);
         assert_eq!(o.chip[0], Some(2), "still open: stays");
+        // WATCH-17 (ferrite#294, decision 497): closed, within its hold, C has the chip back after each of A's turns
         let o = w.tick(5_100, &c, [false, true], false);
-        assert_eq!(o.chip[0], Some(2), "closed, within the hold");
-        assert_eq!(w.tick(7_100, &c, [false, true], false).chip[0], Some(0), "hold over");
+        assert_eq!(o.chip[0], Some(0), "closed: A's turn");
+        assert_eq!(w.tick(5_250, &c, [false, true], false).chip[0], Some(2), "C back, within its hold");
+        assert_eq!(w.tick(5_320, &c, [false, true], false).chip[0], Some(0), "A's turn again");
+        assert_eq!(w.tick(5_470, &c, [false, true], false).chip[0], Some(2), "and C's");
+        assert_eq!(w.tick(7_100, &c, [false, true], false).chip[0], Some(0), "hold over: plain turns");
         // A opens: its audio wins over B's.
         assert_eq!(w.tick(7_200, &c, [true, true], false).audio, Some(0));
         let o = w.tick(7_300, &Cfg { muted: 0b010, ..c }, [false, true], false);
@@ -800,6 +869,43 @@ mod tests {
         let one = Out { chip: [None, Some(1)], ..Out::default() };
         assert_eq!(h.next(9_010, &one, 1), Some(1));
         assert_eq!(h.next(9_020, &Out::default(), 0), None);
+    }
+
+    /// WATCH-17.5: a chip whose squelch is rising (its bit open, the debounce counting) keeps the path past its
+    /// dwell, and isn't named due; once it clears the hop goes on.
+    #[test]
+    fn hop_waits_for_a_rising_squelch() {
+        let mut h = Hop::new();
+        let both = Out { chip: [Some(0), Some(1)], ..Out::default() };
+        h.next(0, &both, 0);
+        h.next(150, &both, 0); // B's watched turn on chip 1
+        let rising = Out { rising: [false, true], ..both };
+        assert_eq!(h.due(215, &rising, 0, 10), None, "not due while rising");
+        assert_eq!(h.next(220, &rising, 0), Some(1), "past the 70 ms dwell: kept");
+        assert_eq!(h.next(250, &rising, 0), Some(1));
+        assert_eq!(h.next(260, &both, 0), Some(0), "cleared: the hop goes on");
+    }
+
+    /// WATCH-17.5: slots sharing a chip: the watched slot whose squelch is rising keeps the chip past its dwell; a
+    /// muted one doesn't.
+    #[test]
+    fn shared_chip_waits_for_a_rising_squelch() {
+        let c = Cfg { set: 0b101, ..cfg() }; // A and C, both on chip 0
+        for muted in [false, true] {
+            let c = Cfg { muted: if muted { 0b100 } else { 0 }, ..c };
+            let mut w = Watch::new();
+            let mut t = 0;
+            while w.turn(t, &c, [false; 2], [true; 2], false).chip[0] != Some(2) {
+                t += 10;
+                assert!(t < 1_000);
+            }
+            w.rising([true, false]);
+            let o = w.turn(t + WATCHED_DWELL_MS + 20, &c, [false; 2], [true; 2], false);
+            assert_eq!(o.chip[0] == Some(2), !muted, "muted {muted}");
+            assert_eq!(o.rising, [true, false]);
+            w.rising([false; 2]);
+            assert_eq!(w.turn(t + WATCHED_DWELL_MS + 30, &c, [false; 2], [true; 2], false).chip[0], Some(0), "cleared");
+        }
     }
 
     /// PWR-21.2: the chip the hop turns to by the next tick is named a tick early, never while a chip is heard or
@@ -1342,5 +1448,35 @@ mod sim {
         set_aprs_first(true);
         assert!(aprs_first());
     }
-}
 
+    /// SQL-12.4: the active, watched and tuned slots are read; the rest show an empty meter.
+    #[test]
+    fn listened_slots_are_the_active_watched_and_tuned() {
+        assert_eq!(listened(0, 0, &[Some(0), None]), 0b001, "watch off: only A");
+        assert_eq!(listened(0, 1, &[Some(1), Some(2)]), 0b110, "B active, C on the other chip (a scan)");
+        assert_eq!(listened(0b101, 0, &[Some(0), Some(2)]), 0b101, "A and C watched: B unread");
+        assert_eq!(listened(0, 2, &[None, Some(9)]), 0b100, "a chip off the slots counts for none");
+    }
+
+    /// WATCH-17 (ferrite#294, decision 497): A, B and C watched on PMR446 (one chip, the issue's own set), a call on
+    /// A ends and B keys up 100 ms later: A's 2 s hold no longer leaves B and C deaf. B's turns go on between A's,
+    /// so B opens within one round (A 150 ms, B 70 ms, A, C); until now the chip stayed on A for the whole hold.
+    /// C the same, and a reply on A within the hold is still caught within a watched slot's turn.
+    #[test]
+    fn hold_after_a_call_keeps_the_others_listened() {
+        const PMR1: Freq10 = mhz(446) + 625;
+        const PMR6: Freq10 = mhz(446) + 6_875;
+        const PMR12: Freq10 = mhz(446) + 14_375;
+        let c = Cfg { set: 0b111, active: 0, freq: [PMR1, PMR6, PMR12], muted: 0, off: 0, held: 0, prio: 0, aprs: 0, scan: 0, first: false, swap: 0 };
+        let a = Carrier { freq: PMR1, start: 0, end: 3_000 };
+        for (s, f) in [(1u8, PMR6), (2, PMR12)] {
+            let st = run(&c, &[a, Carrier { freq: f, start: 3_100, end: 6_000 }], settle(0b111), 7_000);
+            let (t, _) = caught(&st, s, 3_100).expect("heard");
+            assert!(t - 3_100 <= 500, "slot {s} heard {} ms after it keyed up", t - 3_100);
+        }
+        // a reply on A within its hold: still caught within a watched turn and its settle
+        let st = run(&c, &[a, Carrier { freq: PMR1, start: 3_600, end: 6_000 }], settle(0b111), 7_000);
+        let (t, _) = caught(&st, 0, 3_600).expect("heard");
+        assert!(t - 3_600 <= 150, "A's reply heard {} ms after it keyed up", t - 3_600);
+    }
+}

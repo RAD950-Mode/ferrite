@@ -328,13 +328,15 @@ pub fn event_decode(b: &[u8; REC as usize], ago_s: u32) -> Event {
 /// Where a message's body ends; 96 (tries, one bit cleared per try) and 97 (bit 0 cleared: acked, bit 1:
 /// failed, bit 2: rejected, APRS-34, bit 3: cancelled, APRS-13.1, bit 4: deleted, APRS-46.1, either way) are
 /// programmed later. A message to us keeps its sender's message number at
-/// 89..94 (zero-padded; all zero without one, as in records from before APRS-32).
+/// 89..94 (zero-padded; all zero without one, as in records from before APRS-32), and the addressee it was sent to
+/// at 98..108 (APRS-6.5: outside the CRC, so records from before it stay valid and read it as unknown, erased).
 pub const MSG_END: usize = 96;
+const TO: core::ops::Range<usize> = 98..108;
 const TRIES: usize = 96;
 const FINAL: usize = 97;
 const NUMBER: core::ops::Range<usize> = 89..94;
 
-pub fn msg_rec(inbound: bool, peer: &Buf<10>, txt: &Buf<67>, id: &Buf<5>, t: u32, utc: bool) -> [u8; REC as usize] {
+pub fn msg_rec(inbound: bool, peer: &Buf<10>, txt: &Buf<67>, id: &Buf<5>, to: &Buf<10>, t: u32, utc: bool) -> [u8; REC as usize] {
     let mut r = [0xFFu8; REC as usize];
     r[4..8].copy_from_slice(&t.to_le_bytes());
     r[CLOCK] = if utc { 0 } else { 0xFF };
@@ -343,6 +345,10 @@ pub fn msg_rec(inbound: bool, peer: &Buf<10>, txt: &Buf<67>, id: &Buf<5>, t: u32
     put(&mut r[12..22], peer);
     put(&mut r[22..89], txt);
     put(&mut r[NUMBER], id);
+    if !to.is_empty() {
+        r[TO].fill(0);
+        put(&mut r[TO], to);
+    }
     r
 }
 
@@ -350,6 +356,14 @@ pub fn msg_rec(inbound: bool, peer: &Buf<10>, txt: &Buf<67>, id: &Buf<5>, t: u32
 /// again after a power cycle).
 pub fn msg_same(b: &[u8; REC as usize], peer: &Buf<10>, id: &Buf<5>, txt: &Buf<67>) -> bool {
     b[11] != 0 && !id.is_empty() && text::<5>(&b[NUMBER]) == *id && text::<10>(&b[12..22]) == *peer && text::<67>(&b[22..89]) == *txt
+}
+
+/// APRS-13.8: the number kept with our message `b` (1 to 99); None for a message to us, or one stored without
+/// a number (before APRS-13.8, or with no APRS task).
+pub fn msg_out_id(b: &[u8; REC as usize]) -> Option<u8> {
+    let n = text::<5>(&b[NUMBER]);
+    let d = n.as_bytes();
+    (b[11] == 0 && !d.is_empty() && d.len() <= 2 && d.iter().all(u8::is_ascii_digit)).then(|| d.iter().fold(0u8, |a, &c| a * 10 + (c - b'0')))
 }
 
 /// Message record `b`, `ago_s` its age ([`Ring::ago`]).
@@ -371,7 +385,7 @@ pub fn msg_decode(b: &[u8; REC as usize], ago_s: u32) -> Message {
     } else {
         MsgState::Pending
     };
-    Message { inbound, peer: text(&b[12..22]), text: text(&b[22..89]), ago_s, state }
+    Message { inbound, peer: text(&b[12..22]), text: text(&b[22..89]), ago_s, state, to: if inbound { text(&b[TO]) } else { Buf::new() } }
 }
 
 /// The byte and value that move an outgoing message to `state` (bits only cleared).
@@ -419,7 +433,8 @@ pub fn msg_is_open(b: &[u8; REC as usize]) -> bool {
 
 /// Where a heard row's body ends: flags (11), call (12..22), symbol (22), position (23..31), course and speed
 /// (31..35), altitude (35..39), the digipeater (39..49), comment (49..89), times heard (89..91), FX.25 (91), the Mic-E
-/// device (92, 0xFF none, APRS-5.2; the CRC covers it, so rows written before it fail their check).
+/// device (92, 0xFF none, APRS-5.2; the CRC covers it, so rows written before it fail their check). The flags'
+/// high nibble is the Mic-E status (APRS-5.3; 0 none, as rows written before it read).
 pub const HEARD_END: usize = 93;
 /// What a queued row carries: the body (11..92).
 pub const HEARD_JOB: usize = HEARD_END - BODY;
@@ -427,7 +442,7 @@ pub const HEARD_JOB: usize = HEARD_END - BODY;
 /// A station as the Storage task queues it ([`crate::store::Job::Heard`]): no seq or time yet.
 pub fn heard_job(s: &Station) -> [u8; HEARD_JOB] {
     let mut r = [0u8; REC as usize];
-    r[11] = s.pos.is_some() as u8 | (s.course.is_some() as u8) << 1 | (s.alt_m.is_some() as u8) << 2 | (s.fx25.is_some() as u8) << 3;
+    r[11] = s.pos.is_some() as u8 | (s.course.is_some() as u8) << 1 | (s.alt_m.is_some() as u8) << 2 | (s.fx25.is_some() as u8) << 3 | (s.mic_e & 15) << 4;
     put(&mut r[12..22], &s.call);
     r[22] = s.sym as u8;
     let p = s.pos.unwrap_or_default();
@@ -484,8 +499,10 @@ pub fn heard_decode(b: &[u8; REC as usize], ago_s: u32) -> Station {
         comment: text(&b[49..89]),
         msg: Buf::new(),
         msg_min: None,
+        msg_to: Default::default(),
         fx25: (f & 8 != 0).then_some(b[91]),
         device: (b[92] != 0xFF).then_some(b[92]),
+        mic_e: f >> 4,
     }
 }
 

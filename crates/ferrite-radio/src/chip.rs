@@ -35,9 +35,21 @@ pub fn tune<B: Bus>(bk: &mut Bk4829<B>, s: &RxSetup) {
 /// heard; a receiving chip being retuned is silent through it), the frequency, the bandwidth, FM or AM (stock's
 /// modes 7 and 6; VFO-20: AM keeps the wide filter), the sub-tone detector, the receive level, then receive on.
 pub fn tune_rest<B: Bus>(bk: &mut Bk4829<B>, s: &RxSetup) {
+    tune_rest_sq(bk, s, None);
+}
+
+/// [`tune_rest`] in stock's order (V0.29 0x0801E4C8, SQL-18.9): audio muted, REG_37 for receive, receive off, the
+/// frequency and bandwidth, then the squelch thresholds `sq` (when they changed, SQL-15) before the demodulator, the
+/// sub-tone and receive on, so the chip never decides on the old ones at the new frequency.
+pub fn tune_rest_sq<B: Bus>(bk: &mut Bk4829<B>, s: &RxSetup, sq: Option<(u16, u16)>) {
     bk.af_out(AfOut::Mute);
+    bk.ldo_rx();
+    bk.rx_off();
     bk.set_freq(s.freq * 10);
     bk.bandwidth(if s.narrow { Bandwidth::Narrow } else { Bandwidth::Wide });
+    if let Some(r) = sq {
+        squelch(bk, r);
+    }
     bk.demod(if s.am { Demod::Am } else { Demod::Fm });
     if s.data && !s.am {
         // APRS-55: over demod's FM REG_2B (0x0000), so no read.
@@ -46,6 +58,98 @@ pub fn tune_rest<B: Bus>(bk: &mut Bk4829<B>, s: &RxSetup) {
     subtone(bk, s.rx_tone, s.rx_tail);
     bk.af_gain_rx(); // REG_48 0xB2BF, stock's receive level (RX-* / SND-2: the knob is the volume)
     bk.rx_on();
+}
+
+/// SQL-18.10 (decision 433): a receiving chip retuned with only its frequency changed (a scan step, a watch turn to a
+/// slot set up the same, a Doppler step, the clarifier): the frequency, the thresholds `sq` when they changed, the
+/// sub-tone detector (a tone probe may have moved it, TSRCH-12), then receive on (0x0200, then 0xBFF1). REG_30 never
+/// goes to 0 and REG_37 isn't touched, so the chip's AF DAC stays on: 0.9.5's full order clicked in whatever the
+/// shared amplifier carried (console#51, ferrite#70, #79). `mute` for a turn to another slot (the audio decision
+/// unmutes the one heard); a step on the same slot keeps its audio.
+pub fn retune_light<B: Bus>(bk: &mut Bk4829<B>, s: &RxSetup, sq: Option<(u16, u16)>, mute: bool) {
+    if mute {
+        bk.af_out(AfOut::Mute);
+    }
+    bk.set_freq(s.freq * 10);
+    if let Some(r) = sq {
+        squelch(bk, r);
+    }
+    subtone(bk, s.rx_tone, s.rx_tail);
+    bk.rx_on();
+}
+
+/// SQL-18.10 (decision 494; BCR-23.2, ferrite#179): a receiving chip whose audio is open (the broadcast beside it,
+/// the speaker on, its own route open) retuned to a slot set up otherwise (another bandwidth, AM against NAM, a
+/// sub-tone, tail elimination, the APRS data set-up): muted, the frequency, then only
+/// the set-up that differs from `was` (REG_43, the demodulator and REG_2B), the thresholds `sq` when they changed,
+/// the sub-tone detector and receive on (0x0200, then 0xBFF1), as [`retune_light`]: never REG_30 = 0 nor REG_37,
+/// so the chip's AF DAC stays on under what plays. Receive on last restarts the receive DSP on the new set-up.
+pub fn retune_changed<B: Bus>(bk: &mut Bk4829<B>, was: &RxSetup, s: &RxSetup, sq: Option<(u16, u16)>) {
+    bk.af_out(AfOut::Mute);
+    bk.set_freq(s.freq * 10);
+    if was.narrow != s.narrow {
+        bk.bandwidth(if s.narrow { Bandwidth::Narrow } else { Bandwidth::Wide });
+    }
+    if let Some(r) = sq {
+        squelch(bk, r);
+    }
+    if was.am != s.am || was.data != s.data {
+        bk.demod(if s.am { Demod::Am } else { Demod::Fm });
+        if s.data && !s.am {
+            bk.write(bk4829::reg::AF_FILTERS, DATA_RX_AF);
+        }
+    }
+    subtone(bk, s.rx_tone, s.rx_tail);
+    bk.rx_on();
+}
+
+/// SQL-18.10 (decisions 433, 470, 494): the order of a receiving chip's retune.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxOrder {
+    /// Only the frequency moved: [`retune_light`] (`mute` for a turn to another slot).
+    Light { mute: bool },
+    /// The set-up changed with the chip's audio open: [`retune_changed`], receive kept on.
+    Changed,
+    /// SQL-18.9's full order, [`tune_rest_sq`]: REG_30 through 0.
+    Full,
+}
+
+/// SQL-18.10 (decision 494): which order a receive tune takes. `receiving`: the chip is awake and still receiving
+/// its last receive set-up `was`; `light`: it may take the light retune (it was tuned for a slot or kept beside the
+/// broadcast, not reset since), and whether it stays on the same slot; `audio_open`: the chip's audio is open
+/// ([`audio_open`]). Only the frequency moved: light. The chip receiving with its audio open: receive kept on, only
+/// what differs from `was` written (another bandwidth, AM against FM, a sub-tone, tail elimination, the APRS data
+/// set-up), so REG_30 never goes to 0 (its bit 9 is the AF DAC: clearing it clicks in the shared amplifier, even
+/// through a muted chip). Anything else (the audio closed, or the chip not receiving), the full order.
+pub fn rx_order(light: Option<bool>, receiving: bool, was: Option<&RxSetup>, next: &RxSetup, audio_open: bool) -> RxOrder {
+    match (light, was) {
+        (Some(same), Some(p)) if receiving && light_ok(p, next) => RxOrder::Light { mute: !same },
+        (_, Some(_)) if receiving && audio_open => RxOrder::Changed,
+        _ => RxOrder::Full,
+    }
+}
+
+/// SQL-18.10 (decision 494): a receiving chip's audio is open when its own route is open (REG_47 not muted: the
+/// audio decision has it heard) or the shared audio stage carries something (the speaker amp on, `SPEAKER_ON`; or
+/// the broadcast beside it, BCR-23.1).
+pub fn audio_open(route_open: bool, speaker_on: bool, beside_bcast: bool) -> bool {
+    route_open || speaker_on || beside_bcast
+}
+
+/// The receive tune in the order [`rx_order`] chose (`was`: the chip's last receive set-up).
+pub fn rx_retune<B: Bus>(bk: &mut Bk4829<B>, order: RxOrder, was: Option<&RxSetup>, s: &RxSetup, sq: Option<(u16, u16)>) {
+    match (order, was) {
+        (RxOrder::Light { mute }, _) => retune_light(bk, s, sq, mute),
+        (RxOrder::Changed, Some(p)) => retune_changed(bk, p, s, sq),
+        _ => tune_rest_sq(bk, s, sq),
+    }
+}
+
+/// SQL-18.10: whether a chip set up for `was` may take [`retune_light`] to `next`: everything but the frequency the
+/// same (FM or AM alike: a watch turn between two AM slots on one chip is as light as between two FM ones, BCR-23.1,
+/// ferrite#179). Anything else takes [`tune_rest_sq`]'s full order.
+pub fn light_ok(was: &RxSetup, next: &RxSetup) -> bool {
+    RxSetup { freq: next.freq, ..*was } == *next
 }
 
 /// APRS-55 (decision 309): REG_2B for the APRS slot's FM receive (1 = off): bit 10 the 300 Hz high-pass and bit 8
@@ -154,7 +258,7 @@ pub fn squelch<B: Bus>(bk: &mut Bk4829<B>, regs: (u16, u16)) {
 
 /// SQL-17 (decision 166): ordinary receive's squelch open delay, REG_4E[13:11]: stock's 7, from its start-up table's
 /// 0x3815 (0x08009E94), which stock never changes.
-pub const OPEN_DELAY_RX: u8 = 7;
+pub const OPEN_DELAY_RX: u8 = 3; // stock's 0x3815: REG_4E[15:12] (SQL-17.1)
 
 /// SQL-17: the open delay for a chip that listens to a scan step or the strip's look (`fast`: 0, so a carrier reads
 /// open within the step; the delay at 7 kept a channel scan from ever stopping on the radio, Oct 15, 2026) or for
@@ -204,23 +308,20 @@ fn snap_ctcss(d: u16, ctcss: &[u16]) -> Option<u16> {
     (near.abs_diff(d) as u32 * 5 <= gap * 2).then_some(near)
 }
 
-/// A local beep's start on a chip (SND-11, stock 0x0801EB8C): woken first if it was asleep, tone 1 at `tone_gain`
-/// (the beep volume, SND-3: `tonegen::beep_gain`; stock's is 0x17). Returns REG_48 for [`beep_end`].
-pub fn beep_start<B: Bus>(bk: &mut Bk4829<B>, hz: u32, tone_gain: u8, asleep: bool) -> u16 {
-    if asleep {
-        bk.wake();
+/// TX-49.2, TX-49.3 (decision 492): a user's set-up turned off on a chip another user is taking
+/// ([`ferrite_core::chipown::Claim::SetUp`]), or on one its user lets go of ([`ferrite_core::chipown::Act::Off`]).
+/// The only place the Radio task turns DTMF detection or the modem off.
+pub fn own_off<B: Bus>(bk: &mut Bk4829<B>, off: ferrite_core::chipown::Off) {
+    match off {
+        ferrite_core::chipown::Off::Dtmf => bk.dtmf_rx(false),
+        ferrite_core::chipown::Off::Fsk => bk.fsk_off(),
     }
-    bk.beep_on_gain(hz, tone_gain)
 }
 
-/// The beep's end: tone off, REG_48 back, then the chip asleep again or back to receive.
-pub fn beep_end<B: Bus>(bk: &mut Bk4829<B>, gain: u16, asleep: bool) {
-    bk.beep_off(gain);
-    if asleep {
-        bk.sleep();
-    } else {
-        bk.rx_on();
-    }
+/// SND-11, SND-11.1: a chip's part in a local beep (the beep itself plays from DAC1): its audio muted (REG_47), put
+/// back by the receive tick. Nothing else: its mode (REG_30), tone register (REG_70) and modem stay as they are.
+pub fn beep_mute<B: Bus>(bk: &mut Bk4829<B>) {
+    bk.af_out(AfOut::Mute);
 }
 
 /// The weather channels, 162.400-162.550 MHz (WX-1). A `static`: the Radio task checks it every tick, and only named
@@ -231,7 +332,7 @@ pub static WX: core::ops::RangeInclusive<Freq10> = mhz(162) + 40_000..=mhz(162) 
 /// every value is bench-confirm, roadmap 6b): REG_58 receive mode 000 with bandwidth 010 and receive gain 3 (bits
 /// 7:6 set as in both of stock's modem modes), the rate in Tone 2's word (520.83 baud x 10.32444), the four sync
 /// bytes `ZCZC`, no CRC (stock's REG_5C with bit 6 clear), and the longest header's length.
-pub const SAME_FSK: Fsk = Fsk {
+pub static SAME_FSK: Fsk = Fsk {
     mode: 0x03C4,
     tone_word: ((same_rx::BAUD_MILLI as u64 * 1_032_444 + 50_000_000) / 100_000_000) as u16,
     tone_gain: 0,
@@ -240,10 +341,49 @@ pub const SAME_FSK: Fsk = Fsk {
     sync4: true,
     crc: 0xA730 & !(1 << 6),
     scramble: false,
+    rx_invert: false,
     len: same_rx::MAX_LEN as u16,
 };
 
 /// The SAME modem listening for a burst's sync word.
+/// DEC-23: the FSK modem for POCSAG at `baud` (1200 or 2400): FSK 1.2K or 2.4K receive (stock's REG_58 and REG_5C
+/// for FSK, the chip's CRC off), POCSAG's sync codeword as the 4-byte sync word, up to 30 batches a frame.
+pub fn pager_fsk(baud: u16) -> Fsk {
+    use ferrite_core::pagerrx as p;
+    Fsk {
+        mode: if baud <= 1200 { 0x00C0 } else { 0x00C8 }, // receive gain 0: 1 and 2 decoded less near the floor
+        tone_word: (baud as u32 * 1_032_444 / 100_000) as u16,
+        tone_gain: 0x2C,
+        preamble: 16, // the preamble the modem wants before a sync: with 8 about half the first syncs stalled (bench, Nov 24, 2026)
+        sync: p::SYNC_BYTES,
+        sync4: true,
+        crc: 0x5665 & !(1 << 6),
+        scramble: false,
+        rx_invert: false,
+        len: p::FRAME_BYTES,
+    }
+}
+
+/// DEC-23: the modem set up and listening for POCSAG's sync (FIFO cleared, receive on, its interrupts); again
+/// after each batch.
+pub fn pager_arm<B: Bus>(bk: &mut Bk4829<B>, baud: u16) {
+    let f = pager_fsk(baud);
+    bk.fsk_setup(&f);
+    bk.fsk_rx(&f);
+}
+
+/// DEC-23: between transmissions, the receive FIFO emptied with receive left on: a frame that runs on past the
+/// transmission's end keeps filling it with noise, and a frame that starts on a full FIFO gets nothing until the
+/// next sync (bench, Nov 24, 2026).
+pub fn pager_clear<B: Bus>(bk: &mut Bk4829<B>, baud: u16) {
+    bk.fsk_rx_clear(&pager_fsk(baud));
+}
+
+/// DEC-23: listening for the next batch's sync (FIFO cleared, receive on again).
+pub fn pager_rearm<B: Bus>(bk: &mut Bk4829<B>, baud: u16) {
+    bk.fsk_rx(&pager_fsk(baud));
+}
+
 pub fn same_arm<B: Bus>(bk: &mut Bk4829<B>) {
     bk.fsk_setup(&SAME_FSK);
     bk.fsk_rx(&SAME_FSK);
@@ -256,6 +396,24 @@ pub const COUNTER_TUNE: [Freq10; 2] = [mhz(146), mhz(446)];
 /// AM (and SW, SSB, CW) PA7 = PC5 = 1, the LNA path. The pins' levels, PA7 first.
 pub fn si_input(am: bool) -> [bool; 2] {
     [am, am]
+}
+
+/// What the SI4732 is up in now, for [`hf_keeps_speaker`]: AM, SSB (USB, LSB and CW, the patch loaded), or anything
+/// else (off, FM broadcast, powering up).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiUp {
+    Am,
+    Ssb,
+    Other,
+}
+
+/// HF-36 (ferrite#313, decision 500): whether an HF retune keeps the speaker amplifier on. Only a retune that stays
+/// on the SI4732 (`si`, and the last tune was on it too, `was_si`) with the chip already up in the mode wanted (SSB
+/// for USB, LSB and CW: `want_ssb`; else AM) keeps it on: switching the amplifier off and on for each step was the
+/// click, and the chip mutes its own audio while it tunes. A change of receiver (across 18 MHz, or onto a BK4829),
+/// a power-up or a change of mode (the patch) still goes quiet first.
+pub fn hf_keeps_speaker(si: bool, was_si: bool, up: SiUp, want_ssb: bool) -> bool {
+    si && was_si && up == if want_ssb { SiUp::Ssb } else { SiUp::Am }
 }
 
 /// What the transmitting chip is set to before the path plan keys it (TX-23).
@@ -271,6 +429,19 @@ pub struct TxSetup {
     pub tone_dev: u8,
     /// REG_7D[5:0], the mic sensitivity (VOX-15: `vox::mic_reg`; a data key-up `vox::MIC_DATA`, VOX-6).
     pub mic: u8,
+    /// REG_2C[5:0], the pre-emphasis gain (VOX-15.3: `vox::pre_gain`): written only above stock's 34 (Mic gain 10 to
+    /// 12), and put back by [`pre_gain_stock`] at the unkey.
+    pub pre: u8,
+}
+
+/// REG_2C as stock writes it at start-up (0x0800A114) and Ferrite's start-up copies: the pre-emphasis gain 34
+/// (VOX-15.3), the other fields 0.
+pub const REG2C_STOCK: u16 = 0x0022;
+
+/// VOX-15.3: REG_2C back to stock's after a key-up that raised the pre-emphasis gain.
+#[cfg(feature = "tx")]
+pub fn pre_gain_stock<B: Bus>(bk: &mut Bk4829<B>) {
+    bk.write(0x2C, REG2C_STOCK);
 }
 
 /// The transmitting chip's set-up before the path plan keys it (TX-23), in stock's order (TX start 0x0801EAF8,
@@ -281,7 +452,12 @@ pub struct TxSetup {
 /// (`(R & 0xF000) | 0x50A`). The chip keeps its last receive mode bits (REG_31 scrambler off).
 #[cfg(feature = "tx")]
 pub fn tx_setup<B: Bus>(bk: &mut Bk4829<B>, s: &TxSetup) {
+    bk.wake(); // SQL-18.9: REG_37 0x9D1F first, as stock's transmit set-up (0x0801EB04); receive leaves 0x9F1F
     bk.tx_start();
+    // TX-49.1: REG_70 (the tone generators, also DTMF detection's and the FSK modem's) and the modem off, as stock's
+    // "tones off": a receive decoder left on this chip (the pager's modem, SAME's) went out as a steady tone under
+    // the voice. The end tone, a burst or DTMF switch the generator on again when they play.
+    bk.fsk_off();
     bk.af_out(AfOut::Normal);
     bk.set_freq(s.freq * 10);
     bk.bandwidth(if s.narrow { Bandwidth::Narrow } else { Bandwidth::Wide });
@@ -294,8 +470,18 @@ pub fn tx_setup<B: Bus>(bk: &mut Bk4829<B>, s: &TxSetup) {
         bk.subtone_gain(s.tone_dev);
     }
     bk.mic_gain(s.mic);
+    if s.pre != ferrite_core::vox::PRE_STOCK {
+        bk.write(0x2C, (REG2C_STOCK & !0x3F) | (s.pre as u16 & 0x3F)); // VOX-15.3: Mic gain 10 to 12
+    }
     bk.tx_deviation();
+    // TX-46.1 (decision 431): V0.29's REG_50 at every key-up (0x0801EC3C), the TX mute (bit 15) clear; only bit 15 is
+    // documented, and the register reads back 0.
+    bk.write(0x50, REG50_TX);
 }
+
+/// REG_50 as V0.29 writes it at a key-up (TX-46.1).
+#[cfg(feature = "tx")]
+pub const REG50_TX: u16 = 0x3B18;
 
 /// REG_30 read back after a key-up with the microphone (TX-7): stock's transmit value.
 #[cfg(feature = "tx")]
@@ -700,20 +886,21 @@ pub fn rx_af_override<B: Bus>(bk: &mut Bk4829<B>, bits: u16) {
 }
 
 /// TERM-43 (decision 305, a bench test): the modem set-up for an `fsk` run (`ferrite_core::fskbench`): REG_58 and the
-/// rate word, tone 2's gain, REG_5C, all from [`ferrite_core::fskbench::Speed`]; [`ferrite_core::fskbench::PREAMBLE`]
-/// bytes of preamble, the 4-byte sync word, [`ferrite_core::fskbench::LEN`] data bytes, no scramble.
+/// rate word, tone 2's gain, REG_5C, all from [`ferrite_core::fskbench::Speed`]; the preamble, sync word, scramble
+/// and inversion from the run's [`ferrite_core::fskbench::Opts`]; [`ferrite_core::fskbench::LEN`] data bytes.
 #[cfg(feature = "bench")]
 pub fn fsk_bench(c: &ferrite_core::fskbench::Cfg) -> Fsk {
     use ferrite_core::fskbench as f;
     Fsk {
-        mode: c.speed.reg58(),
+        mode: c.reg58(),
         tone_word: c.speed.rate_word(),
         tone_gain: c.speed.tone_gain(),
-        preamble: f::PREAMBLE,
-        sync: f::SYNC,
-        sync4: true,
-        crc: c.speed.reg5c(c.crc),
-        scramble: false,
+        preamble: c.opt.pre,
+        sync: c.opt.sync,
+        sync4: c.opt.sync4,
+        crc: c.reg5c(),
+        scramble: c.opt.scr,
+        rx_invert: c.opt.inv,
         len: f::LEN as u16,
     }
 }

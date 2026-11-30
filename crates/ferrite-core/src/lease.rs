@@ -26,7 +26,7 @@ pub enum Held {
     Rad950,
     /// RTCW (Radtel CW) mode.
     Rtcw,
-    /// VHF ACARS receive mode.
+    /// ACARS (ACARS-11).
     Acars,
 }
 
@@ -45,7 +45,7 @@ impl Held {
             Held::Sat => RadioCmd::SatRx(0),
             Held::Rad950 => RadioCmd::Rad950Rx { dial: 0, rx_corr_hz: 0, on: false },
             Held::Rtcw => RadioCmd::RtcwRx { dial: 0, rx_corr_hz: 0, bw_on: 0 },
-            Held::Acars => RadioCmd::AcarsRx { freq: 0, flags: 0 },
+            Held::Acars => RadioCmd::AcarsRx(0),
         }
     }
 }
@@ -100,8 +100,8 @@ impl Lease {
             RadioCmd::Rad950Rx { on: false, .. } => self.stop(Held::Rad950),
             RadioCmd::RtcwRx { bw_on: 0, .. } => self.stop(Held::Rtcw),
             RadioCmd::RtcwRx { .. } => self.start(Held::Rtcw, now),
-            RadioCmd::AcarsRx { flags, .. } if flags & 1 == 0 => self.stop(Held::Acars),
-            RadioCmd::AcarsRx { .. } => self.start(Held::Acars, now),
+            RadioCmd::AcarsRx(0) => self.stop(Held::Acars),
+            RadioCmd::AcarsRx(_) => self.start(Held::Acars, now),
             // The input task's, not the UI's: no sign the UI is running.
             RadioCmd::Accessory(_) => {}
             _ => self.renew(now),

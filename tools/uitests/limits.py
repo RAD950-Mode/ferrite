@@ -150,14 +150,14 @@ def backlight_timeout_and_wake(t):
 @test("SELF-6", pages=("Group", "Info"), sim_args=("--no-ssb-patch",))
 def about_without_the_patch(t):
     """Without an SSB patch About says "Not installed", and the SSB patch page (0 9 6) says how to install it:
-    the flasher's --ssb-from or the web app."""
+    the flasher's --ssb-from or Ferrite Console."""
     u = t.keys("MENU 0 9 8")
     t.need(u.row("SSB patch")["value"] != "Installed", "the SSB patch is installed (needs a radio without it)")
     t.eq(u.row("SSB patch")["value"], "Not installed", "About")
     t.home()
     u = t.keys("MENU 0 9 6 MENU")
     h = " ".join((u["help"] or {}).get("args", []))
-    t.check("--ssb-from" in h and "web app" in h, "the page names the way to install it", h)
+    t.check("--ssb-from" in h and "Ferrite Console" in h, "the page names the way to install it", h)
 
 
 @test("SELF-7", pages=("Group", "Info"))

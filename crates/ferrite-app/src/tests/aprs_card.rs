@@ -158,51 +158,24 @@ fn aprs_card_kiss() {
     assert_eq!(a.hints()[1], ("OK", "Heard"));
 }
 
-/// APRS-17.1 – APRS-17.4, APRS-29 (decision 181): beacons alone: "APRS Beacon", the countdown to the next beacon (m:ss) or why
-/// there is none, the interval and the position's source; OK leads to Beacon now (the APRS page on that row).
-/// With APRS mode on too, the header says APRS Mode (the precedence) and the countdown stays in `next`.
+/// APRS-29.1 (decision 439): timed beacons with APRS mode off give no APRS card (C is the user's slot); with APRS
+/// mode on the card is APRS Mode's and the countdown is read back (`next=`), or why there is none.
 #[test]
 fn aprs_card_beacon() {
     let mut a = A::new();
-    a.app.set_aprs(AprsCfg { beacon: 5, ..a.app.aprs_cfg() }); // every 10 min
+    a.app.set_aprs(AprsCfg { beacon: 5, ..*a.app.aprs_cfg() }); // every 10 min
     a.tick();
-    assert_eq!(a.app.aprs_holder(), Some(Holder::Beacon));
-    // The simulated APRS task runs the beacon's timer (as the simulators do, once a second).
-    a.s.aprs_tick(10, true, true);
-    let k = a.app.aprs_card(&a.s).expect("beacons hold C");
-    // APRS-17.2.1 (decision 313): the small card's countdown "Beacon in" over "10m" (whole minutes, rounded up);
-    // the readback's next= keeps m:ss
-    assert!(k.countdown && k.right.as_bytes().ends_with(b"m"), "{:?}", core::str::from_utf8(k.right.as_bytes()));
-    assert!(k.next.as_bytes().contains(&b':'));
-    assert_eq!(k.line.as_bytes(), "Every 10 min \u{b7} GPS fix".as_bytes());
-    let l = a.card_line();
-    assert!(l.contains("head=\"APRS Beacon \u{b7} VHF\"") && l.contains("holder=beacon") && l.contains("next=\"") && l.contains("line=\"Every 10 min"), "{l}");
-    // No fix: the reason instead of the countdown.
-    a.s.fix.set(None);
-    let k = a.app.aprs_card(&a.s).unwrap();
-    assert!(!k.countdown && k.right_warn);
-    assert_eq!(k.right.as_bytes(), b"no fix");
-    assert!(k.line.as_bytes().ends_with(b"no fix"));
-    a.s.fix.set(Sample::sample_fix());
-    // The countdown drawn: C's colour right of the frequency on the small card.
-    let (y, _) = crate::screens::home::card(APRS_SLOT, a.app.active());
-    let fb = a.fb();
-    assert!(count(&fb, 150, y + 34, 76, 16, VIOLET) > 10, "the countdown in C's colour");
-    a.c_active();
-    // APRS-17.3 (decision 313): "OK Send" (from "Beacon now", which ran into "Hold MENU": 8 px between pairs)
-    assert_eq!(a.hints()[1], ("OK", "Send"));
-    let mut fb = FrameBuffer::new();
-    let w = ferrite_ui::widgets::hint_width(&mut fb, &a.hints());
-    assert!(w <= 224, "the hint bar's pairs with 8 px between them: {w}");
-    a.press(Key::Menu, 100);
-    assert!(matches!(a.app.screen(), Screen::Options(o) if o.row == crate::screens::opts::APRS_ROW_BEACON_NOW));
-    a.press(Key::Exit, 100);
-    // APRS mode too: the header's word is APRS Mode; the countdown is still read back.
+    assert_eq!(a.app.aprs_holder(), None);
+    assert!(a.app.aprs_card(&a.s).is_none(), "APRS mode off: no APRS card");
     a.app.set_aprs_mode(true);
     a.tick();
+    a.s.aprs_tick(10, true, true);
     let k = a.app.aprs_card(&a.s).unwrap();
     assert_eq!(k.holder, Holder::Mode);
-    assert!(!k.next.is_empty(), "beacons on beside APRS mode: next= still");
+    assert!(k.next.as_bytes().contains(&b':'), "beacons on with APRS mode: next= m:ss");
+    a.s.fix.set(None);
+    let k = a.app.aprs_card(&a.s).unwrap();
+    assert_eq!(k.next.as_bytes(), b"no fix");
 }
 
 /// APRS-17.5 (decision 313): APRS mode with automatic beacons is still "APRS Mode" in the header (the beacon row
@@ -212,7 +185,7 @@ fn aprs_card_beacon() {
 fn aprs_card_beacon_and_mute() {
     let mut a = A::new();
     a.app.set_aprs_mode(true);
-    a.app.set_aprs(AprsCfg { beacon: 5, ..a.app.aprs_cfg() }); // every 10 min
+    a.app.set_aprs(AprsCfg { beacon: 5, ..*a.app.aprs_cfg() }); // every 10 min
     a.tick();
     let l = a.card_line();
     assert!(l.contains("head=\"APRS Mode \u{b7} VHF\""), "{l}");
@@ -368,7 +341,7 @@ fn aprs_card_beacon_fate_and_countdown() {
     assert_eq!(s.as_bytes(), b"42s");
     let mut a = A::new();
     a.app.set_aprs_mode(true);
-    a.app.set_aprs(AprsCfg { beacon: 5, ..a.app.aprs_cfg() }); // every 10 min
+    a.app.set_aprs(AprsCfg { beacon: 5, ..*a.app.aprs_cfg() }); // every 10 min
     a.tick();
     a.s.aprs_tick(1, true, true); // the first beacon goes at once; heard back 2 s on
     let k = a.app.aprs_card(&a.s).unwrap();
@@ -402,12 +375,13 @@ fn aprs_mode_mutes_c() {
 }
 
 /// KISS-10: KISS on suspends the radio's own APRS sending: APRS mode and automatic beacons wait (kept as set),
-/// KISS holds C, 0 5 3 and 0 5 6 1 are greyed with why, and Beacon now and sending a message are refused.
+/// KISS holds C, 0 5 6 1 is greyed with why (0 5 3 stays open: it is where KISS turns off, APRS-29.2), and Beacon
+/// now and sending a message are refused.
 #[test]
 fn kiss_suspends_the_radios_own_aprs() {
     let mut a = A::new();
     a.app.set_aprs_mode(true);
-    a.app.set_aprs(AprsCfg { beacon: 5, ..a.app.aprs_cfg() });
+    a.app.set_aprs(AprsCfg { beacon: 5, ..*a.app.aprs_cfg() });
     a.tick();
     assert!(a.app.aprs_on() && a.app.beacons_on());
     a.app.set.kiss_port = 1; // the cable
@@ -415,7 +389,8 @@ fn kiss_suspends_the_radios_own_aprs() {
     assert!(!a.app.aprs_on() && !a.app.beacons_on(), "suspended");
     assert!(a.app.set.aprs_mode && a.app.aprs_cfg().beacons_on(), "the settings kept");
     assert_eq!(a.app.aprs_holder(), Some(Holder::Kiss));
-    assert_eq!(crate::screens::groups::greyed(&a.app, &[5, 3]), Some("KISS on: the app sends"));
+    assert_eq!(crate::screens::groups::greyed(&a.app, &[5, 3]), None, "0 5 3 turns KISS off");
+    assert_eq!(a.app.set.aprs_select(), 3, "0 5 3 shows KISS");
     assert_eq!(crate::screens::groups::greyed(&a.app, &[5, 6, 1]), Some("KISS on: the app sends"));
     a.app.set.kiss_port = 0;
     a.tick();
@@ -424,15 +399,15 @@ fn kiss_suspends_the_radios_own_aprs() {
 }
 
 /// APRS-17.7, APRS-17.3, MENU-25 (decision 257): one APRS list in one order from the APRS slot and from the heard
-/// list (1 Messages, 2 Heard, 3 Sent (APRS-53), 4 Beacon now, 5 Event log, 6 Clear the heard list, 7 APRS settings;
-/// decision 375 took out Beacon on/off);
+/// list (1 Messages, 2 Heard, 3 Sent (APRS-53), 4 Beacon now, 5 Event log, 6 Clear the heard list, 7 APRS settings,
+/// 8 Traffic (APRS-59, at the end so the others keep their numbers); decision 375 took out Beacon on/off);
 /// OK 1 on C reads the messages; hold MENU on C opens the same list on the same row as OK; a digit on a row that
 /// does something only moves to it.
 #[test]
 fn one_aprs_list_from_c_and_heard() {
     use crate::screens::opts::{rows, Of};
     let names: Vec<&str> = rows(Of::AprsCard).iter().map(|r| r.0).collect();
-    assert_eq!(names, ["Messages", "Heard", "Sent", "Beacon now", "Event log", "Clear the heard list", "APRS settings"]);
+    assert_eq!(names, ["Messages", "Heard", "Sent", "Beacon now", "Event log", "Clear the heard list", "APRS settings", "Traffic"]);
     assert!(core::ptr::eq(rows(Of::AprsCard), rows(Of::Heard)), "one list");
     let mut a = A::new();
     a.app.set_aprs_mode(true);
@@ -480,7 +455,7 @@ fn aprs_card_counts_and_countdown() {
     // first frame draws every region
     let mut a = A::new();
     a.app.set_aprs_mode(true);
-    a.app.set_aprs(AprsCfg { beacon: 5, ..a.app.aprs_cfg() }); // every 10 min
+    a.app.set_aprs(AprsCfg { beacon: 5, ..*a.app.aprs_cfg() }); // every 10 min
     a.tick();
     let k = a.app.aprs_card(&a.s).unwrap();
     assert!(!k.next.is_empty(), "beacons on: a countdown or a reason");
@@ -577,6 +552,186 @@ fn sent_page_lists_our_beacons() {
     assert!(!matches!(a.app.screen(), Screen::AprsSent(_)), "BACK leaves it");
 }
 
+/// APRS-59, APRS-59.6, APRS-59.8: the APRS list's 8 opens Traffic: every packet heard lately, newest first, ten to a page, a row
+/// each: the sender (a message's `SRC > DEST`) and its age, then what it was (a message's text, `ack 12`, a
+/// position with its station's distance and bearing, repeats as `x3`); the readback says it as the screen does.
+/// APRS-59.7: OK on a row opens its station; BACK twice comes back to Traffic.
+#[test]
+fn traffic_page_lists_every_packet() {
+    let mut a = A::new();
+    a.app.set_aprs_mode(true);
+    a.tick();
+    a.c_active();
+    a.press(Key::Menu, 100);
+    a.press(Key::Digit(8), 100);
+    assert!(matches!(a.app.screen(), Screen::AprsTraffic(_)), "8: Traffic, not {}", a.app.screen().name());
+    let rows = |a: &A| {
+        let dev = Device::default();
+        let mut l = crate::term::cmd::Line::new();
+        (0..).map_while(|i| crate::uistate::line(&a.app, &a.s, &dev, &a.live, i, &mut l).then(|| String::from_utf8_lossy(l.as_bytes()).into_owned())).filter(|l| l.starts_with("traffic ")).collect::<Vec<_>>()
+    };
+    let r = rows(&a);
+    assert_eq!(r.len(), 10, "a page of compact rows: {r:?}");
+    assert_eq!(r[0], r#"traffic "VE3KPW-9 > VA7FER-9" "\"On my way\"" "2 min" sel"#);
+    assert!(r[1].starts_with(r#"traffic "VA3RTX" "position · "#) && r[1].contains(" km "), "with the distance: {r:?}");
+    assert_eq!(r[2], r#"traffic "VE3KPW-9 > VA7FER-9" "ack 12" "4 min""#);
+    assert!(r[3].starts_with(r#"traffic "VE3RSB-1" "telemetry""#), "{r:?}");
+    assert_eq!(r[4], r#"traffic "VE3OBW" "weather · x3" "9 min""#);
+    assert!(r.iter().any(|l| l.starts_with(r#"traffic "VA3ZZB-7 > VE3JLH" "\"QSY 446.100\"""#)), "to another station: {r:?}");
+    a.press(Key::Down, 100);
+    let r = rows(&a);
+    assert!(r[1].ends_with(" sel"), "{r:?}");
+    // further down: a third party's sender and an object's name
+    for _ in 0..7 {
+        a.press(Key::Down, 100);
+    }
+    let r = rows(&a);
+    assert!(r.iter().any(|l| l.starts_with(r#"traffic "VE2GPA-10" "3rd party VE3ABC-9""#)), "{r:?}");
+    assert!(r.iter().any(|l| l.starts_with(r#"traffic "VE3RSB-1" "object CLUBNET""#)), "{r:?}");
+    for _ in 0..8 {
+        a.press(Key::Up, 100);
+    }
+    // OK on the newest: VE3KPW-9's station page; BACK twice: Traffic again
+    a.press(Key::Menu, 100);
+    assert!(matches!(a.app.screen(), Screen::Aprs(s) if s.station && s.cur.sel == 0), "{}", a.app.screen().name());
+    a.press(Key::Exit, 100);
+    a.press(Key::Exit, 100);
+    assert!(matches!(a.app.screen(), Screen::AprsTraffic(_)), "back to Traffic, not {}", a.app.screen().name());
+}
+
+/// APRS-59.9, APRS-3.1 (ferrite#316): a packet coming in leaves what is being read where it is: Traffic's
+/// selection stays on its packet (not its place in the list), and a station's page opened from it stays on that
+/// station though the new packet's station goes to the top of the heard list; so does the heard list's selection.
+#[test]
+fn traffic_and_heard_follow_the_packet_picked() {
+    let mut a = A::new();
+    a.app.set_aprs_mode(true);
+    a.tick();
+    a.c_active();
+    a.press(Key::Menu, 100);
+    a.press(Key::Digit(8), 100);
+    a.press(Key::Down, 100);
+    a.press(Key::Down, 100);
+    let picked = |a: &A| match a.app.screen() {
+        Screen::AprsTraffic(t) => a.s.traffic().unwrap().get(t.cur.sel).map(|r| (r.src, r.kind)),
+        _ => None,
+    };
+    let before = picked(&a).unwrap();
+    let n = a.s.traffic().unwrap().len();
+    // a station heard: a new packet at the top of Traffic, and its station at the top of the heard list
+    let mut now = 10;
+    while a.s.traffic().unwrap().len() == n {
+        a.s.aprs_tick(now, true, true);
+        now += 1;
+    }
+    a.fb();
+    assert_eq!(picked(&a), Some(before), "Traffic: still the packet picked");
+    assert!(matches!(a.app.screen(), Screen::AprsTraffic(t) if t.cur.sel == 3), "one place down");
+    // OK: its station's page; another station heard: still the same station
+    a.press(Key::Menu, 100);
+    let shown = |a: &A| match a.app.screen() {
+        Screen::Aprs(s) if s.station => a.s.station(s.cur.sel).map(|s| s.call),
+        _ => None,
+    };
+    let call = shown(&a).unwrap();
+    assert_eq!(call, before.0);
+    let n = a.s.stations();
+    while a.s.stations() == n {
+        a.s.aprs_tick(now, true, true);
+        now += 1;
+    }
+    a.fb();
+    assert_eq!(shown(&a), Some(call), "the station's page: still that station");
+    // BACK: the heard list, its selection on that station too; and after one more heard
+    a.press(Key::Exit, 100);
+    let sel = |a: &A| match a.app.screen() {
+        Screen::Aprs(s) if !s.station => a.s.station(s.cur.sel).map(|s| s.call),
+        _ => None,
+    };
+    assert_eq!(sel(&a), Some(call));
+    let n = a.s.stations();
+    while a.s.stations() == n {
+        a.s.aprs_tick(now, true, true);
+        now += 1;
+    }
+    a.fb();
+    assert_eq!(sel(&a), Some(call), "the heard list: still that station");
+    // a key moves it as ever
+    a.press(Key::Down, 100);
+    assert_ne!(sel(&a), Some(call));
+}
+
+/// APRS-5.3 (ferrite#321): a Mic-E station's status shows on its Traffic row (`position · En route`) and as a
+/// Status row on its page; a station without one keeps its page's rows.
+#[test]
+fn mic_e_status_in_traffic_and_on_the_station() {
+    let mut a = A::new();
+    a.app.set_aprs_mode(true);
+    a.tick();
+    a.c_active();
+    // the sample's second new station, a car, is a Mic-E one, En route
+    let mut now = 10;
+    while !a.s.station(0).is_some_and(|s| s.mic_e != 0) {
+        a.s.aprs_tick(now, true, true);
+        now += 1;
+        assert!(now < 1000);
+    }
+    let call = a.s.station(0).unwrap().call;
+    a.press(Key::Menu, 100);
+    a.press(Key::Digit(8), 100);
+    let lines = |a: &A| {
+        let dev = Device::default();
+        let mut l = crate::term::cmd::Line::new();
+        (0..).map_while(|i| crate::uistate::line(&a.app, &a.s, &dev, &a.live, i, &mut l).then(|| String::from_utf8_lossy(l.as_bytes()).into_owned())).collect::<Vec<_>>()
+    };
+    let r = lines(&a);
+    let row = format!("traffic \"{}\" \"position · En route", String::from_utf8_lossy(call.as_bytes()));
+    assert!(r.iter().any(|l| l.starts_with(&row)), "{row}: {r:?}");
+    assert!(!r.iter().any(|l| l.contains("Off duty") || l.matches("En route").count() > 1), "{r:?}");
+    // its page: a Status row
+    a.press(Key::Menu, 100);
+    assert!(matches!(a.app.screen(), Screen::Aprs(s) if s.station), "{}", a.app.screen().name());
+    a.fb();
+    let with = a.app.drawn.table_end;
+    // the next station down (not Mic-E): one row fewer
+    a.press(Key::Down, 100);
+    assert!(matches!(a.app.screen(), Screen::Aprs(s) if s.station && a.s.station(s.cur.sel).is_some_and(|s| s.mic_e == 0)));
+    a.fb();
+    let without = a.app.drawn.table_end;
+    assert!(with > without, "a Status row: {with} vs {without}");
+}
+
+/// APRS-59.10 (ferrite#243): the APRS list (hold MENU) counts the packets dropped as malformed on its Traffic row
+/// ("3 malformed" for ">"), and Traffic's help says the last one's reason; with none, the row is as ever.
+#[test]
+fn aprs_59_10_malformed_on_the_aprs_list() {
+    let mut a = A::new();
+    a.app.set_aprs_mode(true);
+    a.tick();
+    a.c_active();
+    a.press(Key::Menu, 100);
+    let lines = |a: &A| {
+        let dev = Device::default();
+        let mut l = crate::term::cmd::Line::new();
+        (0..).map_while(|i| crate::uistate::line(&a.app, &a.s, &dev, &a.live, i, &mut l).then(|| String::from_utf8_lossy(l.as_bytes()).into_owned())).collect::<Vec<_>>()
+    };
+    assert!(lines(&a).iter().any(|l| l == r#"row 8 "Traffic" ">""#), "{:?}", lines(&a));
+    a.s.malformed.set((3, "bad Mic-E"));
+    a.fb();
+    let r = lines(&a);
+    assert!(r.iter().any(|l| l == r#"row 8 "Traffic" "3 malformed""#), "{r:?}");
+    // on Traffic: the help says the last one's reason
+    while !lines(&a).iter().any(|l| l.starts_with(r#"row 8 "Traffic""#) && l.ends_with(" sel")) {
+        a.press(Key::Up, 100);
+    }
+    a.fb();
+    let r = lines(&a);
+    assert!(r.iter().any(|l| l.starts_with("help ") && l.ends_with(r#""3 malformed since power-on, the last: bad Mic-E""#)), "{r:?}");
+    // the longest it can be fits the help box's two lines
+    a.s.malformed.set((u16::MAX, "bad timestamp"));
+    a.fb();
+}
+
 /// SQL-19, SQL-19.4: the APRS squelch's counts in the card's readback.
 #[test]
 fn aprs_squelch_counts_in_the_readback() {
@@ -593,22 +748,86 @@ fn aprs_squelch_counts_in_the_readback() {
     assert_eq!(line, "aprs_sq opens=3 short=1 spikes=2 settle=4");
 }
 
-/// MENU-34: hold ABC on the APRS slot opens the APRS quick page, the same page whatever holds C (beacons alone,
-/// APRS mode); it no longer says "Slot C held by" (APRS-19 still refuses the slot's own changes).
+/// MENU-34: hold ABC on the APRS slot opens the APRS quick page, the same page whatever holds C (KISS, APRS mode;
+/// beacons no longer hold it alone, APRS-29.1); it no longer says "Slot C held by" (APRS-19 still refuses the
+/// slot's own changes).
 #[test]
 fn hold_abc_on_the_aprs_slot_opens_its_quick_page() {
     use crate::screens::qgrid::Page;
     let mut a = A::new();
-    a.app.set_aprs(AprsCfg { beacon: 5, ..a.app.aprs_cfg() });
+    a.app.set.bt = true;
+    a.app.set.kiss_port = 2; // KISS holds C
     a.tick();
     a.c_active();
     a.press(Key::Slot, 800);
     assert!(matches!(a.app.screen(), Screen::QGrid(g) if g.page == Page::Aprs), "{}", a.app.screen().name());
     a.press(Key::Exit, 100);
+    a.app.set.kiss_port = 0;
     assert_eq!(a.app.screen(), Screen::Home);
     a.app.set_aprs_mode(true);
     a.tick();
     a.press(Key::Slot, 800);
     assert!(matches!(a.app.screen(), Screen::QGrid(g) if g.page == Page::Aprs), "{}", a.app.screen().name());
     assert_eq!(a.app.active(), APRS_SLOT, "the slot stays");
+}
+
+/// DEC-20.1, DEC-20.2: Pager mode's card: "Pager", the pages since power-on, the newest page's capcode, the capcode
+/// filter at the bottom, no power; the readback says `holder=pager` and `pages=`.
+#[test]
+fn aprs_card_pager() {
+    let mut a = A::new();
+    a.app.set_pager(true);
+    a.tick();
+    let k = a.app.aprs_card(&a.s).expect("Pager holds C");
+    assert_eq!((k.holder, k.right.as_bytes(), k.line.as_bytes()), (Holder::Pager, &b"No pages yet"[..], &b"Listening for pages"[..]));
+    let mut p = ferrite_core::decoders::Page { capcode: 1_234_570, baud: 512, function: 0, numeric: true, len: 7, text: [0; ferrite_core::decoders::PAGE_TEXT] };
+    p.text[..7].copy_from_slice(b"5551234");
+    a.app.pager_hit(&p, &ferrite_core::msg::LiveAll::default());
+    let k = a.app.aprs_card_as(&a.s, false).unwrap();
+    assert_eq!(k.right.as_bytes(), b"1 page");
+    assert!(k.line.as_bytes().starts_with(b"1234570 \xc2\xb7 "), "{:?}", core::str::from_utf8(k.line.as_bytes()));
+    assert_eq!((k.bottom.as_bytes(), k.power), (&b"Every capcode"[..], ""));
+    let l = a.card_line();
+    assert!(l.contains("holder=pager") && l.contains("pages=1"), "{l}");
+}
+
+/// DEC-20.1: pages hidden (DEC-4.2, DEC-4.3) count on C's pager card, so a busy tone-only area doesn't look silent:
+/// the small card's line ("Listening · 2 hidden", or after the newest page where it fits), the large card's third
+/// row ("2 hidden: empty or repeats"). Both fit at the largest count.
+#[test]
+fn dec_20_1_pager_card_counts_hidden_pages() {
+    use ferrite_ui::assets::UI_12;
+    use ferrite_ui::gfx::text4_width;
+    let mut a = A::new();
+    a.app.set_pager(true);
+    a.tick();
+    let live = ferrite_core::msg::LiveAll::default();
+    let page = |cap: u32, text: &[u8]| {
+        let mut p = ferrite_core::decoders::Page { capcode: cap, baud: 1200, function: 3, numeric: false, len: text.len() as u8, text: [0; ferrite_core::decoders::PAGE_TEXT] };
+        p.text[..text.len()].copy_from_slice(text);
+        p
+    };
+    let k = a.app.aprs_card_as(&a.s, false).unwrap();
+    assert_eq!(k.line.as_bytes(), b"Listening for pages", "nothing hidden: as before");
+    assert!(a.app.pager_hit(&page(460_292, b""), &live).is_none());
+    assert!(a.app.pager_hit(&page(460_293, b""), &live).is_none());
+    let k = a.app.aprs_card_as(&a.s, false).unwrap();
+    assert_eq!((k.right.as_bytes(), k.line.as_bytes()), (&b"No pages yet"[..], "Listening \u{b7} 2 hidden".as_bytes()));
+    let k = a.app.aprs_card_as(&a.s, true).unwrap();
+    assert_eq!((k.line.as_bytes(), k.fate.as_bytes()), (&b"Listening for pages"[..], &b"2 hidden: empty or repeats"[..]));
+    assert!(a.app.pager_hit(&page(1_234_570, b"STN 4"), &live).is_some());
+    let k = a.app.aprs_card_as(&a.s, false).unwrap();
+    assert!(k.line.as_bytes().starts_with(b"1234570 \xc2\xb7 ") && k.line.as_bytes().ends_with(b" \xc2\xb7 2 hidden"), "{:?}", core::str::from_utf8(k.line.as_bytes()));
+    // the widest: every count fits its row (UI-RULES 8), the small line dropping the count rather than clipping
+    a.app.pages_hidden = u16::MAX;
+    a.app.last_page = (2_097_151, 0);
+    a.app.now = 3_599_000;
+    let k = a.app.aprs_card_as(&a.s, true).unwrap();
+    assert!(text4_width(k.fate.as_bytes(), &UI_12) <= 211, "{:?}", core::str::from_utf8(k.fate.as_bytes()));
+    let k = a.app.aprs_card_as(&a.s, false).unwrap();
+    assert!(text4_width(k.line.as_bytes(), &UI_12) <= crate::aprs_card::PAGER_LINE_W);
+    a.app.pages_boot = 0;
+    let k = a.app.aprs_card_as(&a.s, false).unwrap();
+    assert_eq!(k.line.as_bytes(), "Listening \u{b7} 65535 hidden".as_bytes());
+    assert!(text4_width(k.line.as_bytes(), &UI_12) <= crate::aprs_card::PAGER_LINE_W);
 }

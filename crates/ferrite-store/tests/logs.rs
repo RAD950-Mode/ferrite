@@ -38,8 +38,10 @@ impl Data for Tasks {
             comment: Buf::new(),
             msg: Buf::new(),
             msg_min: None,
+            msg_to: Default::default(),
             fx25: None,
             device: None,
+            mic_e: 0,
         })
     }
 }
@@ -169,6 +171,22 @@ fn rejected_message_kept() {
     assert_eq!(s.message(0).unwrap().state, MsgState::Rejected);
 }
 
+/// APRS-6.5: a message to us keeps the address it was sent to across a power cycle (outside the record's CRC); one
+/// stored without it (as before APRS-6.5) reads it as unknown, and ours never has one.
+#[test]
+fn message_keeps_the_address_it_was_sent_to() {
+    let s = mount(SimFlash::new());
+    s.message_to_us(b"VE7GPL-7", b"old style", b"1", b"");
+    s.message_to_us(b"VE7GPL-7", b"plain call", b"2", b"VA7IF");
+    s.request(Op::Draft(Draft { to: Buf::from(b"VE7GPL"), text: Buf::from(b"ours") }));
+    assert!(s.request(Op::Send));
+    let s = cycle(s);
+    let to = |i| s.message(i).unwrap().to;
+    assert_eq!((s.message(0).unwrap().text.as_bytes(), to(0).as_bytes()), (&b"ours"[..], &b""[..]));
+    assert_eq!((s.message(1).unwrap().text.as_bytes(), to(1).as_bytes()), (&b"plain call"[..], &b"VA7IF"[..]));
+    assert_eq!((s.message(2).unwrap().text.as_bytes(), to(2).as_bytes()), (&b"old style"[..], &b""[..]));
+}
+
 /// APRS-32: after a power cycle the APRS task's RAM table is empty, so a sender's retry of a message already
 /// stored is found in the store (by sender, number and text) and not stored or rung again; the APRS task still
 /// acks it. Another number, other text, and a message without a number are new.
@@ -188,7 +206,7 @@ fn retry_after_power_cycle_stored_once() {
     let hear = |s: &Store, a: &AprsLive, info: &[u8], now: u32| -> bool {
         let rx = a.receive(&frame(info), now, me, &cfg);
         match rx.inbound {
-            Some((from, text)) if !s.message_heard(from.as_bytes(), rx.inbound_id.as_bytes(), text.as_bytes()) => s.message_to_us(from.as_bytes(), text.as_bytes(), rx.inbound_id.as_bytes()),
+            Some((from, text)) if !s.message_heard(from.as_bytes(), rx.inbound_id.as_bytes(), text.as_bytes()) => s.message_to_us(from.as_bytes(), text.as_bytes(), rx.inbound_id.as_bytes(), rx.inbound_to.as_bytes()),
             _ => false,
         }
     };
@@ -299,7 +317,7 @@ fn aprs_settings_wait_two_seconds_and_quick_messages_are_kept() {
     comment.copy_from_slice(b"Ferrite on the trail, QRV 146.52 simplex");
     let mut custom = [0u8; ferrite_app::aprs::CUSTOM_LEN];
     custom[..7].copy_from_slice(b"WIDE2-2");
-    let cfg = AprsCfg { f5k: 28_878, beacon: 3, power: 1, path: ferrite_app::aprs::PATH_CUSTOM, digi: 0x23, after_voice: true, custom, ssid: 9, fx25: 32, sound: 3, symbol: 4, txdelay: 45, tx_level: 2, comment, ambiguity: 3, mic_e: 5, telemetry: true, text_every: 3, reply: 0x11, reply_to: *b"VE7ABC-9\0", reply_text: { let mut t = [0u8; ferrite_app::aprs::REPLY_TEXT_LEN]; t[..4].copy_from_slice(b"Away"); t } };
+    let cfg = AprsCfg { f5k: 28_878, beacon: 3, power: 1, path: ferrite_app::aprs::PATH_CUSTOM, digi: 0x23, after_voice: true, custom, ssid: 9, fx25: 32, sound: 3, symbol: 4, txdelay: 45, tx_level: 2, comment, ambiguity: 3, mic_e: 5, telemetry: true, text_every: 3, reply: 0x11, reply_to: *b"VE7ABC-9\0", reply_text: { let mut t = [0u8; ferrite_app::aprs::REPLY_TEXT_LEN]; t[..4].copy_from_slice(b"Away"); t }, retries: 2 };
     s.autosave(1000, &a);
     assert!(s.request(Op::AprsCfg(cfg)));
     assert!(s.aprs_cfg() == cfg);
@@ -536,7 +554,7 @@ fn reading_a_message_reads_its_log_entry() {
     let s = mount(SimFlash::new());
     let entry = |name: &[u8], text: &[u8]| Event { src: Src::Aprs, ago_s: 0, freq: 14_439_000, slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(name), text: Buf::from(text) };
     s.log(&entry(b"VE7TES-7", b"other"));
-    s.message_to_us(b"VE7TES-7", b"hello", b"1");
+    s.message_to_us(b"VE7TES-7", b"hello", b"1", b"");
     s.log(&entry(b"VE7TES-7", b"hello"));
     assert!(s.request(Op::MessageRead(0)));
     assert_eq!(s.message(0).map(|m| m.state), Some(MsgState::Read));
@@ -553,7 +571,7 @@ fn messages_read_all_and_delete_all() {
     let s = mount(SimFlash::new());
     let entry = |name: &[u8], text: &[u8]| Event { src: Src::Aprs, ago_s: 0, freq: 14_439_000, slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(name), text: Buf::from(text) };
     for (n, t) in [(&b"VE7GPL-7"[..], &b"one"[..]), (b"VA7IF-7", b"two")] {
-        s.message_to_us(n, t, b"1");
+        s.message_to_us(n, t, b"1", b"");
         s.log(&entry(n, t));
     }
     s.message_in(false, b"VE7GPL-7", b"sent", 0);
@@ -615,8 +633,10 @@ fn st(call: &[u8], comment: &[u8], times: u16) -> Station {
         comment: Buf::from(comment),
         msg: Buf::new(),
         msg_min: None,
+        msg_to: Default::default(),
         fx25: Some(4),
         device: Some(31),
+        mic_e: 8,
     }
 }
 
@@ -810,4 +830,110 @@ fn delete_one_message() {
     assert!(s.request(Op::DeleteMessage(0)));
     assert_eq!(s.messages(), n - 1);
     assert_eq!(s.message(0).unwrap().text.as_bytes(), b"n518");
+}
+
+/// A Discord report on 0.9.7 (three radios on one base call, Ferrite VA7FER-2): frames through the firmware APRS
+/// task's path (the APRS task, the heard row, the inbox and the event log), then the station screen as it is shown.
+/// APRS-28, APRS-28.1 (ferrite#184): the Message line is the newest message the station was heard sending, to
+/// anyone, with its addressee: "6" to TEST after "3" to us showed "3" (the newest to us), and a station that sent
+/// only to others showed none. APRS-3: a message to another SSID of ours (APRS-6.3: not ours) is still heard.
+/// INBOX-6: the event log takes messages to us and to everyone only, so a message to TEST and a position beacon are
+/// in the heard list but not the log.
+#[test]
+fn heard_shows_every_message_the_log_only_ours() {
+    use ferrite_app::aprs_live::uaprs::ax25::{Address, Frame};
+    use ferrite_app::aprs_live::FRAME_MAX;
+    use ferrite_app::radio_data::RadioData;
+    let me = b"VA7FER-2";
+    let d = RadioData::new();
+    d.set_callsign(me);
+    let s = FlashStore::mount(SimFlash::new(), d);
+    let cfg = AprsCfg::DEFAULT;
+    // firmware/src/tasks/aprs.rs, Aprs::poll: a frame heard
+    let hear = |from: &[u8], info: &[u8], now: u32| {
+        let mut b = [0u8; FRAME_MAX];
+        let n = Frame::new(Address::from_text(from).unwrap(), Address::from_text(b"APDR16").unwrap(), &[], info).unwrap().write(&mut b).unwrap();
+        let rx = s.extra.aprs.receive(&b[..n], now, me, &cfg);
+        if let Some(st) = Data::station(&s, 0).filter(|_| rx.row) {
+            s.heard_row(&st);
+        }
+        if let Some((from, text)) = rx.inbound.filter(|(f, t)| !s.message_heard(f.as_bytes(), rx.inbound_id.as_bytes(), t.as_bytes())) {
+            s.message_to_us(from.as_bytes(), text.as_bytes(), rx.inbound_id.as_bytes(), rx.inbound_to.as_bytes());
+            s.log(&Event { src: Src::Aprs, ago_s: 0, freq: Default::default(), slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(from.as_bytes()), text: Buf::from(text.as_bytes()) });
+        }
+        if let Some((from, to, text)) = rx.notice {
+            let mut t = Buf::<64>::from(b"To ");
+            t.push(to.as_bytes());
+            t.push(b": ");
+            t.push(text.as_bytes());
+            s.log(&Event { src: Src::Aprs, ago_s: 0, freq: Default::default(), slot: 2, unread: true, id: 0, x: 0, y: 0, pos: None, name: Buf::from(from.as_bytes()), text: t });
+        }
+    };
+    // the station screen's Message line (APRS-28): its station, with the clock at minute 600
+    let line = |call: &[u8]| {
+        let i = (0..Data::stations(&s)).find(|&i| Data::station(&s, i).unwrap().call.as_bytes() == call).expect("in the heard list (APRS-3)");
+        let mut st = Data::station(&s, i).unwrap();
+        ferrite_app::screens::aprs::last_message(&mut st, &s, Some(600));
+        (st.msg_to.as_bytes().to_vec(), st.msg.as_bytes().to_vec(), st.msg_min)
+    };
+    let log = || (0..s.events()).map(|i| s.event(i).unwrap().text.as_bytes().to_vec()).collect::<Vec<_>>();
+    hear(b"VA7FER-1", b":VA7FER   :3{1", 100);
+    assert_eq!(line(b"VA7FER-1"), (b"VA7FER".to_vec(), b"3".to_vec(), Some(600)), "to us, plain call (APRS-6.3)");
+    hear(b"VA7FER-1", b":TEST     :6{2", 160);
+    assert_eq!(line(b"VA7FER-1"), (b"TEST".to_vec(), b"6".to_vec(), Some(600)), "symptom A: the newest heard, not the newest to us");
+    hear(b"VA7FER-4", b":TEST     :6", 220);
+    assert_eq!(line(b"VA7FER-4"), (b"TEST".to_vec(), b"6".to_vec(), Some(600)), "symptom A: sent only to others");
+    hear(b"VA7FER-1", b":VA7FER-5 :to five{3", 280);
+    assert_eq!(line(b"VA7FER-1"), (b"VA7FER-5".to_vec(), b"to five".to_vec(), Some(600)), "symptom B1: another SSID of ours, heard");
+    assert_eq!(s.messages(), 1, "APRS-6.3: only the one to us in the inbox");
+    hear(b"VA7FER-3", b"!4903.50N/07201.75W-Home", 340);
+    assert!(line(b"VA7FER-3").1.is_empty(), "a position beacon: heard, no message");
+    assert_eq!(log(), [b"3".to_vec()], "INBOX-6: only the message to us in the event log (B2, B3: by design)");
+    hear(b"VA7FER-4", b":CQ       :net", 400);
+    assert_eq!(line(b"VA7FER-4"), (b"CQ".to_vec(), b"net".to_vec(), Some(600)));
+    assert_eq!(log()[0], b"To CQ: net".to_vec(), "APRS-6.4: to everyone is logged");
+    // 57 minutes on: the clock time it came
+    s.extra.aprs.receive(&[], 3_700, me, &cfg);
+    assert_eq!(line(b"VA7FER-1").2, Some(600 - (3_700 - 280) / 60));
+}
+
+/// APRS-13.8: our message numbers go on across a power cycle from the newest stored with one of ours (kept in
+/// the message's own record, no write more), instead of starting again at 1, which a station that had our last
+/// power-on's message 1 would take as a copy and drop (ferrite#315). Wrapping after 99 to 1 as before.
+#[test]
+fn aprs_13_8_message_numbers_go_on_after_power_cycle() {
+    use ferrite_app::aprs_live::uaprs::ax25::Frame;
+    use ferrite_app::aprs_live::{Sending, FRAME_MAX};
+    use ferrite_app::radio_data::RadioData;
+    type S = FlashStore<SimFlash, RadioData>;
+    // What the firmware does at power-on (the UI task, after mounting the store).
+    let boot = |f: SimFlash| -> S {
+        let s = FlashStore::mount(f, RadioData::default());
+        if let Some(n) = s.last_sent_id() {
+            s.extra.aprs.after_id(n);
+        }
+        s
+    };
+    // Ours saved, then taken by the APRS task (as compose's Send and auto reply do): the frame's information field.
+    let send = |s: &S, text: &[u8], now: u32| -> std::vec::Vec<u8> {
+        assert!(s.message_in(false, b"VE3KPW-9", text, 0));
+        assert!(s.extra.aprs.send(b"VE3KPW-9", text));
+        let mut out = [0u8; FRAME_MAX];
+        let t = s.extra.aprs.tick(now, Sending::All, true, b"VA7FER-9", None, &AprsCfg::DEFAULT, &mut out);
+        s.extra.aprs.unqueue(b"VE3KPW-9", text);
+        Frame::parse(&out[..t.len]).unwrap().info.to_vec()
+    };
+    let s = boot(SimFlash::new());
+    assert_eq!(s.last_sent_id(), None);
+    assert_eq!(send(&s, b"one", 10), b":VE3KPW-9 :one{1");
+    assert_eq!(send(&s, b"two", 20), b":VE3KPW-9 :two{2");
+    s.message_in(true, b"VE3KPW-9", b"a message to us", 0); // newer, but not ours
+    let s = boot(s.into_parts().0);
+    assert_eq!(s.last_sent_id(), Some(2));
+    assert_eq!(send(&s, b"three", 10), b":VE3KPW-9 :three{3", "not 1 again");
+    // Near the top: 99 wraps to 1.
+    s.extra.aprs.after_id(98);
+    assert_eq!(send(&s, b"ninety-nine", 20), b":VE3KPW-9 :ninety-nine{99");
+    let s = boot(s.into_parts().0);
+    assert_eq!(send(&s, b"wrapped", 10), b":VE3KPW-9 :wrapped{1");
 }

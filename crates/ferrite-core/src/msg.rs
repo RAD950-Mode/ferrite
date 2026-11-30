@@ -47,6 +47,10 @@ pub enum RadioCmd {
     AprsSlot(u8),
     /// Start or stop scanning in a slot.
     Scan { slot: u8, on: bool },
+    /// SCAN-27 (ferrite#83): a range preset for the slot's next scan, a part at a time (a command is 8 bytes):
+    /// `what` [`RANGE_LO`] (first: the range armed, its skips cleared), [`RANGE_HI`], [`RANGE_STEP`], then each
+    /// [`RANGE_SKIP`]. The next `Scan { on: true }` scans it instead of the band; a band scan after that is a band's.
+    ScanRangeSet { slot: u8, what: u8, f: Freq10 },
     /// Channel scans also listen on each channel's transmit frequency when it has a shift or split (SCAN-22,
     /// 0 1 6 3; sent at start-up and when it changes).
     ScanTx(bool),
@@ -102,6 +106,10 @@ pub enum RadioCmd {
     /// The answer to [`LiveAll::want`]: the receive frequency of the channel at the slot's position `pos` (0: not a
     /// stop: a Skip-flagged or HF channel, or none there now).
     ScanEntry { slot: u8, pos: u16, rx: Freq10 },
+    /// SCAN-28: how the channel at `pos` receives, just before its [`RadioCmd::ScanEntry`] (a stop only): `mode`
+    /// as [`Param::Mode`] with bit 7 its bandwidth (narrow), `rx_tone` as [`Param::RxTone`]. The scan tunes each
+    /// stop with them and puts the slot's own back when it ends.
+    ScanEntryLook { slot: u8, pos: u16, mode: u8, rx_tone: u16 },
     /// Its transmit frequency when it has a shift or split, after its [`RadioCmd::ScanEntry`] (SCAN-22, only while
     /// 0 1 6 3 is on).
     ScanEntryTx { slot: u8, pos: u16, tx: Freq10 },
@@ -143,6 +151,8 @@ pub enum RadioCmd {
     /// SAME weather alerts on or off (0 4 5 1 and the region, WX-3): the BK4829's SAME receiver runs on the chip of
     /// any slot tuned to a weather channel (DEC-19).
     Same(bool),
+    /// POCSAG on slot C through its chip's own FSK modem at this speed, 1200 or 2400 (0: off; DEC-20, DEC-23).
+    Pager(u16),
     /// DEC-6: the BK4829's DTMF detector on (0 4 3).
     DtmfRx(bool),
     /// HF mode: enter on a frequency and mode (as [`Param::Mode`]), retune, or leave (HF-3, HF-4). Entering
@@ -168,8 +178,6 @@ pub enum RadioCmd {
     RtcwRx { dial: Freq10, rx_corr_hz: i16, bw_on: u8 },
     /// RTCW semi-break-in TX hold: latch BK4829 on `freq` at `power` (`on = true`) or release back to SI4732 RX (`on = false`).
     RtcwTx { freq: Freq10, power: u8, on: bool },
-    /// VHF ACARS receive mode: tune BK4829 chip 0 in AM at `freq`; `flags` bit 0 = on, bit 1 = speaker monitor.
-    AcarsRx { freq: Freq10, flags: u8 },
     /// A short tone from the BK4829's tone generator to the speaker (SND-11), e.g. a key refused at a limit
     /// (TEXT-5).
     Beep { hz: u16, ms: u16 },
@@ -208,6 +216,10 @@ pub enum RadioCmd {
     /// Satellite mode: the uplink's CTCSS tone in 0.1 Hz (the arming tone while it plays, SAT-10), half duplex
     /// (the downlink muted while keyed, SAT-11), and the uplink's power for the next key-up (TX-9 levels, SAT-22).
     SatTone { tone: u16, hd: bool, power: u8 },
+    /// ACARS (ACARS-11): the VHF chip receives this frequency in AM for the decoder while the ACARS screen is open,
+    /// the other chip asleep; watch, scans and the other decoders paused. Again with another frequency retunes; 0
+    /// leaves, and everything resumes.
+    AcarsRx(Freq10),
 }
 
 /// [`RadioCmd::SatRx`]: satellite mode on with nothing tuned (no pass open yet).
@@ -300,9 +312,6 @@ pub struct SameDecoded {
 pub enum DspCmd {
     /// What the APRS task wants in the decoder slot (AFSK or off).
     Decoder(DecoderKind),
-    /// The pager decoder wanted (POCSAG on and a slot on its frequency) or not. The slot runs one decoder:
-    /// APRS's AFSK first, the pager decoder when APRS doesn't want it (DEC-18).
-    Pager(bool),
     /// LINK-13.4: receive audio wanted for the PC (the cable's session listens): the capture runs for it too, and
     /// the DSP task sends its blocks. The `AUDIO` request's mode: 0 off, 1 the 12 kHz µ-law stream, 2 or 3 the bench's
     /// raw stream (LINK-13.9, [`crate::rawaudio`]).
@@ -325,6 +334,13 @@ pub enum DspCmd {
     /// `RAD950-60` sub-slot boundary (`:10, :20, :30, :40`): reset per-10 s sample counter inside `Receiver60`
     /// while preserving the accumulated 5-sub-burst folded spectrogram.
     Rad950Subslot,
+    /// SSTV-1: the SSTV screen is open: the decoder slot is SSTV's, the capture runs (the other decoders wait).
+    Sstv(bool),
+    /// SSTV-2.5: start a mode by hand (its VIS code), or stop the picture being received (0).
+    SstvForce(u8),
+    /// ACARS-11: the ACARS screen is open and the Radio task tuned for it: the decoder slot is the ACARS
+    /// receiver's, the capture runs (the other decoders wait).
+    Acars(bool),
 }
 
 /// PWR-26.9: how long the AFSK capture runs on after the APRS slot's squelch closes (the frame's last flags).
@@ -337,12 +353,12 @@ pub const AFTER_TX_MS: u32 = 5000;
 pub enum DecoderKind {
     Off,
     Afsk,
-    Pocsag,
     Dsc,
     Rad950,
     Rad950_60,
     Wwv,
     Cw,
+    Sstv,
     Acars,
 }
 
@@ -406,10 +422,17 @@ pub const SLOTS: usize = 3;
 pub struct SlotLive {
     /// What the receiver is on (while scanning, the current step).
     pub freq: Freq10,
-    /// dBm.
+    /// dBm, as read, whether the squelch is open or not (a closed slot's meter shows it dimmed).
     pub rssi: i16,
     /// A carrier above the squelch (the BK4829's RSSI and noise squelch), whatever tone it carries.
     pub squelch_open: bool,
+    /// SQL-13.1: a carrier, as the squelch decided it: not level 0's always-open nor monitor. Busy lockout, the green
+    /// LED, receive activity and DTMF go by this; the audio by `squelch_open`.
+    pub carrier: bool,
+    /// SQL-12.1: the RSSI as read (dBm): the squelch screen's floor and meter show the signal under the threshold.
+    /// The same as `rssi` now that `rssi` isn't held down while closed; a slot deferring to the APRS slot (APRS-21.2)
+    /// shows the APRS slot's in `rssi` and keeps its own here.
+    pub rssi_raw: i16,
     pub scanning: bool,
     /// The scan is stopped on a hit (held there until it resumes), not just passing a busy step.
     pub held: bool,
@@ -462,10 +485,14 @@ pub struct TxLive {
     pub keyed: bool,
     /// Which slot (3 = HF mode).
     pub slot: u8,
-    /// Mic level, % of full deviation, from the TX chip's audio amplitude (TX-12).
+    /// Mic level, % of full scale, from the keyed chip's voice amplitude (REG_64, TX-12): the mic in use, either one.
     pub mic: u8,
     /// The Radio task refused the last key-up (its own checks: calibration, read-back, battery).
     pub refused: Option<crate::txplan::Refusal>,
+    /// TX-50: refusals since power-on (wrapping), one more with each `refused` set: the UI takes a refusal only if
+    /// this moved on since its own key-up, so an earlier one still in this status can't end a key-up the Radio task
+    /// is carrying out (it left the transmitter keyed with no unkey to come, a review of Nov 20, 2026).
+    pub refusals: u8,
     /// Counts each dialled sequence sent to the end ([`RadioCmd::DtmfSend`]): the UI unkeys when it moves.
     pub dtmf_sent: u8,
     /// VOX hears speech (the tail included): the UI keys the active slot while it is set (VOX-13).
@@ -474,7 +501,17 @@ pub struct TxLive {
     /// 2 PTT B, 4 the side connector's), and in the high nibble those stuck at some time since boot
     /// ([`crate::stuck::latch`]): the UI shows "PTT stuck" with the names while held and 2 s after.
     pub ptt_stuck: u8,
+    /// TX-12.4, SND-12.7: the mic this key-up uses when a speaker mic is plugged in: [`MIC_SRC_NONE`] (none plugged
+    /// in), [`MIC_SRC_SPK`] or [`MIC_SRC_RADIO`] (the radio's own PTT picked its own mic).
+    pub mic_src: u8,
 }
+
+/// [`TxLive::mic_src`]: no speaker mic plugged in.
+pub const MIC_SRC_NONE: u8 = 0;
+/// [`TxLive::mic_src`]: the speaker mic's.
+pub const MIC_SRC_SPK: u8 = 1;
+/// [`TxLive::mic_src`]: a speaker mic is plugged in, the radio's own mic is in use.
+pub const MIC_SRC_RADIO: u8 = 2;
 
 /// The terminal's debug commands (TERM-21 to TERM-24): what the firmware is asked. Memory is read where the
 /// terminal runs; BK4829 and SI4732 requests go to the Radio task, which owns the chips. Not queued with
@@ -577,6 +614,11 @@ pub enum DebugReq {
     /// burst. Answered with [`DebugAns::Pin`].
     Pin { which: u8, mode: PinMode },
     #[cfg(feature = "bench")]
+    /// TERM-54 (a bench test): DAC1's triangle-wave tone (the key beeps' generator) at `hz` and `level` (1-11), or
+    /// off (`hz` 0), played now with no key-up and no path step, so it lands wherever the pins route DAC1 then
+    /// (TERM-46). Answered with [`DebugAns::Dac`].
+    Dac { hz: u16, level: u8 },
+    #[cfg(feature = "bench")]
     /// TERM-44 (decision 315, a bench test): the receive level meter on (zeroed), off, or only asked (`None`).
     /// Answered with [`DebugAns::Meter`].
     Meter(Option<bool>),
@@ -606,6 +648,10 @@ pub enum LcdSet {
     Keys(Option<u8>),
     /// Time one whole-screen fill (153,600 bytes) on the panel bus, then redraw; the answer carries it.
     Bus,
+    /// The screen light's PWM frequency in Hz (2000 to 60000), or DISP-23.1's (None).
+    Hz(Option<u16>),
+    /// The screen light's dither depth in tenths of a percent (0 to 50), or DISP-23.1's (None).
+    Dither(Option<u16>),
 }
 
 /// TERM-40: the display's bench state.
@@ -620,6 +666,15 @@ pub struct LcdBench {
     pub keys: Option<u8>,
     /// The last `lcd bus` (none yet: `None`): the whole-screen fill's microseconds and the MCU clock in MHz.
     pub bus: Option<(u32, u16)>,
+    /// The screen light's PWM frequency and dither over DISP-23.1's ([`crate::screenpwm`]), or theirs (None).
+    pub hz: Option<u16>,
+    pub dither: Option<u16>,
+    /// The dither runs now (the UI task fills it in: not while the light is dark or full on), as the firmware's flag
+    /// says and as the registers say (DMA2 clocked, channel 1 on, TMR8's OVFDEN), and the light's duty in
+    /// thousandths (0 dark): DISP-23.1.
+    pub dithering: bool,
+    pub dither_hw: bool,
+    pub light: u16,
 }
 
 #[cfg(feature = "bench")]
@@ -636,6 +691,8 @@ impl LcdBench {
             LcdSet::Bl(p) => self.bl = p.map(|p| p.min(100)),
             LcdSet::Keys(p) => self.keys = p.map(|p| p.min(100)),
             LcdSet::Bus => {} // the UI task fills in `bus`
+            LcdSet::Hz(h) => self.hz = h.map(|h| h.clamp(crate::screenpwm::HZ_MIN as u16, crate::screenpwm::HZ_MAX as u16)),
+            LcdSet::Dither(d) => self.dither = d.map(|d| d.min(crate::screenpwm::DITHER_MAX)),
         }
         self
     }
@@ -644,6 +701,14 @@ impl LcdBench {
 /// TERM-40: the panel rows partial mode keeps (the mock-up's band, rows 80-239 of 320).
 #[cfg(feature = "bench")]
 pub const LCD_PARTIAL: (u16, u16) = (80, 239);
+
+/// [`RadioCmd::ScanRangeSet`]'s parts.
+pub const RANGE_LO: u8 = 0;
+pub const RANGE_HI: u8 = 1;
+pub const RANGE_STEP: u8 = 2;
+pub const RANGE_SKIP: u8 = 3;
+/// A range preset's skipped frequencies, at most (SCAN-10).
+pub const RANGE_SKIPS: usize = 48;
 
 /// The longest GGA sentence [`DebugAns::Gga`] carries: NMEA's 82 characters less CR LF.
 pub const GGA_MAX: usize = 80;
@@ -742,6 +807,9 @@ pub enum DebugAns {
     #[cfg(feature = "bench")]
     /// TERM-46: the pin and its level read back.
     Pin { which: u8, mode: PinMode, high: bool },
+    #[cfg(feature = "bench")]
+    /// TERM-54: the tone DAC1 plays now, its actual frequency (0: off) and level.
+    Dac { hz: u16, level: u8 },
     #[cfg(feature = "bench")]
     /// TERM-44: the receive level meter's state and its bins.
     Meter(crate::rxmeter::Report),
@@ -870,8 +938,9 @@ pub enum ModeLive {
     Rad950 { rx_ready: bool, tx_active: bool, rssi: i16, loading: u8 },
     /// RTCW (Radtel CW) mode: SI4732 RX readiness, semi-break-in TX hold, signal level (dBm), and SSB patch load (255 = ready).
     Rtcw { rx_ready: bool, tx_active: bool, rssi: i16, loading: u8 },
-    /// VHF ACARS receive mode: current frequency, BK4829 signal level (dBm), and speaker monitor state.
-    Acars { freq: Freq10, rssi: i16, monitor: bool },
+    /// ACARS (ACARS-11): the frequency the VHF chip listens on (0: none can: no VHF chip, or keyed), its level (dBm)
+    /// and squelch.
+    Acars { freq: Freq10, rssi: i16, open: bool },
 }
 
 /// The SI4732's receive settings from the UI (BCR-32, HF-35; decision 292), packed to keep [`RadioCmd`] small.
@@ -970,6 +1039,17 @@ impl LiveAll {
             s.rssi = o.rssi;
         }
         a == *old
+    }
+
+    /// SQL-21: the slots an exclusive mode doesn't read (those not in `read`) show as not read: squelch closed, no
+    /// carrier (so no busy for TX-21 or the APRS slot's check), an empty meter (SQL-12.4), rather than frozen at what
+    /// the receive tick last saw before the mode started.
+    pub fn unread(&mut self, read: u8) {
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if read & 1 << i == 0 {
+                (s.squelch_open, s.carrier, s.rssi, s.rssi_raw) = (false, false, -121, -121);
+            }
+        }
     }
 
     /// The (slot, position) a channel scan asks for, if any ([`LiveAll::want`]).
@@ -1081,6 +1161,26 @@ pub enum CalState {
     CrcMismatch,
 }
 
+/// CAL-20.4: which check locked transmit, for the Calibration page and the refusal ([`SelfTest::cal_at`] says where
+/// in the curves for the two curve checks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CalFault {
+    #[default]
+    None,
+    /// A PA curve entry the bands reach is 0x00 or 0xFF.
+    PaCurve,
+    /// Low isn't below Mid, or Mid below High, at an entry the bands reach.
+    LevelOrder,
+    /// The TX windows blank or invalid.
+    Windows,
+    /// The factory crystal trim over ±20 ppm.
+    Trim,
+    /// A sub-tone gain over 0x7F.
+    ToneGain,
+    /// The CRC couldn't be checked: the store wasn't mounted (CAL-7 locks then too).
+    Unchecked,
+}
+
 /// What the self-test found, for About (SELF-5) and the Status page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SelfTest {
@@ -1092,6 +1192,10 @@ pub struct SelfTest {
     pub flash_id: u32,
     pub flash_mb: u8,
     pub cal: CalState,
+    /// CAL-20.4: the check that failed, and for a curve check where: the row (0 UHF, 1 VHF, 2 200 MHz, 3 HF),
+    /// the entry (0-15) and the level (0 Low, 1 Mid, 2 High).
+    pub cal_fault: CalFault,
+    pub cal_at: [u8; 3],
     /// BK4829s that answered, a bit per chip; the SI4732 answered.
     pub chips: u8,
     pub si4732: bool,
@@ -1104,6 +1208,9 @@ pub struct SelfTest {
     pub battery_trim: i8,
     /// SELF-8: the MCU's 96-bit factory unique ID, lowest word first; zeros until read.
     pub uid: [u32; 3],
+    /// LINK-19.6: what the store's mount found: 0 not known (the simulators), 1 mounted, 2 first boot (formatted),
+    /// 3 failed (nothing is saved this power-on), 4 another layout's data (UPD-16).
+    pub store: u8,
 }
 
 /// The link (chapter 29): cable, and a write session's progress.
@@ -1177,6 +1284,25 @@ pub struct GpsSky {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SQL-21: an exclusive mode reading only A leaves B and C closed, carrier-free and with empty meters, whatever
+    /// they showed before (C mid-packet: open, a carrier); A's own reading stays.
+    #[test]
+    fn unread_slots_show_as_not_read() {
+        let mut l = LiveAll::default();
+        for s in &mut l.slots {
+            (s.squelch_open, s.carrier, s.rssi, s.rssi_raw, s.freq) = (true, true, -80, -80, 14_439_000);
+        }
+        l.unread(0b001);
+        assert!(l.slots[0].squelch_open && l.slots[0].carrier && l.slots[0].rssi == -80, "the mode's slot kept");
+        for s in &l.slots[1..] {
+            assert!(!s.squelch_open && !s.carrier, "no squelch, no busy");
+            assert_eq!((s.rssi, s.rssi_raw), (-121, -121), "an empty meter (SQL-12.4)");
+            assert_eq!(s.freq, 14_439_000, "only the reading goes");
+        }
+        l.unread(0);
+        assert!(!l.slots[0].squelch_open, "HF or the satellite screen: none read");
+    }
 
     #[test]
     fn small() {

@@ -26,6 +26,12 @@ pub const ARM_MS: u32 = 2_000;
 /// SAT-8: the uplink is retuned this often while keyed (seconds): every 5 s until the bench shows the BK4829
 /// retunes cleanly while keyed, then every second.
 pub const TX_RETUNE_S: u32 = 5;
+/// SAT-8.2: the downlink is retuned only once Doppler has moved it this far from what the chip has (10 Hz units: 1
+/// kHz). Each retune needs the BK4829's receive off and on (a frequency write alone doesn't move it: black, Nov 21,
+/// 2026), a click with monitor on or a signal open (ferrite#79); at 10 Hz a step it retuned nearly every second.
+/// 1 kHz off is nothing to FM's filter; at a pass's fastest Doppler (about 150 Hz a second on 70 cm) that is a
+/// retune every 6 s or so, and before the rise much less.
+pub const DOWN_STEP: Freq10 = 100;
 /// The uplink's power names and meter bars on the keyed page, by TX-9 level (0 Low, the default, 1 Mid, 2 High:
 /// the satellite's choice, SAT-22).
 pub const POWER_NAMES: [&str; 3] = ["LOW", "MID", "HIGH"];
@@ -56,11 +62,16 @@ pub struct SatUi {
     /// What the Radio task has: downlink, uplink, tone, half duplex, power; and the UTC second of the last retune.
     pub sent: (Freq10, Freq10, u16, bool, u8),
     pub sent_s: u32,
+    /// SAT-24: the display stays lit until this UTC second (a near pass's set + [`AWAKE_S`]; 0 none, and
+    /// cleared when the satellite screen closes), so a pass that has left the list still holds it.
+    ///
+    /// [`AWAKE_S`]: crate::screens::sat::AWAKE_S
+    pub awake_until: u32,
 }
 
 impl SatUi {
     pub const fn new() -> SatUi {
-        SatUi { utc: None, by_gps: false, here: None, lead: LEAD_START, alarm_lead: 0, fired: false, toast_at: 0, cur: None, armed: 0, arm_until: 0, sent: (0, 0, 0, false, 0), sent_s: 0 }
+        SatUi { utc: None, by_gps: false, here: None, lead: LEAD_START, alarm_lead: 0, fired: false, toast_at: 0, cur: None, armed: 0, arm_until: 0, sent: (0, 0, 0, false, 0), sent_s: 0, awake_until: 0 }
     }
 }
 
@@ -168,10 +179,13 @@ impl App {
         if self.sat.fired || now + self.sat.alarm_lead as u32 * 60 < p.aos {
             return;
         }
-        self.sat.fired = true;
         if now >= p.aos {
-            return; // risen already (the alarm set late, or the clock moved): no toast
+            // Risen already (the alarm set late, or the clock read ahead): no toast, and the alarm kept armed. A GPS
+            // searching indoors can report a time ahead for a moment; marking it fired then spent the alarm, and the
+            // real lead came with nothing (Discord, Nov 26-27; black, Nov 27). It goes at the pass's end (SAT-20).
+            return;
         }
+        self.sat.fired = true;
         let d = self.sat_data();
         let name = d.sat(p.sat).map(|s| s.name).unwrap_or_default();
         let mut head = ferrite_ui::text::Buf::<20>::new();
@@ -185,6 +199,7 @@ impl App {
             t.until = self.now.wrapping_add(TOAST_MS);
         }
         self.sat.toast_at = self.now.max(1);
+        self.wake(self.now); // SAT-12: an alarm you set lights the screen (it stayed dark: black, Nov 27)
         if self.set.alert_tones {
             self.out.push(RadioCmd::Beep { hz: crate::ALERT_HZ, ms: crate::ALERT_MS });
         }
@@ -196,6 +211,7 @@ impl App {
             return false;
         }
         self.sat.toast_at = 0;
+        self.drawn.popup_gone |= self.toast.is_some_and(|t| t.center); // a centred one's box is drawn over again
         self.toast = None;
         if let Some(p) = self.sat_data().alarm() {
             self.sat.cur = Some(p);
@@ -253,6 +269,8 @@ impl App {
         let (down, up) = corrected(&t, &l, &pr);
         let was = self.sat.sent;
         self.sat.sent_s = now;
+        // SAT-8.2: only past DOWN_STEP of drift (a key, or the first tune from SAT_IDLE, always)
+        let down = if force || was.0 == ferrite_core::msg::SAT_IDLE || down.abs_diff(was.0) >= DOWN_STEP { down } else { was.0 };
         if down != was.0 || force {
             self.out.push(RadioCmd::SatRx(down));
         }
@@ -308,6 +326,7 @@ impl App {
             self.sat.arm_until = self.now;
         }
         self.radio.keyed = Some(SAT_SLOT);
+        self.radio.refusals_at_key = self.radio.refusals_seen; // TX-50
         self.radio.t0 = self.now;
         if let Some(now) = self.sat_now() {
             self.sat_retune(now, true);

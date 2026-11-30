@@ -145,7 +145,8 @@ pub fn feed(app: &mut App, store: &impl ChannelStore) {
 }
 
 /// The Radio task asks what is at a position of a slot's list ([`LiveAll::want`]): answered once per new ask with
-/// the channel's receive frequency, or 0 when it is no stop; its transmit frequency too while scan inputs are on
+/// the channel's receive frequency, or 0 when it is no stop, a stop's mode, bandwidth and receive tone first
+/// (SCAN-28); its transmit frequency too while scan inputs are on
 /// (SCAN-22). A zone priority channel is answered whatever its Skip flag (SCAN-12).
 pub fn answer(app: &mut App, live: &LiveAll, store: &impl ChannelStore) {
     if live.want == app.radio.want_seen {
@@ -155,6 +156,11 @@ pub fn answer(app: &mut App, live: &LiveAll, store: &impl ChannelStore) {
     let Some((slot, pos)) = live.wanted() else { return };
     let n = len(app, slot, store);
     let c = at(app, slot, pos, store).filter(|c| if pos < n { stop(c) } else { !c.is_hf() && crate::chan::rx_ok(c.rx) });
+    // SCAN-28: how it receives, just before its frequency (the stop is tuned as that arrives)
+    if let Some(c) = c {
+        let mode = ferrite_core::scan::Look::byte(c.cfg.mode, c.cfg.narrow);
+        app.out.push(RadioCmd::ScanEntryLook { slot, pos, mode, rx_tone: c.cfg.rx_tone });
+    }
     app.out.push(RadioCmd::ScanEntry { slot, pos, rx: c.map_or(0, |c| c.rx) });
     if let Some(c) = c.filter(|_| app.set.scan_tx) {
         let tx = c.cfg.tx_of(c.rx);
@@ -254,7 +260,13 @@ mod tests {
         answer(&mut app, &live, &store);
         answer(&mut app, &live, &store);
         let rx = if stop(&c) { c.rx } else { 0 };
-        assert_eq!(core::iter::from_fn(|| app.pop_cmd()).collect::<std::vec::Vec<_>>(), [RadioCmd::ScanEntry { slot: 1, pos: 0, rx }], "once per ask");
+        let mut want = std::vec::Vec::new();
+        if stop(&c) {
+            // SCAN-28: its look first
+            want.push(RadioCmd::ScanEntryLook { slot: 1, pos: 0, mode: ferrite_core::scan::Look::byte(c.cfg.mode, c.cfg.narrow), rx_tone: c.cfg.rx_tone });
+        }
+        want.push(RadioCmd::ScanEntry { slot: 1, pos: 0, rx });
+        assert_eq!(core::iter::from_fn(|| app.pop_cmd()).collect::<std::vec::Vec<_>>(), want, "once per ask");
         live.set_want(Some((1, 999)));
         answer(&mut app, &live, &store);
         assert_eq!(app.pop_cmd(), Some(RadioCmd::ScanEntry { slot: 1, pos: 999, rx: 0 }), "nothing there: 0");

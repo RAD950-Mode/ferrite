@@ -117,6 +117,8 @@ impl View for ScanLists {
                 return self.knob(app, if e.key == Key::Right { 1 } else { -1 } * if big { 10 } else { 1 }, store);
             }
             (Key::Menu, Short, Page::Presets) if n > 0 => s.page = Page::Edit(0),
+            // SCAN-27 (ferrite#83): SIDE2 scans the selected preset on the active slot
+            (Key::Side(2), Short, Page::Presets) if n > 0 => return super::scan::preset(app, self.cur.sel as u8, store),
             (Key::Hash, Short, Page::Presets) => {
                 if d.presets() < PRESETS_MAX && d.request(Op::NewPreset) {
                     let n = d.presets() as u16;
@@ -135,16 +137,12 @@ impl View for ScanLists {
                 let fs = if r == 1 { super::entry::FreqSet::RangeStart(i) } else { super::entry::FreqSet::RangeEnd(i) };
                 return super::entry::open_setting(app, fs);
             }
-            // C13: OK lets one back in, # clears them all (RAM only, this scan: no confirm).
+            // C13: OK lets one back in; # clears them all, asked first as the lists beside it ask (SCAN-17.1).
             (Key::Menu, Short, Page::Skips) if n > 0 => {
                 d.request(Op::Unskip(self.cur.sel));
                 s.cur = Cursor { sel: self.cur.sel.min(n.saturating_sub(2)), ..self.cur }.shown(n - 1, ROWS2, &ALL);
             }
-            (Key::Hash, Short, Page::Skips) if n > 0 => {
-                d.request(Op::ClearSkips);
-                app.show_toast(b"Skip list", b"cleared", false);
-                s.cur = Cursor::default();
-            }
+            (Key::Hash, Short, Page::Skips) if n > 0 => return super::confirm::ask(app, super::confirm::Ask::ClearSkips),
             (Key::Exit, Short, Page::Edit(_)) => s.page = Page::Presets,
             (Key::Exit, Short, _) => return app.back(),
             _ => return,
@@ -164,8 +162,10 @@ impl View for ScanLists {
                     2 => p.end = (p.end as i32 + d * khz100).clamp(p.start as i32 + khz100, mhz(1300) as i32) as Freq10,
                     3 => p.step = (p.step as i32 + d).rem_euclid(STEPS.len() as i32) as u8,
                     4 => {
-                        p.mode = (p.mode as i32 + d).rem_euclid(3) as u8; // FM, NFM, AM (CHAN-23)
-                        p.narrow = p.mode == 1; // VFO-20
+                        // FM, NFM, AM, NAM (CHAN-23)
+                        let i = crate::slot::PRESET_MODES.iter().position(|&m| m == p.mode).unwrap_or(0) as i32;
+                        p.mode = crate::slot::PRESET_MODES[(i + d).rem_euclid(crate::slot::PRESET_MODES.len() as i32) as usize];
+                        p.narrow = crate::slot::mode_narrow(p.mode); // VFO-20
                     }
                     5 => p.resume = (p.resume as i32 + d).rem_euclid(13) as u8, // SCAN-24
                     _ => return,
@@ -293,7 +293,7 @@ impl View for ScanLists {
                 app.rows_end(lcd, rows, ROWS2, ROW2_H);
                 app.list_cue(lcd, self.cur, n, ROWS2, ROW2_H, rows, &ALL);
                 if n == 0 {
-                    app.empty(lcd, b"Nothing skipped", b"* on a hit skips it for this scan");
+                    app.empty(lcd, b"Nothing skipped", b"* on a hit skips it this scan");
                 }
             }
         }
@@ -301,7 +301,7 @@ impl View for ScanLists {
 
     fn hints(self, _: &App) -> Hints {
         match self.page {
-            Page::Presets => Hints::new(&[("OK", "Edit"), ("#", "New"), ("*", "Delete")]),
+            Page::Presets => Hints::new(&[("OK", "Edit"), ("SIDE2", "Scan"), ("#", "New")]),
             Page::Edit(1 | 2) => Hints::new(&[("OK", "Type"), ("Knob", "Change"), ("BACK", "Done")]), // MENU-31
             Page::Edit(_) => Hints::new(&[(ARROWS_UD, "Move"), ("Knob", "Change"), ("BACK", "Done")]),
             Page::Skips => Hints::new(&[("OK", "Unskip"), ("#", "Clear all"), ("BACK", "Back")]),

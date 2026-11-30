@@ -107,9 +107,9 @@
 > get 0 5 1
   writes false
   = 0 5 1 Heard: a page on the radio, not a setting
-> get 0 4 2 3
+> get 0 4 2 4
   writes false
-  = 0 4 2 3 Capcode filter: None
+  = 0 4 2 4 Capcode filter: None
 > get 0 5 4
   writes false
   = 0 5 4 Frequency: 144.390
@@ -155,15 +155,15 @@
 > set 0 8 8 5 on
   writes true
   ! Dry TX changes only on the radio
-> set 0 4 2 3 1234
+> set 0 4 2 4 1234
   writes true
-  = 0 4 2 3 Capcode filter: 1234
-> set 0 4 2 3 99999999
+  = 0 4 2 4 Capcode filter: 1234
+> set 0 4 2 4 99999999
   writes true
   ! Capcode filter: a capcode up to 2097151, or None
-> set 0 4 2 3 none
+> set 0 4 2 4 none
   writes true
-  = 0 4 2 3 Capcode filter: None
+  = 0 4 2 4 Capcode filter: None
 > set 0 5 5 3 Hello there
   writes true
   = 0 5 5 3 Comment: Hello there
@@ -176,9 +176,9 @@
 > set 0 5 4 abc
   writes true
   ! Frequency: a frequency in MHz, e.g. 145.495
-> set 0 4 2 2 439.9875
+> set 0 4 2 3 439.9875
   writes true
-  = 0 4 2 2 Frequency: 439.987
+  = 0 4 2 3 Frequency: 439.987
 > set 0 5 9 2 wide1-1,wide2-1
   writes true
   = 0 5 9 2 Custom path: WIDE1-1,WIDE2-1
@@ -258,9 +258,12 @@
 > ch 12 rx 700
   writes true
   ! rx: 0.15-64 MHz (HF), 64-630 or 756-1300 MHz
-> ch 12 rx 30
+> ch 12 rx 7
   writes true
-  ! mode: an HF channel is AM, USB, LSB or CW (FM from 18 MHz)
+  ! mode: an HF channel is AM, USB, LSB or CW (FM or NFM from 18 MHz)
+> ch 12 rx 27.185
+  writes true
+  ! offset: an HF channel is simplex
 > ch 12 mode usb
   writes true
   ! mode: USB, LSB and CW are for HF channels
@@ -543,8 +546,8 @@
   writes true
   list Ui
   | screen Home "Home" title=""
-  | state frame=0 ago=16300 dark=0 locked=0 active=B keyed=- remote=0 mode=off fm=0 leave=0
-  | bar lock=0 scan=0 watch=0 inbox=0 alert=0 gps=off bt_on=0 bt=0 battery=0 low=0 cutoff=0 dry=0 lpm=0 mcu=0 switches=0 held_us=0 why=0 clock=14:32 utc=0 call=""
+  | state frame=0 ago=16400 dark=0 locked=0 active=B keyed=- remote=0 mode=off fm=0 leave=0 theme=0
+  | bar lock=0 scan=0 watch=0 inbox=0 alert=0 gps=off bt_on=0 bt=0 battery=0 low=0 cutoff=0 dry=0 lpm=0 vox=0 spk=0 mcu=0 switches=0 held_us=0 why=0 clock=14:32 utc=0 call=""
   | card A active=0 head="VFO · VHF" state="off" freq=146.52000 name="" mode="AM" tone="D023I*" shift="SPLIT" power="No TX" s="+60" meter=20 rx=0 scan=0 kind=slot
   | card B active=1 head="VFO · UHF" state="idle" freq=443.47500 name="" mode="FM" tone="" shift="" power="No TX" s="+60" meter=20 rx=0 scan=0 kind=slot
   | card C active=0 head="VFO · Airband" state="off" freq=118.95000 name="" mode="AM" tone="" shift="" power="No TX" s="+60" meter=20 rx=0 scan=0 kind=slot
@@ -581,7 +584,7 @@
   | st scr=Home act=B keyed=- remote=0 mode=off A=off/20 B=-/20 C=off/20 xb=0
 > ui frob
   writes true
-  ! ui, ui keys or ui status
+  ! ui, ui keys, ui status or ui radio
 > key
   writes true
   ! key NAME [long|down|up]: ui keys lists the names
@@ -639,7 +642,7 @@
 > dump
   writes false
   dump
-  | # Ferrite dump v1, firmware 0.9.3
+  | # Ferrite dump v1, firmware 0.9.8
   | # One command per line, as typed after : in the terminal; :load reads it back. # starts a note.
   | # Channels and zones are merged by number: lines replace what they name, nothing else is deleted.
   | # Settings, by their numbers in the radio's menu
@@ -649,7 +652,7 @@
   | set 0 1 6 1 1 min                 # Pause time
   | set 0 1 6 2 Up                    # Direction
   | set 0 1 6 3 Off                   # Scan inputs
-  | set 0 1 6 4 Start                 # Return to
+  | set 0 1 6 4 Last hit              # Return to
   | set 0 2 4 Name                    # Channel shows
   | set 0 2 5 50 km                   # Local zone
   | set 0 2 6 1 100 kHz               # Step
@@ -661,9 +664,10 @@
   | set 0 3 1 3 10.0 ms               # Sweep speed
   | set 0 3 1 4 Off                   # Trigger
   | set 0 3 1 5 Off                   # Waterfall row
-  | set 0 4 2 1 Off                   # Decode
-  | set 0 4 2 2 439.987               # Frequency
-  | set 0 4 2 3 None                  # Capcode filter
+  | set 0 4 2 2 Off                   # Decode
+  | set 0 4 2 3 439.987               # Frequency
+  | set 0 4 2 4 None                  # Capcode filter
+  | set 0 4 2 5 1200                  # Speed
   | set 0 4 3 On                      # DTMF decode
   | set 0 4 4 On                      # Popups
   | set 0 5 3 Off                     # APRS mode
@@ -682,7 +686,7 @@
   | set 0 5 7 1 Off                   # Digipeat
   | set 0 5 7 2 WIDE1-1               # Aliases
   | set 0 5 7 3 0 s                   # Wait
-  | set 0 5 8 Off                     # KISS TNC
+  | set 0 5 8 Bluetooth               # KISS port
   | set 0 5 9 1 WIDE1-1,WIDE2-1       # Path
   | set 0 5 9 2 None                  # Custom path
   | set 0 5 9 3 300 ms                # TX delay
@@ -724,7 +728,7 @@
   | set 0 8 2 1 Off                   # VOX
   | set 0 8 2 2 5                     # Level
   | set 0 8 2 3 2 s                   # Tail
-  | set 0 8 3 5                       # Mic gain
+  | set 0 8 3 8                       # Mic gain
   | set 0 8 4 Off                     # End tone
   | set 0 8 5 3 100 ms                # Speed
   | set 0 8 5 4 On                    # Sidetone
@@ -737,7 +741,7 @@
   | set 0 9 1 1 Off                   # Auto lock
   | set 0 9 2 1 Off                   # Bluetooth
   | set 0 9 2 3 Auto                  # Cable port
-  | set 0 9 5 Software                # Squelch
+  | set 0 9 5 Chip                    # Squelch
   | set 0 9 9 3 Off                   # Terminal colour
   | set 0 9 9 4 Dynamic               # MCU clock
   | # 0 9 4 Region: Not set (changes only on the radio)
@@ -900,7 +904,7 @@
 > dump
   writes false
   dump
-  | # Ferrite dump v1, firmware 0.9.3
+  | # Ferrite dump v1, firmware 0.9.8
   | # One command per line, as typed after : in the terminal; :load reads it back. # starts a note.
   | # Channels and zones are merged by number: lines replace what they name, nothing else is deleted.
   | # Settings, by their numbers in the radio's menu
@@ -910,7 +914,7 @@
   | set 0 1 6 1 1 min                 # Pause time
   | set 0 1 6 2 Up                    # Direction
   | set 0 1 6 3 Off                   # Scan inputs
-  | set 0 1 6 4 Start                 # Return to
+  | set 0 1 6 4 Last hit              # Return to
   | set 0 2 4 Name                    # Channel shows
   | set 0 2 5 50 km                   # Local zone
   | set 0 2 6 1 100 kHz               # Step
@@ -922,9 +926,10 @@
   | set 0 3 1 3 10.0 ms               # Sweep speed
   | set 0 3 1 4 Off                   # Trigger
   | set 0 3 1 5 Off                   # Waterfall row
-  | set 0 4 2 1 Off                   # Decode
-  | set 0 4 2 2 439.987               # Frequency
-  | set 0 4 2 3 None                  # Capcode filter
+  | set 0 4 2 2 Off                   # Decode
+  | set 0 4 2 3 439.987               # Frequency
+  | set 0 4 2 4 None                  # Capcode filter
+  | set 0 4 2 5 1200                  # Speed
   | set 0 4 3 On                      # DTMF decode
   | set 0 4 4 On                      # Popups
   | set 0 5 3 Off                     # APRS mode
@@ -943,7 +948,7 @@
   | set 0 5 7 1 Off                   # Digipeat
   | set 0 5 7 2 WIDE1-1               # Aliases
   | set 0 5 7 3 0 s                   # Wait
-  | set 0 5 8 Off                     # KISS TNC
+  | set 0 5 8 Bluetooth               # KISS port
   | set 0 5 9 1 WIDE1-1,WIDE2-1       # Path
   | set 0 5 9 2 None                  # Custom path
   | set 0 5 9 3 300 ms                # TX delay
@@ -985,7 +990,7 @@
   | set 0 8 2 1 Off                   # VOX
   | set 0 8 2 2 5                     # Level
   | set 0 8 2 3 2 s                   # Tail
-  | set 0 8 3 5                       # Mic gain
+  | set 0 8 3 8                       # Mic gain
   | set 0 8 4 Off                     # End tone
   | set 0 8 5 3 100 ms                # Speed
   | set 0 8 5 4 On                    # Sidetone
@@ -998,7 +1003,7 @@
   | set 0 9 1 1 Off                   # Auto lock
   | set 0 9 2 1 Off                   # Bluetooth
   | set 0 9 2 3 Auto                  # Cable port
-  | set 0 9 5 Software                # Squelch
+  | set 0 9 5 Chip                    # Squelch
   | set 0 9 9 3 Off                   # Terminal colour
   | set 0 9 9 4 Dynamic               # MCU clock
   | # 0 9 4 Region: Not set (changes only on the radio)

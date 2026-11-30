@@ -188,61 +188,37 @@ fn kiss_on_makes_c_the_aprs_slot() {
     assert!(a.app.aprs_slot(APRS_SLOT), "APRS mode still has C");
 }
 
-/// APRS-29, APRS-21.1, APRS-19, KISS-9 (decision 181): automatic beacons with APRS mode off hold C as the APRS slot
-/// (tuned to the APRS frequency, watched, locked; the lock names what holds C, nothing more) but give it no receive
-/// priority (not kept awake); manual beacons don't hold it. APRS mode and KISS give priority. The holder's
-/// precedence is APRS mode, KISS, beacons.
+/// APRS-29.1 (decision 439, ferrite#101): APRS mode is the master switch. Automatic beacons with APRS mode off
+/// hold nothing and send nothing: C stays the user's slot and nothing goes out. With APRS mode on they beacon as
+/// part of it (C held by APRS mode, with priority); APRS mode off gives C back whatever 0 5 6 1 says. KISS still
+/// holds C by itself (KISS-9: the app sends).
 #[test]
-fn beacons_alone_hold_c_without_priority() {
+fn beacons_need_aprs_mode() {
     use crate::aprs::Holder;
+    use crate::aprs_live::Sending;
     let mut a = A::new();
     let own = a.app.slot(APRS_SLOT).freq();
     a.app.set_watch(0);
     a.cmds();
-    a.app.set_aprs(AprsCfg { beacon: 1, ..a.app.aprs_cfg() }); // manual: only "Beacon now"
+    a.app.set_aprs(AprsCfg { beacon: 5, ..*a.app.aprs_cfg() }); // every 10 min
     a.tick();
-    assert_eq!(a.app.aprs_holder(), None, "manual beacons don't hold C");
-    a.app.set_aprs(AprsCfg { beacon: 5, ..a.app.aprs_cfg() }); // every 10 min
-    a.tick();
-    assert_eq!(a.app.aprs_holder(), Some(Holder::Beacon));
-    assert!(a.app.aprs_slot(APRS_SLOT) && !a.app.aprs_prio() && !a.app.aprs_on());
-    let c = a.cmds();
-    assert!(c.contains(&RadioCmd::TuneSlot { slot: 2, freq: 14_439_000 }), "tuned to APRS: {c:?}");
-    assert!(c.contains(&RadioCmd::Watch(0b100)), "an ordinary watched slot: {c:?}");
-    assert!(c.contains(&RadioCmd::Awake(0)) && c.contains(&RadioCmd::AprsSlot(0b100)), "no priority, but the APRS slot: {c:?}");
-    assert!(a.app.toast_up());
-    a.tap(Key::Slot);
-    a.tap(Key::Slot);
-    assert_eq!(a.app.active(), 2);
-    assert_eq!(a.app.greyed(Item::Mode), Some("Slot C held by beacons"));
-    a.cmds();
-    a.tap(Key::Up);
-    assert!(a.app.toast_up());
-    assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::TuneSlot { .. })), "C stays put");
-    // APRS mode on: it holds C (first in precedence) with priority; off again, beacons still hold it, no priority.
+    assert_eq!(a.app.aprs_holder(), None, "APRS mode off: timed beacons hold nothing");
+    assert!(!a.app.aprs_slot(APRS_SLOT) && !a.app.beacons_on());
+    assert_eq!(a.app.aprs_sending(), Sending::Nothing, "and nothing goes out");
+    assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::TuneSlot { slot: 2, .. })), "C stays on its own frequency");
     a.mode(true);
     assert_eq!(a.app.aprs_holder(), Some(Holder::Mode));
-    assert!(a.cmds().contains(&RadioCmd::Awake(0b100)));
-    assert_eq!(a.app.greyed(Item::Mode), Some("Slot C held by APRS mode"));
+    assert!(a.app.beacons_on());
+    assert!(a.cmds().contains(&RadioCmd::Awake(0b100)), "APRS mode: priority");
     a.mode(false);
-    assert_eq!(a.app.aprs_holder(), Some(Holder::Beacon));
-    assert!(a.cmds().contains(&RadioCmd::Awake(0)));
-    // KISS on beside the beacons: KISS holds C, with priority; off, the beacons again.
+    assert_eq!(a.app.aprs_holder(), None, "APRS mode off gives C back, beacons set or not");
+    let c = a.cmds();
+    assert!(c.contains(&RadioCmd::TuneSlot { slot: 2, freq: own }) && c.contains(&RadioCmd::AprsSlot(0)), "{c:?}");
+    // KISS still holds C by itself.
     a.app.set.bt = true;
     a.app.set.kiss_port = 2;
     a.tick();
     assert_eq!(a.app.aprs_holder(), Some(Holder::Kiss));
-    assert!(a.cmds().contains(&RadioCmd::Awake(0b100)), "KISS: priority");
-    a.app.set.kiss_port = 0;
-    a.tick();
-    assert_eq!(a.app.aprs_holder(), Some(Holder::Beacon));
-    assert!(a.cmds().contains(&RadioCmd::Awake(0)));
-    // Beacons off: C comes back.
-    a.app.set_aprs(AprsCfg { beacon: 0, ..a.app.aprs_cfg() });
-    a.tick();
-    assert_eq!(a.app.aprs_holder(), None);
-    let c = a.cmds();
-    assert!(c.contains(&RadioCmd::TuneSlot { slot: 2, freq: own }) && c.contains(&RadioCmd::AprsSlot(0)), "{c:?}");
 }
 
 /// APRS-18: with the APRS slot (C) active, PTT A opens compose from any screen without keying; in compose PTT
@@ -286,11 +262,11 @@ fn beacon_settings() {
     a.app.step_beacon(1);
     a.app.beacon_mode_text(&mut b);
     assert_eq!(b.as_bytes(), b"Manual");
-    a.app.set_aprs(AprsCfg { beacon: 5 | 0x80, ..a.app.aprs_cfg() });
+    a.app.set_aprs(AprsCfg { beacon: 5 | 0x80, ..*a.app.aprs_cfg() });
     assert_eq!(a.app.aprs_cfg().mode(), 0, "paused: off");
     a.app.beacon_mode_text(&mut b);
     assert_eq!(b.as_bytes(), b"Off");
-    a.app.set_aprs(AprsCfg { power: 2, ..a.app.aprs_cfg() });
+    a.app.set_aprs(AprsCfg { power: 2, ..*a.app.aprs_cfg() });
     a.mode(true);
     assert!(a.cmds().contains(&RadioCmd::SlotParam { slot: 2, param: Param::Power, value: 2 }));
 }
@@ -432,7 +408,7 @@ fn engine_timeline() {
 fn card_text() {
     let mut a = A::new();
     a.mode(true);
-    a.app.set_aprs(AprsCfg { beacon: 2, ..a.app.aprs_cfg() });
+    a.app.set_aprs(AprsCfg { beacon: 2, ..*a.app.aprs_cfg() });
     a.tick();
     a.s.aprs_tick(0, true, false);
     let mut b = Buf::<28>::new();
@@ -479,7 +455,7 @@ fn path_digipeater_and_after_voice_settings() {
     assert!(a.app.aprs_cfg().after_voice);
     // Kept by the APRS store's owner (written back at the next tick).
     a.tick();
-    assert!(a.s.aprs_cfg() == a.app.aprs_cfg());
+    assert!(a.s.aprs_cfg() == *a.app.aprs_cfg());
 }
 
 /// APRS-45: 0 5 9 5, FX.25 on transmit: 16 check bytes by default (decision 230), then 32, 64 and Off; # puts it
@@ -535,7 +511,7 @@ fn beacon_after_voice_on_release() {
     a.press(Key::Ptt(0), 300);
     a.press(Key::Exit, 100);
     assert!(!sent(&mut a), "after voice is off by default");
-    a.app.set_aprs(AprsCfg { after_voice: true, ..a.app.aprs_cfg() });
+    a.app.set_aprs(AprsCfg { after_voice: true, ..*a.app.aprs_cfg() });
     a.cmds();
     a.press(Key::Ptt(0), 300);
     assert!(a.cmds().contains(&RadioCmd::Transmit { slot: 0, on: true }), "a voice transmission on A");
@@ -557,21 +533,33 @@ fn aprs_flag_decodes_on_its_slot() {
     assert!(!a.app.aprs_flag_decode(), "APRS mode decodes on C instead");
 }
 
-/// APRS-28: the station screen's Message line comes from the newest stored message the station sent us.
+/// APRS-28, APRS-28.1: the station screen's Message line is the newest message the station was heard sending, to
+/// anyone, that Traffic (APRS-59) still holds, with its addressee and the clock time it came; one only stored (the
+/// inbox) or a notice doesn't count; a station with none in Traffic shows none, and none once Traffic is cleared.
 #[test]
 fn station_shows_its_last_message() {
     let a = A::new();
-    // The sample's VE3KPW-9 sent "On my way" 2 minutes ago (and was sent "Where are you?", not shown).
+    // The sample's VE3KPW-9 sent "On my way" to us 2 minutes ago (and acked ours after it).
     let mut s = a.s.station(0).unwrap();
     assert_eq!(s.call.as_bytes(), b"VE3KPW-9");
-    s.msg = Buf::new();
-    s.msg_min = None;
+    crate::screens::aprs::last_message(&mut s, &a.s, Some(10 * 60));
+    assert_eq!((s.msg.as_bytes(), s.msg_to.as_bytes(), s.msg_min), (&b"On my way"[..], &b"VA7FER-9"[..], Some(10 * 60 - 2)));
+    // a notice (APRS-6.4) isn't Traffic: one meaning only
+    a.s.add_notice(crate::data::Notice { from: Buf::from(b"VE3KPW-9"), to: Buf::from(b"CQ"), text: Buf::from(b"Net at 8"), ago_s: 30, unread: true });
     crate::screens::aprs::last_message(&mut s, &a.s, Some(10 * 60));
     assert_eq!(s.msg.as_bytes(), b"On my way");
-    assert_eq!(s.msg_min, Some(10 * 60 - 2));
-    // A station that sent us nothing keeps its dash.
+    // to another station
+    let mut s = (0..a.s.stations()).map(|i| a.s.station(i).unwrap()).find(|s| s.call.as_bytes() == b"VA3ZZB-7").unwrap();
+    crate::screens::aprs::last_message(&mut s, &a.s, None);
+    assert_eq!((s.msg.as_bytes(), s.msg_to.as_bytes(), s.msg_min), (&b"QSY 446.100"[..], &b"VE3JLH"[..], None));
+    // A station that sent nothing has none, whatever was there before.
     let mut s = a.s.station(2).unwrap();
-    s.msg = Buf::new();
+    s.msg = Buf::from(b"stale");
+    crate::screens::aprs::last_message(&mut s, &a.s, Some(600));
+    assert!(s.msg.is_empty() && s.msg_to.is_empty());
+    // the heard list cleared: Traffic with it
+    a.s.request(crate::data::Op::ClearHeard);
+    s.call = Buf::from(b"VE3KPW-9");
     crate::screens::aprs::last_message(&mut s, &a.s, Some(600));
     assert!(s.msg.is_empty());
 }
@@ -591,7 +579,7 @@ fn custom_path() {
     let mut a = A::new();
     // APRS-26: custom keeps value 3 (a radio set to it before APRSAT and ARISS were added still is); unset, it's skipped
     assert!(!a.app.aprs_cfg().path_ok(PATH_CUSTOM), "no custom path: not a choice");
-    a.app.set_aprs(crate::aprs::AprsCfg { path: 2, ..a.app.aprs_cfg() });
+    a.app.set_aprs(crate::aprs::AprsCfg { path: 2, ..*a.app.aprs_cfg() });
     change(&mut a.app, &[5, 9, 1], 1);
     assert_eq!(a.app.aprs_cfg().path, 4, "WIDE1-1,WIDE2-1 then APRSAT, Custom skipped");
     change(&mut a.app, &[5, 9, 1], 1);
@@ -672,7 +660,7 @@ fn a_message_to_you_plays_the_message_sound() {
     assert!(a.cmds().contains(&RadioCmd::Chime { sound: CHIME_DEFAULT, level: 11 }), "APRS-6.2: Max by default");
     a.app.notify(b"Pager", b"a page", false);
     assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::Chime { .. })), "only messages to you");
-    a.app.set_aprs(AprsCfg { sound: 0, ..a.app.aprs_cfg() });
+    a.app.set_aprs(AprsCfg { sound: 0, ..*a.app.aprs_cfg() });
     a.app.notify_message(b"VE7GPL", b"again");
     assert!(!a.cmds().iter().any(|c| matches!(c, RadioCmd::Chime { .. })), "Off");
     let ms = |i: usize| -> u32 {
@@ -751,7 +739,7 @@ fn beacon_now_refused_with_nothing_holding_c() {
     let mut a = A::new();
     a.app.set_callsign(b"VA7FER");
     a.mode(false);
-    a.app.set_aprs(AprsCfg { beacon: 0, ..a.app.aprs_cfg() });
+    a.app.set_aprs(AprsCfg { beacon: 0, ..*a.app.aprs_cfg() });
     crate::screens::opts::beacon_now(&mut a.app, &a.s);
     assert!(!a.s.beacon_asked(), "nothing asked for");
     assert_eq!(a.app.toast.map(|t| t.body), Some(Buf::from(&b"APRS and beacons off"[..])));
@@ -788,4 +776,185 @@ fn log_counts_follow_clear_and_read_all() {
     a.app.screen = Screen::Options(Options { of: Of::Log, row: 1, confirm: true }); // Clear the log
     a.tap(Key::Menu);
     assert_eq!(a.app.log_unread, 0);
+}
+
+/// APRS-13.6: the Messages options' last row, Message retries, shows its value; OK steps 4, off, 1, 2, 3, 4 and
+/// says so (ferrite#110).
+#[test]
+fn message_retries_row_steps_through_its_values() {
+    use crate::screens::opts::{rows, Of, Options};
+    let mut a = A::new();
+    let row = rows(Of::Messages).iter().position(|r| r.0 == "Message retries").expect("a Message retries row") as u8;
+    assert_eq!(row as usize, rows(Of::Messages).len() - 1, "last, so the other rows keep their digits");
+    assert_eq!(a.app.aprs_cfg().retries, crate::aprs::RETRIES_DEFAULT);
+    let mut seen = std::vec::Vec::new();
+    for _ in 0..5 {
+        a.app.screen = Screen::Options(Options { of: Of::Messages, row, confirm: false });
+        a.tap(Key::Menu);
+        seen.push(a.app.aprs_cfg().retries);
+    }
+    assert_eq!(seen, [0, 1, 2, 3, 4]);
+    assert_eq!(a.app.aprs_cfg().tries(), 5);
+}
+
+/// MODE-5.1, APRS-15.3 (ferrite#120, ferrite#59): C on airband in AM, then APRS mode on the single + scope
+/// layout. C goes to the Radio task as FM on the APRS frequency, the card's settings are the APRS slot's (it read
+/// AM), and with C active home's strip doesn't sweep (a sweep is all the Radio task does while it runs: no turn
+/// for C, nothing decoded; it swept around 118.950). With A active the strip sweeps and APRS waits (decision 441);
+/// # pauses the strip and APRS listens, # again sweeps. APRS mode off: C is back in AM on airband.
+#[test]
+fn aprs_from_an_am_slot_is_fm_and_the_strip_waits() {
+    use crate::screens::activity::Mode;
+    let air = ferrite_core::freq::mhz(118) + 95_000;
+    let mut a = A::new();
+    a.app.active = APRS_SLOT;
+    let s = &mut a.app.slots[APRS_SLOT as usize];
+    (s.vfo_mode, s.vfo) = (true, air);
+    s.cfg_mut().mode = 2;
+    a.app.send_slot(APRS_SLOT);
+    a.app.set_layout(1);
+    a.wait(700);
+    let c = a.cmds();
+    assert!(c.contains(&RadioCmd::SlotParam { slot: 2, param: Param::Mode, value: 2 }), "AM on airband: {c:?}");
+    assert!(c.iter().any(|c| matches!(c, RadioCmd::Sweep { centre, on: true, .. } if *centre == air)), "the strip around it: {c:?}");
+    assert_eq!(a.app.radio.mode, Mode::Strip);
+    a.mode(true);
+    a.wait(700);
+    let c = a.cmds();
+    let at = |want: RadioCmd| c.iter().rposition(|x| *x == want);
+    let tuned = at(RadioCmd::TuneSlot { slot: 2, freq: 14_439_000 }).expect("on the APRS frequency");
+    assert!(at(RadioCmd::SlotParam { slot: 2, param: Param::Mode, value: 0 }) > Some(tuned), "FM, after the retune: {c:?}");
+    assert!(!c.contains(&RadioCmd::SlotParam { slot: 2, param: Param::Mode, value: 2 }), "never AM again: {c:?}");
+    assert!(c.iter().any(|c| matches!(c, RadioCmd::Sweep { on: false, .. })), "the strip stopped: {c:?}");
+    assert!(!c.iter().any(|c| matches!(c, RadioCmd::Sweep { on: true, .. })), "and not started again: {c:?}");
+    assert!(a.app.strip_blocked() && a.app.radio.mode != Mode::Strip);
+    assert_eq!((a.app.tuned_cfg(APRS_SLOT).mode, a.app.slot(APRS_SLOT).cfg().mode), (0, 2), "the card's FM; C's own AM kept aside");
+    // A active, on 2 m beside APRS: the strip sweeps (APRS waits); # pauses it, # again sweeps (MODE-5.1)
+    a.app.active = 0;
+    a.wait(700);
+    assert!(!a.app.strip_blocked() && a.app.strip_pausable());
+    assert_eq!(a.app.radio.mode, Mode::Strip);
+    a.cmds();
+    a.tap(Key::Hash);
+    a.wait(700);
+    assert!(a.app.strip_paused && a.app.radio.mode != Mode::Strip, "paused: the receiver is APRS's and the watch's");
+    assert!(a.cmds().iter().any(|c| matches!(c, RadioCmd::Sweep { on: false, .. })));
+    assert_eq!(a.app.screen(), Screen::Home, "this layout's # is the pause, not the quick help");
+    a.tap(Key::Hash);
+    a.wait(700);
+    assert!(!a.app.strip_paused);
+    assert_eq!(a.app.radio.mode, Mode::Strip);
+    // off: C as it was, and the strip again
+    a.app.active = APRS_SLOT;
+    a.mode(false);
+    a.wait(700);
+    let c = a.cmds();
+    assert!(c.contains(&RadioCmd::TuneSlot { slot: 2, freq: air }) && c.contains(&RadioCmd::SlotParam { slot: 2, param: Param::Mode, value: 2 }), "{c:?}");
+    assert!(c.iter().any(|c| matches!(c, RadioCmd::Sweep { centre, on: true, .. } if *centre == air)), "{c:?}");
+}
+
+/// APRS-29.2, KISS-6.1 (decision 440): 0 5 3 is one selector, Off, Tracker, On, KISS. Tracker holds C for beacons only (no
+/// priority, nothing decoded or answered), starting every 10 min when 0 5 6 1 was off; stepping on to On puts 0 5 6
+/// 1 back as it was, so passing Tracker leaves no beacons behind; KISS uses 0 5 8's port; Off holds nothing.
+#[test]
+fn aprs_mode_selector_off_tracker_on_kiss() {
+    use crate::aprs::Holder;
+    use crate::aprs_live::Sending;
+    use crate::screens::groups::{change, wired};
+    let mut a = A::new();
+    a.app.set.bt = true;
+    let dev = ferrite_core::msg::Device::default();
+    let mut b = ferrite_ui::text::Buf::<24>::new();
+    let shown = |a: &A, b: &mut ferrite_ui::text::Buf<24>| {
+        wired(&a.app, &dev, &[5, 3], b);
+        std::string::String::from_utf8_lossy(b.as_bytes()).into_owned()
+    };
+    assert_eq!((shown(&a, &mut b), a.app.aprs_holder()), ("Off".into(), None));
+    assert_eq!(a.app.aprs_cfg().beacon, 0);
+    change(&mut a.app, &[5, 3], 1);
+    a.tick();
+    assert_eq!(shown(&a, &mut b), "Tracker");
+    assert_eq!(a.app.aprs_cfg().beacon, crate::aprs::TRACKER_BEACON, "a tracker beacons: every 10 min");
+    assert_eq!((a.app.aprs_holder(), a.app.aprs_sending()), (Some(Holder::Beacon), Sending::Beacons));
+    assert!(!a.app.aprs_prio() && !a.app.aprs_on(), "no priority, nothing decoded");
+    // 0 5 6 1 in Tracker skips off and manual
+    a.app.step_beacon(-1);
+    assert!(a.app.aprs_cfg().beacons_on(), "{}", a.app.aprs_cfg().beacon);
+    a.app.step_beacon(1);
+    assert_eq!(a.app.aprs_cfg().beacon, crate::aprs::TRACKER_BEACON);
+    change(&mut a.app, &[5, 3], 1);
+    a.tick();
+    assert_eq!(shown(&a, &mut b), "On");
+    assert_eq!(a.app.aprs_cfg().beacon, 0, "Tracker's own beacons don't carry on into On");
+    assert_eq!((a.app.aprs_holder(), a.app.aprs_sending()), (Some(Holder::Mode), Sending::All));
+    change(&mut a.app, &[5, 3], 1);
+    a.tick();
+    assert_eq!(shown(&a, &mut b), "KISS");
+    assert_eq!((a.app.set.kiss_port, a.app.aprs_holder()), (2, Some(Holder::Kiss)), "Bluetooth, 0 5 8's default");
+    assert!(!a.app.set.aprs_mode && !a.app.set.tracker);
+    change(&mut a.app, &[5, 8], 1);
+    assert_eq!((a.app.set.kiss_port, a.app.set.kiss_via), (1, 1), "0 5 8 moves KISS to the cable");
+    change(&mut a.app, &[5, 3], 1);
+    a.tick();
+    // DEC-20, APRS-29.3: Pager after KISS, the same switch as 0 4 2 2
+    assert_eq!((shown(&a, &mut b), a.app.aprs_holder(), a.app.set.kiss_port), ("Pager".into(), Some(Holder::Pager), 0));
+    assert!(a.app.set.pocsag_on && !a.app.set.aprs_mode && !a.app.set.tracker);
+    change(&mut a.app, &[5, 3], 1);
+    a.tick();
+    assert_eq!((shown(&a, &mut b), a.app.aprs_holder(), a.app.set.kiss_port), ("Off".into(), None, 0));
+    assert!(!a.app.set.pocsag_on, "leaving Pager turns Decode off");
+    assert_eq!(a.app.set.kiss_via, 1, "the port is kept");
+    // A beacon mode of the user's own stays when leaving Tracker.
+    a.app.set_aprs(AprsCfg { beacon: 3, ..*a.app.aprs_cfg() }); // every 2 min
+    change(&mut a.app, &[5, 3], 1);
+    assert_eq!(a.app.aprs_cfg().beacon, 3, "already automatic: kept");
+    change(&mut a.app, &[5, 3], 1);
+    assert_eq!(a.app.aprs_cfg().beacon, 3);
+}
+
+/// MODE-5.1, DEC-20: Pager mode's C blocks home's strip as APRS's does: C active on the single + scope layout, no
+/// sweep (the pager decoder would hear nothing); A active, the strip sweeps and # pauses it, as beside APRS.
+#[test]
+fn pager_slot_blocks_the_strip_like_aprs() {
+    use crate::screens::activity::Mode;
+    let mut a = A::new();
+    a.app.set_pager(true);
+    a.app.set_layout(1);
+    a.app.active = APRS_SLOT;
+    a.wait(700);
+    assert!(a.app.pager_on(), "Pager mode holds C");
+    assert!(a.app.strip_blocked() && !a.app.strip_pausable());
+    assert_ne!(a.app.radio.mode, Mode::Strip, "no sweep around the pager slot");
+    a.app.active = 0;
+    a.wait(700);
+    assert!(!a.app.strip_blocked() && a.app.strip_pausable(), "A active: the strip sweeps, # can pause it");
+}
+
+/// KISS-2, KISS-3, TX-50 (the 0.9.9 report "KISS TX over Bluetooth": counted as sent, never heard): a client's
+/// frame over Bluetooth keys slot C on the APRS frequency as a data key-up, and the Radio task's refusal of it is
+/// told apart from one before it, so the APRS task says why and doesn't count it as sent.
+#[test]
+fn kiss_frame_keys_c_and_a_refusal_is_its_own() {
+    use crate::screens::transmit::{data_key, data_refused};
+    use ferrite_core::msg::TxLive;
+    use ferrite_core::txplan::Refusal;
+    let mut a = A::new();
+    a.app.radio.tx_built = true;
+    a.app.set_region(Some(Region::Us), false);
+    a.app.set.set_callsign(b"VE7XYZ");
+    a.app.set.bt = true;
+    a.app.set.kiss_port = 2;
+    a.tick();
+    a.cmds();
+    assert!(data_key(&mut a.app, APRS_SLOT, 0, b"KISS"), "asked for");
+    let c = a.cmds();
+    assert!(c.contains(&RadioCmd::TransmitData { slot: APRS_SLOT, power: 0, on: true }), "{c:?}");
+    assert!(c.iter().any(|c| matches!(c, RadioCmd::TxPlan { tx: 14_439_000, .. })), "on the APRS frequency: {c:?}");
+    // TX-50: an old refusal (count 5 when asked) isn't this key-up's; a new one is
+    let mut tx = TxLive { slot: APRS_SLOT, refused: Some(Refusal::Battery), refusals: 5, ..Default::default() };
+    assert_eq!(data_refused(&tx, 5), None, "the last key-up's refusal, not this one's");
+    (tx.refused, tx.refusals) = (Some(Refusal::Hot), 6);
+    assert_eq!(data_refused(&tx, 5), Some(Refusal::Hot));
+    tx = TxLive { keyed: true, slot: APRS_SLOT, refusals: 5, ..Default::default() };
+    assert_eq!(data_refused(&tx, 5), None, "keyed");
 }

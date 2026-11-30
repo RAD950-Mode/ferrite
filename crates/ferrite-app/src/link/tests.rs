@@ -237,7 +237,8 @@ fn cooperative_rx_report_is_bounded_and_armed() {
 /// LINK-35: HELLO's answer ends with the build after the version, INFO's after the callsign: 0 receive, 1 tx,
 /// 3 tx with Dry TX on (TX-48), from the firmware's features (`Device::tx_built`) and the switch, with bit 7 set when
 /// the bench commands are in (`Device::bench`, TERM-38): the tx-bench build answers 0x83 from power-on (TX-48.1).
-/// 2 is the retired tx-dry build's (decision 193), still named for an older radio.
+/// 2 is the retired tx-dry build's (decision 193), still named for an older radio. SELF-5.1: bit 6 set on any build
+/// but an official release.
 /// LINK-35.2: HELLO ends with the capability byte (decision 385: compression, audio, the line commands), the layouts
 /// and the lists generation.
 #[test]
@@ -256,6 +257,9 @@ fn hello_and_info_give_the_build() {
         (pc.dev.tx_built, pc.dev.bench) = (tx, bench);
         pc.app.set_dry_tx(on);
         assert_eq!(build::dry(b), tx && on, "dry {b:#x}");
+        // SELF-5.1: bit 6 on every build but an official release's (the tests are never one)
+        let b = b | if ferrite_core::OFFICIAL { 0 } else { build::UNOFFICIAL };
+        assert_eq!(build::dry(b), tx && on, "dry {b:#x}, unofficial");
         let (_, a) = pc.ask(msg::HELLO, &[PROTOCOL]);
         let v = 4 + a[3] as usize;
         let cmds = if cfg!(feature = "line-cmds") { ferrite_core::link::caps::LINE_CMDS } else { 0 };
@@ -678,6 +682,7 @@ fn remote_keyup_refusal_beeps() {
     pc.cmds();
     let mut live = LiveAll::default();
     live.tx.refused = Some(ferrite_core::txplan::Refusal::Hot);
+    live.tx.refusals = live.tx.refusals.wrapping_add(1); // TX-50: as the Radio task counts it
     pc.pass(100, &live);
     assert!(matches!(pc.app.screen(), Screen::TxRefused(_)));
     assert_eq!(refusal_beeps(&pc.cmds()), 1, "the Radio task's refusal beeps once");
@@ -702,6 +707,7 @@ fn remote_ptt_refusals_pass_through() {
     assert_eq!(pc.ptt(Ptt::On(key::ACTIVE)).0, 0);
     let mut live = LiveAll::default();
     live.tx.refused = Some(ferrite_core::txplan::Refusal::Hot);
+    live.tx.refusals = 1; // TX-50: as the Radio task counts it
     pc.pass(100, &live);
     assert!(!pc.app.remote_keyed());
     assert_eq!(text(&pc.ptt(Ptt::Alive).1), "transmitter cooling");
@@ -1629,8 +1635,41 @@ fn ui_status_line() {
     assert!(st.starts_with("st scr=Crossband ") && st.contains(" mode=xb ") && st.ends_with(" xb=1,1,3"), "{st}");
     status_matches_cards(&full, &st);
     assert!(full.contains("xb running=1 state=1 ") && full.contains(" passes=3 "), "{full}");
-    let (s, _) = pc.ask(msg::UI, &[4]);
+    let (s, _) = pc.ask(msg::UI, &[5]);
     assert_eq!(s, Status::BadArg as u8);
+}
+
+/// LINK-19.6, SELF-5.1: `UI` what=4 is the radio's own report for Console's debug info: the build and whether it's
+/// official, the flash chip and the store's
+/// mount (a user's radio whose writes didn't stay, Nov 19, 2026), calibration, the chips, what is stored, and no
+/// callsign.
+#[test]
+fn ui_radio_report() {
+    let mut pc = Pc::new(true);
+    pc.app.set.set_callsign(b"VE7ABC");
+    let mut dev = Device::default();
+    dev.selftest.flash_id = 0xEF_4016;
+    dev.selftest.flash_mb = 4;
+    dev.selftest.store = 3;
+    dev.selftest.chips = 3;
+    let mut all = std::string::String::new();
+    let mut i = 0;
+    let mut l = crate::term::cmd::Line::new();
+    while crate::uistate::radio_line(&pc.app, &pc.st, &dev, i, &mut l) {
+        all.push_str(core::str::from_utf8(l.as_bytes()).unwrap());
+        all.push('\n');
+        i += 1;
+    }
+    assert!(all.starts_with("firmware version="), "{all}");
+    // SELF-5.1: the build ID and whether it's an official release (the tests aren't, unless FERRITE_OFFICIAL=1)
+    let official = ferrite_core::OFFICIAL as u8;
+    assert!(all.contains(&std::format!(" build={} official={official} tx=", ferrite_core::build())), "{all}");
+    assert!(all.contains("flash id=0xef4016 mb=4 store=FAILED layout="), "{all}");
+    assert!(all.contains("cal state=unknown") && all.contains("chips bk4829=0x3 ") && all.contains("data channels="), "{all}");
+    assert!(all.contains("restart after=start in_a_row=0"), "{all}");
+    assert!(!all.contains("VE7ABC"), "no callsign: {all}");
+    let (s, _) = pc.ask(msg::UI, &[4]);
+    assert_eq!(s, Status::Ok as u8);
 }
 
 /// LINK-19, APRS-17.4: the APRS card's readback gives what the card shows (the last heard line, the beacon line, the
@@ -1887,6 +1926,38 @@ fn write_many_channels() {
     assert_eq!(pc.ask(msg::WRITE_MANY, &[what::CHANNEL]).0, Status::BadArg as u8);
 }
 
+/// LINK-41, CHAN-26 (Console#50): a channel written over the link takes what the radio's editor takes: an HF channel
+/// in USB, LSB or CW (8.176 MHz USB, as a CHIRP CSV or Console's own export has it), but not USB on 2 m, nor past
+/// 30 MHz where HF mode offers no SSB.
+#[test]
+fn hf_channels_in_ssb_are_written() {
+    let mut pc = Pc::new(true);
+    let base = pc.st.free_num(600).unwrap();
+    let rec = |n: u16, rx: u32, mode: u8| {
+        let mut c = Channel { num: n, zone: NO_ZONE, rx, name: [0; 16], cfg: SlotCfg::default(), flags: 0, tones: 0 };
+        c.set_name(b"HF");
+        c.cfg.mode = mode;
+        let mut out = std::vec![0u8; 64];
+        let mut w = Window { b: &mut out, from: 0, n: 0 };
+        channel_save(&c, &mut w);
+        let k = w.n;
+        out.truncate(k);
+        (n, out)
+    };
+    for (rx, mode) in [(817_600u32, 3u8), (714_000, 4), (1_405_000, 5), (2_807_400, 3)] {
+        let r = rec(base, rx, mode);
+        let (s, a) = pc.write_many(what::CHANNEL, core::slice::from_ref(&r));
+        assert_eq!((s, a.as_slice()), (0, &[1u8][..]), "{rx} mode {mode} accepted");
+        let back = pc.read(what::CHANNEL, base).unwrap();
+        assert_eq!((&back[4..8], back[24]), (&r.1[4..8], mode), "{rx}: frequency and mode read back (the step is the radio's for HF)");
+    }
+    for (rx, mode) in [(14_652_000u32, 3u8), (5_012_500, 3)] {
+        let (s, a) = pc.write_many(what::CHANNEL, &[rec(base + 1, rx, mode)]);
+        assert_eq!(s, Status::Invalid as u8, "{rx} mode {mode} refused");
+        assert_eq!(std::str::from_utf8(&a[1..]).unwrap(), "mode or step out of range");
+    }
+}
+
 /// LINK-41.1: a store that takes queued writes gets a `WRITE_MANY` frame's records in one pass, straight into its
 /// queue (the App's own write slot stays free), and the answer goes at once.
 #[test]
@@ -2042,11 +2113,44 @@ fn raw_data_shapes_ranges_and_ports() {
     assert_eq!(pc.ask(msg::DATA_WRITE, &[ERASE, 0x10, 0, 0, 0]).0, Status::BadArg as u8, "not a sector");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[ERASE, 0, 0, 0x30, 0]).0, Status::Refused as u8, "the update area");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[PROGRAM, 0, 0, 1, 0]).0, Status::BadArg as u8, "no bytes");
+    // the last byte past the top of the address space: a bad argument (its address overflowed: found by fuzzing)
+    assert_eq!(pc.ask(msg::DATA_WRITE, &[PROGRAM, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2]).0, Status::BadArg as u8, "past the top");
+    assert_eq!(pc.ask(msg::DATA_WRITE, &[PROGRAM, 0xFF, 0xFF, 0xFF, 0xFF, 1]).0, Status::Refused as u8, "one byte at the top: outside the data range");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[ERASE, 0, 0, 1, 0]).0, Status::Busy as u8, "no store to queue it");
     assert_eq!(pc.ask(msg::DATA_WRITE, &[STAMP, 4, 0]).0, Status::Invalid as u8);
     let mut bt = Pc::new(false);
     assert_eq!(bt.ask(msg::DATA_WRITE, &[ERASE, 0, 0, 1, 0]).0, Status::Refused as u8, "never over Bluetooth");
     assert_eq!(bt.ask(msg::DATA_READ, &[READ, 0, 0, 0, 0, 16]).0, Status::NotFound as u8, "reads go on over Bluetooth");
+}
+
+/// LINK-73, LINK-8, HF-18: `SSB_WRITE`'s shapes are checked before the store is asked: only the known stock patch's
+/// hash (the radio's question for another, D15, isn't asked over the link), a length the region takes, pieces only
+/// after a `BEGIN` and only whole records inside its length; `CHECK` says what is held. Bluetooth past the PIN only.
+#[test]
+fn ssb_write_shapes() {
+    use ferrite_core::link::ssb::{begin, CHECK, FINISH, PROGRAM};
+    use ferrite_core::ssb::KNOWN_SHA256;
+    let mut pc = Pc::new(true);
+    assert_eq!(pc.ask(msg::SSB_WRITE, &[CHECK]), (Status::Ok as u8, std::vec![0]), "none held");
+    let (st, why) = pc.ask(msg::SSB_WRITE, &begin(15_832, &[0x5A; 32]));
+    assert_eq!((st, &why[..]), (Status::Invalid as u8, &b"ssb: not the stock patch Ferrite knows"[..]));
+    assert_eq!(pc.ask(msg::SSB_WRITE, &begin(15_830, &KNOWN_SHA256)).0, Status::BadArg as u8, "not whole records");
+    assert_eq!(pc.ask(msg::SSB_WRITE, &begin(16_384, &KNOWN_SHA256)).0, Status::BadArg as u8, "past the region");
+    assert_eq!(pc.ask(msg::SSB_WRITE, &begin(15_832, &KNOWN_SHA256)[..36]).0, Status::BadArg as u8);
+    assert_eq!(pc.ask(msg::SSB_WRITE, &[PROGRAM, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0]).0, Status::BadArg as u8, "no BEGIN");
+    assert_eq!(pc.ask(msg::SSB_WRITE, &[FINISH]).0, Status::BadArg as u8, "no BEGIN");
+    assert_eq!(pc.ask(msg::SSB_WRITE, &begin(15_832, &KNOWN_SHA256)).0, Status::Busy as u8, "no store to queue it");
+    assert_eq!(pc.ask(msg::SSB_WRITE, &[9]).0, Status::BadArg as u8);
+    // Past a BEGIN (the session's own), a piece is checked against its length and the records' framing.
+    pc.link.ssb = Some(ferrite_core::ssb::Patch { len: 800, sha: KNOWN_SHA256 });
+    assert_eq!(pc.ask(msg::SSB_WRITE, &[PROGRAM, 0, 0, 0x16, 0, 0, 0, 0, 0, 0, 0]).0, Status::BadArg as u8, "a 0x15 first");
+    assert_eq!(pc.ask(msg::SSB_WRITE, &[PROGRAM, 0x20, 0x03, 0x16, 0, 0, 0, 0, 0, 0, 0]).0, Status::BadArg as u8, "past 800");
+    assert_eq!(pc.ask(msg::SSB_WRITE, &[PROGRAM, 8, 0, 0x16, 0, 0, 0, 0, 0, 0, 0]).0, Status::Busy as u8, "shape ok: no store");
+    let mut bt = Pc::new(false);
+    (bt.app.set.pin, bt.app.set.pin_len, bt.app.set.pin_mode) = (1234, 4, 1);
+    assert_eq!(bt.ask(msg::SSB_WRITE, &[CHECK]).0, Status::NotAuthorised as u8, "Bluetooth: the PIN first");
+    assert_eq!(bt.ask(msg::AUTH, b"1234").0, Status::Ok as u8);
+    assert_eq!(bt.ask(msg::SSB_WRITE, &[CHECK]).0, Status::Ok as u8);
 }
 
 /// UPD-16.2: `DATA_WRITE` `PART` names the part the installer writes now, for the Updating page; nothing is written.
@@ -2180,6 +2284,9 @@ mod more;
 /// Quick messages, waypoints and DTMF memories (LINK-54 – LINK-56).
 mod lists;
 
+/// Every request with any payload, the wire damaged, noise on the port (ferrite-fuzzkit).
+mod fuzz;
+
 /// LINK-53 (decision 325): channel positions by number. `READ_MANY` of positions lists only the channels that have
 /// one (lat, lon: i32, 1e-7 degree); `WRITE_MANY` sets one (8 bytes), clears one (0 bytes), refuses one out of
 /// range with its reason (CHAN-2's checks, as the terminal's `pos=`) and a record of another length as malformed;
@@ -2236,6 +2343,33 @@ fn channel_positions_by_number() {
     assert_eq!(pc.write_many(what::POSITION, &[(free, rec)]).0, 0);
     assert!(pc.st.get(free).is_none() && pc.st.position(free).is_none());
     assert_eq!(pc.ask(msg::USED, &[what::POSITION]).0, Status::BadArg as u8);
+}
+
+/// LINK-74, ACARS-3.2 (decision 490): your own ACARS frequencies as one record of 8 u32s: read from the store,
+/// written whole, a frequency outside the airband refusing the record.
+#[test]
+fn link_74_acars_own_reads_and_writes() {
+    let mut pc = Pc::new(true);
+    let read = |pc: &mut Pc| {
+        let (s, a) = pc.ask(msg::READ, &[what::ACARS_OWN, 0, 0, 0, 0, 200]);
+        assert_eq!(s, 0);
+        assert_eq!(u16::from_le_bytes([a[0], a[1]]) as usize, ferrite_core::link::ACARS_OWN_LEN);
+        (0..8).map(|i| u32::from_le_bytes(a[2 + 4 * i..6 + 4 * i].try_into().unwrap())).collect::<std::vec::Vec<_>>()
+    };
+    let write = |pc: &mut Pc, own: &[u32]| {
+        let mut p = std::vec![what::ACARS_OWN, 0, 0, 0, 0, 32, 0];
+        own.iter().for_each(|f| p.extend_from_slice(&f.to_le_bytes()));
+        pc.ask(msg::WRITE, &p).0
+    };
+    assert_eq!(read(&mut pc), [0; 8]);
+    let own = [12_935_000, 0, 13_112_500, 0, 0, 0, 0, 13_165_000];
+    assert_eq!(write(&mut pc, &own), 0);
+    assert_eq!(read(&mut pc), own);
+    assert_eq!(write(&mut pc, &[14_652_000, 0, 0, 0, 0, 0, 0, 0]), Status::Invalid as u8, "outside the airband");
+    assert_eq!(read(&mut pc), own, "unchanged by a refusal");
+    let mut p = std::vec![what::ACARS_OWN, 0, 0, 0, 0, 4, 0];
+    p.extend_from_slice(&12_935_000u32.to_le_bytes());
+    assert_eq!(pc.ask(msg::WRITE, &p).0, Status::BadArg as u8, "the whole record or nothing");
 }
 
 /// LINK-66 (decision 347): the radio record: Watch and Battery Save read and written as the menu changes them, a

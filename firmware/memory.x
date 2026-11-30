@@ -110,6 +110,8 @@ SECTIONS
     /* Not the merged pools of 4, 8, 16 and 32-byte constants (`.rodata.cst*`, one input section each): hot code reads
      * them (the encoder, the safe state, the DSC framer), and after LTO small named statics land in them too. They
      * stay fast, short UI strings of those sizes with them (about 4 KB in the tx build, Oct 13, 2026). */
+    /* ACARS's sample traffic (ACARS-8): the bench terminal's `acars feed` only. */
+    *(.rodata.*5acars6sample6FRAMES*);
     /* The UI's match jump tables (the code that reads them is slow anyway). */
     *(.rodata..Lswitch.table.*11ferrite_app*);
     *(.rodata..Lswitch.table.*10ferrite_ui*);
@@ -162,9 +164,18 @@ SECTIONS
     *(.text.*4core3str8converts9from_utf8*);
     *(.text.*12ferrite_core4freq6format*);
     *(.text.*12ferrite_core4freq8put_uint*);
+    /* ACARS (chapter 27b): a few frames a minute parsed and joined, the airline table searched when a screen draws. */
+    *(.text.*12ferrite_core5acars*);
+    *(.text.*12ferrite_core8airlines*);
     /* Live View's compact form and deltas (LINK-47): the link sessions', in the UI task. */
     *(.text.*12ferrite_core8liveview*);
     *(.text.*4chip10heard_tone*);
+    /* The chip owner table (TX-49.2, decision 492): a claim or a release once a tick for each decoder, and at each
+     * key-up and unkey; the Radio task's, never from an interrupt or per sample. */
+    *(.text.*12ferrite_core7chipown*);
+    *(.text.*5Radio8own_step*);
+    *(.text.*5Radio7tx_take*);
+    *(.text.*5Radio10tx_release*);
     /* FM broadcast's report (at most ten times a second) and its watch mask (BCR-2, BCR-23): the Radio task's,
      * never from an interrupt. */
     *(.text.*5Radio7fm_poll*);
@@ -187,9 +198,9 @@ SECTIONS
  * 68,200 B; the budget is left where it was until lowering it is decided. */
 /* Nov 3, 2026 (Alex): raised to 180 KB. tx-bench reached 147.6 KB with satellite mode's fast-flash prediction loop
  * and the clock-aware LCD strobe; the zero-wait room is 244 KB, so 180 stays a tripwire with real room behind it. */
-/* Nov 19, 2026: raised to 196 KB for RAD950 (urad950 DSP receiver/LDPC + non-inlined decoder init helpers);
- * zero-wait room is 244 KB, leaving 48 KB headroom. */
-__fast_budget = 196K;
+/* Nov 25, 2026 (Alex, decision 460): raised to 212 KB for ACARS; raised to 232 KB on sol950 for RAD950 + RTCW
+ * alongside upstream ACARS/SSTV (zero-wait room is 244 KB). */
+__fast_budget = 232K;
 ASSERT(__efast_ui - ORIGIN(FLASH) <= __fast_budget, "fast flash over its budget (__fast_budget in memory.x): move code to the slow part or raise the budget");
 
 /* The fast part (code and the other constants) must end inside the zero-wait region (0x08000000 + 256 KB). */

@@ -7,8 +7,10 @@ const HF_SEEK_KHZ: (u16, u16) = (150, 18_000);
 /// HF-15.1: the board's front end (an LNA before the SI4732's AM input) gain, estimated at 20 dB: the chip reads
 /// 13-33 dBuV of indoor noise on the whip, which a receiver measured at the antenna shows as about S2-S5.
 const SI_FRONT_DB: i16 = 20;
-/// HF-19: the SI4732's I2C half period for the patch download, us (5 otherwise, about 50 kHz).
-const PATCH_HALF_US: u32 = 1;
+/// HF-19: the SI4732's I2C half period for the patch download, us (5 otherwise, about 50 kHz). 3 (about 150 kHz,
+/// decision 433): at 1 the clock's low time was about 1.0 us against the SI4732's 1.3 us minimum, and a 1 bit's
+/// SDA rises through the MCU's 60-100 kOhm pull-up, marginal in 1 us (ferrite#88: "SSB works when it feels like it").
+const PATCH_HALF_US: u32 = 3;
 /// HF mode's modes as the UI sends them (`screens::hf`): USB, LSB, CW.
 const MODE_USB: u8 = 3;
 const MODE_LSB: u8 = 4;
@@ -27,8 +29,8 @@ async fn part_read_wait(addr: u32, buf: &mut [u8]) -> Result<(), si4732::Error> 
 }
 
 impl Radio {
-    /// HF mode on, retuned or off (HF-3, HF-4, HF-10, HF-11): the SI4732 below 18 MHz, chip 1 through the
-    /// energised relay from 18 MHz (decision 322, as stock and nicFW). Watch, scan and the other chip pause meanwhile (HF-8).
+    /// HF mode on, retuned or off (HF-3, HF-4, HF-10, HF-11): the SI4732 below 18 MHz, and in USB, LSB and CW up to
+    /// 30 MHz (HF-10.1); chip 1 through the energised relay from 18 MHz otherwise (decision 322, as stock and nicFW). Watch, scan and the other chip pause meanwhile (HF-8).
     pub(super) async fn hf(&mut self, freq: Freq10, mode: u8, on: bool) {
         self.seek_cancel(); // HF-31: a retune or off ends a seek
         if !on {
@@ -44,14 +46,24 @@ impl Radio {
             log(b"hf off", 0);
             return;
         }
-        let si = freq < mhz(18);
+        // HF-10.1 (decision 446): SSB and CW stay on the SI4732 to 30 MHz (chip 1 has no SSB), an experiment past 18
+        let si = freq < mhz(18) || matches!(mode, MODE_USB | MODE_LSB | MODE_CW) && freq < mhz(30);
         let was = self.hf.replace(HfOn { freq, mode, si });
         for n in 0..2u8 {
             if !(n == 1 && !si) {
                 self.tune_chip(n, None).await;
             }
         }
-        speaker(false);
+        // HF-36 (ferrite#313, decision 500): a same-mode retune on the SI4732 keeps the speaker amplifier on
+        let up = match self.si.mode() {
+            Some(SiMode::Am) => radio_chip::SiUp::Am,
+            Some(SiMode::Ssb) => radio_chip::SiUp::Ssb,
+            _ => radio_chip::SiUp::Other,
+        };
+        let want_ssb = matches!(mode, MODE_USB | MODE_LSB | MODE_CW);
+        if !radio_chip::hf_keeps_speaker(si, was.is_some_and(|h| h.si), up, want_ssb) {
+            speaker(false);
+        }
         let mut s = Steps::default();
         let rx = if si { Rx::Si } else { Rx::Bk(Sel::rx(freq)) };
         let _ = self.path.rx(rx, Cause::HfReceiver, now_ms() as u32, &mut s);

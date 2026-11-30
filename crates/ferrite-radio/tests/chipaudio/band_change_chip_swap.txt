@@ -1,0 +1,11 @@
+bk0 47=6042
+bk0 30=0000
+bk0 37=1D00
+bk1 38=9966
+bk1 39=02A8
+bk1 51=0000
+bk1 30=0200
+bk1 30=BFF1
+pin Sel(VhfRx)=0
+pin Sel(UhfRx)=1
+bk1 47=6142

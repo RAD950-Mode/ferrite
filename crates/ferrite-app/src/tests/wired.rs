@@ -26,7 +26,7 @@ fn menu_timeout_follows_its_setting() {
 fn pause_time_follows_its_setting() {
     let mut t = T::new();
     t.app.set.pause_time = 2; // 5 min
-    t.live.slots[1] = SlotLive { squelch_open: true, rssi: -90, ..Default::default() };
+    t.live.slots[1] = SlotLive { squelch_open: true, carrier: true, rssi: -90, ..Default::default() };
     t.wait(100);
     t.tap(Key::Hash);
     assert!(t.cmds().contains(&RadioCmd::PauseWatch(300)));
@@ -206,7 +206,7 @@ fn scan_direction_and_return() {
     assert!(t.cmds().contains(&RadioCmd::ScanDir { slot: 0, up: false, resume: false }));
     // a hit, held, then SIDE2
     let hit = start + 2_500;
-    t.live.slots[0] = SlotLive { scanning: true, held: true, freq: hit, squelch_open: true, ..Default::default() };
+    t.live.slots[0] = SlotLive { scanning: true, held: true, freq: hit, squelch_open: true, carrier: true, ..Default::default() };
     t.wait(200);
     t.app.set.scan_return_hit = true;
     t.tap(Key::Side(2));
@@ -217,10 +217,35 @@ fn scan_direction_and_return() {
     t.app.set.scan_return_hit = false;
     let here = t.freq();
     t.tap(Key::Side(2));
-    t.live.slots[0] = SlotLive { scanning: true, held: true, freq: here + 5_000, squelch_open: true, ..Default::default() };
+    t.live.slots[0] = SlotLive { scanning: true, held: true, freq: here + 5_000, squelch_open: true, carrier: true, ..Default::default() };
     t.wait(200);
     t.tap(Key::Side(2));
     assert_eq!(t.freq(), here, "start");
+}
+
+/// SCAN-6 (ferrite#213): stopping a scan with nothing to move to (Return to "Start", or "Last hit" with no hit)
+/// retunes the slot where it shows, on a VFO and on a channel: the Radio task's receiver was left on the scan's
+/// last step, so the display said the start and the audio was the step's (or none, a channel's tone unmatched).
+#[test]
+fn scan_stop_retunes_the_start() {
+    let mut t = T::new();
+    for round in 0..4 {
+        if round == 2 {
+            t.tap(Key::VfoMem); // the other mode: VFO and channel both
+        }
+        t.app.set.scan_return_hit = round % 2 == 1;
+        let start = t.freq();
+        t.tap(Key::Side(2));
+        t.live.slots[0] = SlotLive { scanning: true, freq: start + 7_500, ..Default::default() };
+        t.wait(200);
+        t.cmds();
+        t.tap(Key::Side(2));
+        t.live.slots[0] = SlotLive { freq: start + 7_500, ..Default::default() };
+        t.wait(200);
+        assert_eq!(t.freq(), start, "round {round}: shows the start");
+        let c = t.cmds();
+        assert!(c.contains(&RadioCmd::TuneSlot { slot: 0, freq: start }), "round {round}: retuned to {start}: {c:?}");
+    }
 }
 
 /// APRS-47, APRS-48, APRS-49: the symbol, TX delay and TX level step and reset in the menu, and the levels are
@@ -244,4 +269,87 @@ fn aprs_symbol_delay_and_level() {
     let a = ferrite_core::audio::AFSK_AMPS;
     assert!(a[0] < a[1] && a[1] == ferrite_core::audio::AFSK_AMP && a[1] < a[2]);
     assert_eq!(ferrite_core::audio::afsk_tx(300).amp, ferrite_core::audio::afsk_tx_at(300, 1).amp);
+}
+
+/// SQL-9.3: SIDE1 is the monitor key on every screen that doesn't give it a job of its own (it worked on home
+/// only: Satellites, the menus and the rest ignored it). A tap latches it, a hold opens it while held, and the
+/// screens with their own SIDE1 (the squelch screen, the key test) keep theirs. Satellites starts with the latch on
+/// (SAT-25: `tests::sat::downlink_starts_open_side1_squelches`).
+#[test]
+fn side1_monitors_on_every_screen() {
+    use crate::screens::nav::Dest;
+    let mon = |c: &[RadioCmd]| c.iter().find_map(|c| if let RadioCmd::Monitor { slot, on } = c { Some((*slot, *on)) } else { None });
+    for dest in [Dest::Scan, Dest::About] {
+        let mut t = T::new();
+        t.open(dest);
+        t.cmds();
+        let at = t.app.screen();
+        t.tap(Key::Side(1));
+        assert_eq!(mon(&t.cmds()), Some((0, true)), "{dest:?}: tap latches");
+        assert_eq!(t.app.screen(), at, "{dest:?}: the screen stays");
+        t.tap(Key::Side(1));
+        assert_eq!(mon(&t.cmds()), Some((0, false)), "{dest:?}: tap again ends it");
+        // SQL-9.1: held, open while held and closed at the release
+        t.hold(Key::Side(1));
+        let c = t.cmds();
+        assert!(c.contains(&RadioCmd::Monitor { slot: 0, on: true }) && c.contains(&RadioCmd::Monitor { slot: 0, on: false }), "{dest:?}: held: {c:?}");
+    }
+    // The quick settings menu (MENU) too
+    let mut t = T::new();
+    t.tap(Key::Menu);
+    t.cmds();
+    t.tap(Key::Side(1));
+    assert_eq!(mon(&t.cmds()), Some((0, true)), "the menu");
+    assert!(matches!(t.app.screen(), Screen::Quick(_)), "the menu stays open");
+    // The key test keeps SIDE1 as a key under test, the scope listens with it; the counter has no audio
+    for dest in [Dest::KeyTest, Dest::Counter, Dest::BandScope] {
+        let mut t = T::new();
+        t.open(dest);
+        t.cmds();
+        t.tap(Key::Side(1));
+        assert_eq!(mon(&t.cmds()), None, "{dest:?}: its own");
+    }
+}
+
+/// SQL-11, SQL-9.3: locked (the keypad lock lets the side keys through), SIDE1 still works off home: on the
+/// satellite screen, which starts open (SAT-25), it puts the squelch on.
+#[test]
+fn side1_monitors_while_locked_off_home() {
+    let mut t = T::new();
+    t.open(crate::screens::nav::Dest::Satellites);
+    lock_in(&mut t, Lock::Keypad);
+    t.cmds();
+    t.tap(Key::Side(1));
+    assert!(t.cmds().contains(&RadioCmd::Monitor { slot: 0, on: false }));
+}
+
+/// SAT-1: SIDE2 (scan) does nothing in satellite mode: the satellites own both chips, so no scan starts, tapped
+/// or held, and the screen stays.
+#[test]
+fn side2_does_nothing_in_satellite_mode() {
+    let mut t = T::new();
+    t.open(crate::screens::nav::Dest::Satellites);
+    t.cmds();
+    let at = t.app.screen();
+    t.tap(Key::Side(2));
+    t.hold(Key::Side(2));
+    let c = t.cmds();
+    assert!(!c.iter().any(|c| matches!(c, RadioCmd::Scan { .. })), "no scan: {c:?}");
+    assert_eq!(t.app.screen(), at);
+}
+
+/// WATCH-6, MODE-5.1 (ferrite#134): in single + scope with the strip paused, a watched slot receiving makes # the
+/// watch's pause again, as everywhere else; it resumed the strip, which stopped the watch and APRS.
+#[test]
+fn hash_pauses_the_watch_while_the_strip_is_paused() {
+    let mut t = T::new();
+    t.app.set_layout(1);
+    t.app.strip_paused = true;
+    t.live.slots[1] = SlotLive { squelch_open: true, carrier: true, rssi: -90, ..Default::default() };
+    t.wait(100);
+    assert!(t.app.strip_pausable() && t.app.watched_rx());
+    let _ = t.cmds();
+    t.tap(Key::Hash);
+    assert!(t.cmds().iter().any(|c| matches!(c, RadioCmd::PauseWatch(p) if *p > 0)), "the watch paused");
+    assert!(t.app.strip_paused, "the strip stays paused");
 }

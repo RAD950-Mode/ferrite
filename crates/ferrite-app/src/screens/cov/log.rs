@@ -92,6 +92,19 @@ fn rows_for_every_source() {
     }
 }
 
+/// DEC-22: a page's row in Pages shows its capcode as the number alone (the tag says POCSAG); the detail names it.
+#[test]
+fn dec_22_page_row_capcode_alone() {
+    let mut t = T::new();
+    let st = store();
+    t.open(Dest::Pages);
+    t.app.render(&mut t.fb, &t.live, &t.dev, &st);
+    let s = t.texts_in(&st);
+    assert!(s.contains("1234567") && !s.contains("Capcode"), "{s}");
+    detail(&mut t, &st, 9);
+    assert!(t.texts_in(&st).contains("Capcode 1234567"));
+}
+
 /// INBOX-8: DSC's detail: the category first (red for distress), the MMSI and call, the position with its
 /// distance and bearing from here.
 #[test]

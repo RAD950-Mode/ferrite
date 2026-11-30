@@ -24,6 +24,7 @@
 # templates), unsigned. Flash with: python3 tools/flash.py PORT target/ferrite-tx.ffw --backup flash.bin --dev-unsigned
 set -e
 cd "$(dirname "$0")/.."
+tools/target-trim.sh # the host build cache, capped (it grew to 211 GB)
 name=ferrite
 build="fw"
 elf=ferrite
@@ -52,6 +53,9 @@ cargo $build
 if [ "$elf" = ferrite ]; then
     # The fast-flash audit must pass: its last line, or the whole report and a stop when it fails.
     check=$(python3 tools/slowcheck.py) || { echo "$check"; exit 1; }
+    echo "$check" | tail -1
+    # SAFE-8.3 (ferrite#73): the interrupt tasks' stack budgets, the same way.
+    check=$(python3 tools/stackcheck.py 2>&1) || { echo "$check"; exit 1; }
     echo "$check" | tail -1
 fi
 bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin

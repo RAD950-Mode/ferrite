@@ -197,7 +197,7 @@ fn tone_hint_matches_its_goldens() {
 }
 
 /// BCR-26.1, BCR-26.2, BCR-26.3, BCR-26.6, BCR-27, BCR-28: slot A tuned to 100.5 MHz plays broadcast FM: its card with
-/// the full radio text, stereo and SNR; 99.1 (no radio text: the station name); slot B tuned in too takes it ("FM on B"
+/// the full radio text, stereo and SNR; 99.1 (no radio text: the station name); slot B tuned in too takes it ("WFM on B"
 /// on A); quick settings and the other two layouts with the broadcast slot.
 #[test]
 fn broadcast_slot_matches_its_goldens() {
@@ -329,5 +329,95 @@ fn low_power_home_matches_its_goldens() {
     r.down(Key::Side(1)).down(Key::Side(2)).wait(500);
     failures.extend(check("lowpower-leaving", &r.sim.screen_rgb()));
     r.up(Key::Side(2)).up(Key::Side(1));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// KEY-11, VFO-26: hold 7 opens the shift's options; hold 8 the offset's amount, typed (7.6 here), all text uncut.
+#[test]
+fn offset_editors_match_their_goldens() {
+    use ferrite_core::keys::Key;
+    let mut failures = Vec::new();
+    let mut r = Radio::new();
+    r.home();
+    r.hold(Key::Digit(7)).wait(1500);
+    failures.extend(check("offset-hold7", &r.sim.screen_rgb()));
+    r.press(Key::Exit).home();
+    r.hold(Key::Digit(8)).wait(1500);
+    failures.extend(check("offset-hold8", &r.sim.screen_rgb()));
+    r.type_("7.6").wait(300);
+    failures.extend(check("offset-hold8-typed", &r.sim.screen_rgb()));
+    r.press(Key::Menu).wait(1500);
+    failures.extend(check("offset-home-7m6", &r.sim.screen_rgb()));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// VFO-4, TX-20.6: the Mode picker's help names FM 25 kHz, NFM 12.5 kHz and WFM broadcast; PTT on a WFM
+/// slot says it's broadcast, receive only (the toast, then the refused screen), all text uncut.
+#[test]
+fn wfm_mode_and_refusal_match_their_goldens() {
+    use ferrite_core::keys::Key;
+    let mut failures = Vec::new();
+    let mut r = Radio::new();
+    r.home();
+    r.press(Key::Menu).press(Key::Digit(3)).wait(500);
+    failures.extend(check("wfm-mode-help", &r.sim.screen_rgb()));
+    r.knob(4).wait(300); // FM, NFM, AM, NAM, WFM
+    failures.extend(check("wfm-mode-set", &r.sim.screen_rgb()));
+    r.home().wait(1500);
+    r.sim.key(Key::Ptt(0), true);
+    r.wait(300);
+    failures.extend(check("wfm-ptt-refused", &r.sim.screen_rgb()));
+    r.sim.key(Key::Ptt(0), false);
+    r.wait(300);
+    failures.extend(check("wfm-ptt-released", &r.sim.screen_rgb()));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// DEC-20.1: C's pager card, small (A active) and large (C active), after the fake system's first page; DEC-21's
+/// hint bar says "OK Pages".
+#[test]
+fn pager_card_matches_its_goldens() {
+    use ferrite_core::keys::Key;
+    let mut r = Radio::new();
+    r.run("menu 0 4 2 2; press OK; home");
+    r.wait(26_000);
+    let mut failures: Vec<String> = check("pager-card-small", &r.sim.screen_rgb()).into_iter().collect();
+    while r.sim.app().active() != 2 {
+        r.press(Key::Slot).wait(300);
+    }
+    r.wait(4000); // the page's toast gone
+    failures.extend(check("pager-card-large", &r.sim.screen_rgb()));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// ACARS-4, ACARS-5, ACARS-7: the ACARS list with slot B's strip (#), and one message's page: the two-block message
+/// from Air Canada (its airline from the fixture table), then the uplink, and the one with a bad CRC.
+#[test]
+fn acars_matches_its_goldens() {
+    use ferrite_core::keys::Key;
+    let at = jump_names().position(|n| n.ends_with("ACARS")).expect("ACARS in the jump list");
+    let mut failures = Vec::new();
+    let mut r = Radio::new();
+    r.sim.jump(at);
+    r.wait(200);
+    r.press(Key::Hash);
+    r.wait(1000);
+    failures.extend(check("acars-strip", &r.sim.screen_rgb()));
+    r.press(Key::Hash);
+    for _ in 0..7 {
+        r.press(Key::Down);
+    }
+    r.press(Key::Menu);
+    r.wait(1000);
+    failures.extend(check("acars-message", &r.sim.screen_rgb()));
+    r.press(Key::Left);
+    r.press(Key::Left);
+    r.wait(1000);
+    failures.extend(check("acars-uplink", &r.sim.screen_rgb()));
+    for _ in 0..3 {
+        r.press(Key::Left);
+    }
+    r.wait(1000);
+    failures.extend(check("acars-crc-bad", &r.sim.screen_rgb()));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

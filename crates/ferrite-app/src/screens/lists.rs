@@ -28,6 +28,9 @@ pub(crate) const LIST_Y: i32 = 41;
 /// Two-line rows: 32 px, eight on a page (the AprsHeard mock-up).
 pub(crate) const ROW2_H: i32 = 32;
 pub(crate) const ROWS2: u16 = 8;
+/// Compact two-line rows ([`Row2::compact`]): 25 px, the title in the 12 px bold font; ten on a page (APRS-59).
+pub(crate) const ROW2C_H: i32 = 25;
+pub(crate) const ROWS2C: u16 = 10;
 /// One-line rows: 23 px; nine on a page above a help box, eleven without one.
 pub(crate) const ROW1_H: i32 = 23;
 pub(crate) const ROWS1: u16 = 9;
@@ -40,6 +43,20 @@ impl App {
         self.push_back();
         self.screen = s;
         self.reconcile_mode(); // MODE-2
+    }
+
+    /// VFO-25: a slot still on its factory frequency (A 146.520, B 443.475: US frequencies) that the chosen region
+    /// refuses moves to 145.500 or 433.500, in band in every region. Users who chose the UK in setup found every
+    /// key-up refused (Nov 17, 2026). A frequency the user tuned is never touched.
+    pub(crate) fn region_start(&mut self) {
+        use ferrite_core::freq::mhz;
+        let region = self.set.tx_region();
+        for (i, (factory, start)) in [(mhz(146) + 52_000, mhz(145) + 50_000), (mhz(443) + 47_500, mhz(433) + 50_000)].into_iter().enumerate() {
+            let s = &mut self.slots[i];
+            if s.vfo_mode && s.vfo == factory && ferrite_core::txplan::check(factory, region, false).is_err() {
+                s.vfo = start;
+            }
+        }
     }
 
     /// The region changed (setup, 0 9 4): a VFO on 2 m or 1.25 m still on a region default step takes the new
@@ -59,8 +76,8 @@ impl App {
             // SETUP-7: a VFO still on its band's FM default follows the region's (wide or NFM)
             if BANDS[b].mode == 0 && s.cfg.mode <= 1 {
                 s.cfg.mode = crate::slot::band_mode(b, region);
-                s.cfg.narrow = s.cfg.mode == 1;
-                s.cfg.narrow = s.cfg.mode == 1;
+                s.cfg.narrow = crate::slot::mode_narrow(s.cfg.mode);
+                s.cfg.narrow = crate::slot::mode_narrow(s.cfg.mode);
             }
             if s.cfg != was && s.vfo_mode {
                 self.send_slot(i as u8);
@@ -77,7 +94,7 @@ impl App {
         let b = band_near(f);
         if band_near(s.vfo) != b || !s.vfo_mode {
             s.cfg.mode = crate::slot::band_mode(b, region);
-                s.cfg.narrow = s.cfg.mode == 1;
+                s.cfg.narrow = crate::slot::mode_narrow(s.cfg.mode);
             s.cfg.step = band_step(b, region);
             (s.cfg.offset, s.cfg.split) = (0, false);
         }
@@ -124,9 +141,16 @@ impl Cursor {
 
     /// Moves `d` shown items (the knob: any number; ▲▼: one), wrapping at the ends, and scrolls so the
     /// selection stays on a page of `vis` rows.
+    /// Once round the list, the steps left are taken modulo the shown items it found: a fast turn over a sparse
+    /// view (a band view on a full radio: a few channels among 4000 records) went round it again for each, a pass
+    /// over the records each time (sim/tests/limits.rs, Nov 17, 2026).
     pub fn step(self, d: i32, n: u16, vis: u16, keep: &impl Fn(u16) -> bool) -> Cursor {
         let mut sel = self.sel;
-        for _ in 0..d.unsigned_abs().min(n as u32) {
+        let mut left = d.unsigned_abs().min(n as u32);
+        let mut taken = 0u32;
+        while left > 0 {
+            left -= 1;
+            taken += 1;
             sel = match Self::next(sel, d, n, keep) {
                 Some(i) => i,
                 None if d > 0 => match (0..n).find(|&i| keep(i)) {
@@ -138,6 +162,9 @@ impl Cursor {
                     None => return self,
                 },
             };
+            if sel == self.sel {
+                left %= taken; // round once: `taken` shown items
+            }
         }
         Cursor { sel, top: self.top }.shown(n, vis, keep)
     }
@@ -148,11 +175,18 @@ impl Cursor {
         if sel < top || !keep(top) {
             top = sel;
         }
-        // the rows from top to sel, inclusive
-        let mut k = (top..=sel.min(n.saturating_sub(1))).filter(|&i| keep(i)).count() as u16;
-        while k > vis {
-            top = Self::next(top, 1, n, keep).unwrap_or(sel);
-            k -= 1;
+        // back from sel, a page's rows at most and not past top: the page's top when that many were found. (It
+        // counted every row from top to sel and stepped top on: a wrap to a full radio's last channel read 4000
+        // records twice, sim/tests/limits.rs.)
+        let (mut t, mut k) = (sel.min(n.saturating_sub(1)), 1);
+        while k < vis && t > top {
+            match (top..t).rev().find(|&i| keep(i)) {
+                Some(i) => (t, k) = (i, k + 1),
+                None => break,
+            }
+        }
+        if k == vis {
+            top = top.max(t);
         }
         Cursor { sel, top }
     }
@@ -214,6 +248,32 @@ pub struct Row2<'a> {
     pub tag_w: u8,
     pub dot: bool,
     pub selected: bool,
+    /// [`ROW2C_H`] tall, the title in the 12 px bold font (`big` is ignored): Traffic's ten to a page.
+    pub compact: bool,
+}
+
+/// Where a two-line row's parts go, from its top: the tag's box (top, height) and the label's baseline and painted
+/// rows, the arrow's centre, the first line's baseline and painted rows, the second line's baseline and first
+/// painted row (it paints to the row's line).
+struct Geo {
+    h: i32,
+    tag: (i32, i32, i32, i32, i32),
+    arrow: i32,
+    base: i32,
+    rows: (i32, i32),
+    sub: (i32, i32),
+}
+
+static GEO: [Geo; 2] = [
+    Geo { h: ROW2_H, tag: (4, 15, 16, 5, 18), arrow: 12, base: 17, rows: (1, 21), sub: (29, 18) },
+    Geo { h: ROW2C_H, tag: (0, 13, 10, 1, 12), arrow: 6, base: 10, rows: (0, 13), sub: (22, 13) },
+];
+
+impl Row2<'_> {
+    /// The row's height: [`ROW2_H`], or [`ROW2C_H`] when compact.
+    pub(crate) fn h(&self) -> i32 {
+        GEO[self.compact as usize].h
+    }
 }
 
 /// The tag column: wide enough for "iGate", "Pager" and "Selcall".
@@ -221,67 +281,70 @@ pub(crate) const TAG_W: i32 = 46;
 
 /// A two-line row at y, off-screen in bands with its part of the scroll cue (DISP-25).
 pub(crate) fn row2(lcd: &mut impl Panel, y: i32, r: &Row2, cue: w::Cue) {
-    ferrite_ui::canvas::banded(lcd, 0, y, 240, ROW2_H, BG, |b| {
+    ferrite_ui::canvas::banded(lcd, 0, y, 240, r.h(), BG, |b| {
         row2_now(b, y, r);
         cue.draw(b);
     });
 }
 
 fn row2_now(lcd: &mut impl Panel, y: i32, r: &Row2) {
-    let h = ROW2_H;
+    let g = &GEO[r.compact as usize];
+    let h = g.h;
     let bg = if r.selected { BLUE } else { BG };
     let (fg, sub) = if r.selected { (BLUE_FG, BLUE_FG) } else { (TEXT, SUB) };
     lcd.fill(0, y, 240, h - 1, bg);
     lcd.fill(0, y + h - 1, 240, 1, LINE);
+    let (ty, th, tb, t0, t1) = g.tag;
     let mut x = 8; // the side margin (DISP-2)
     if !r.tag.is_empty() {
         // 15 px tall so the 9 px capitals centre (DISP-19), the ink centred across
         let tw = text4_width(r.tag, &UI_12) + 8;
         let tx = x + text4_ink(r.tag, &UI_12).map_or(4, |(l, rr)| (tw - (rr - l) + 1) / 2 - l);
-        lcd.fill(x, y + 4, tw, 15, bg);
-        lcd.text4_rows(tx, y + 16, r.tag, &UI_12, sub, bg, y + 5, y + 18);
-        lcd.frame_r(x, y + 4, tw, 15, 1, if r.selected { BLUE_FG } else { DIM });
+        lcd.fill(x, y + ty, tw, th, bg);
+        lcd.text4_rows(tx, y + tb, r.tag, &UI_12, sub, bg, y + t0, y + t1);
+        lcd.frame_r(x, y + ty, tw, th, 1, if r.selected { BLUE_FG } else { DIM });
         x += if r.tag_w > 0 { r.tag_w as i32 } else { TAG_W }.max(tw + 4);
     }
     // right side of line 1: arrow, value
     let mut xr = 232;
     match r.arrow {
         Some(Some(deg)) => {
-            arrow(lcd, 224, y + 12, 6, deg as i32, fg, bg);
+            arrow(lcd, 224, y + g.arrow, 6, deg as i32, fg, bg);
             xr = 214;
         }
         Some(None) => {
-            lcd.fill(219, y + 12, 9, 2, fg);
+            lcd.fill(219, y + g.arrow, 9, 2, fg);
             xr = 214;
         }
         None => {}
     }
     if !r.right.is_empty() {
         let rw = text4_width(r.right, &UI_12B);
-        lcd.text4_rows(xr - rw, y + 17, r.right, &UI_12B, fg, bg, y + 2, y + 20);
+        lcd.text4_rows(xr - rw, y + g.base, r.right, &UI_12B, fg, bg, y + g.rows.0, y + g.rows.1);
         xr -= rw + 6;
     }
-    let (f, base) = if r.big { (&UI_15B, y + 18) } else { (&UI_12B, y + 17) };
+    // the big title on the tag's baseline: its capitals end 3 px above the sub line's (ferrite#33: 1 px at y + 18)
+    let (f, base) = if r.big && !r.compact { (&UI_15B, y + 16) } else { (&UI_12B, y + g.base) };
     let mut tx = x;
     if r.dot {
-        lcd.fill_r(x, y + 8, 6, 6, 3, if r.selected { BLUE_FG } else { BLUE });
+        lcd.fill_r(x, y + g.arrow - 4, 6, 6, 3, if r.selected { BLUE_FG } else { BLUE });
         tx += 10;
     }
-    lcd.text4_rows(tx, base, w::fit(r.title, f, xr - tx), f, fg, bg, y + 1, y + 21);
+    lcd.text4_rows(tx, base, w::fit(r.title, f, xr - tx), f, fg, bg, y + g.rows.0.max(1), y + g.rows.1);
     // line 2
     let srw = text4_width(r.sub_right, &UI_12);
     if srw > 0 {
-        lcd.text4_rows(232 - srw, y + 29, r.sub_right, &UI_12, sub, bg, y + 18, y + h - 1);
+        lcd.text4_rows(232 - srw, y + g.sub.0, r.sub_right, &UI_12, sub, bg, y + g.sub.1, y + h - 1);
     }
     let sc = if r.selected || r.sub_c == 0 { sub } else { r.sub_c };
-    lcd.text4_rows(x, y + 29, w::fit(r.sub, &UI_12, 232 - x - srw - 6), &UI_12, sc, bg, y + 18, y + h - 1);
+    lcd.text4_rows(x, y + g.sub.0, w::fit(r.sub, &UI_12, 232 - x - srw - 6), &UI_12, sc, bg, y + g.sub.1, y + h - 1);
 }
 
 impl App {
     /// Two-line row `i` of a list page, drawn when it changed.
     pub(crate) fn row2(&mut self, lcd: &mut impl Panel, i: usize, r: &Row2) {
         if self.dirty(R_ROW + i, hash(r)) {
-            row2(lcd, LIST_Y + i as i32 * ROW2_H, r, self.cue());
+            row2(lcd, LIST_Y + i as i32 * r.h(), r, self.cue());
         }
     }
 
@@ -346,12 +409,17 @@ impl App {
 }
 
 pub(crate) fn head(lcd: &mut impl Panel, left: &[u8], right: &[u8]) {
+    head_at(lcd, HEAD_Y, left, right);
+}
+
+/// [`head`] at `y` (a page with something above its list: ACARS's strip, ACARS-5).
+pub(crate) fn head_at(lcd: &mut impl Panel, y: i32, left: &[u8], right: &[u8]) {
     let rw = text4_width(right, &UI_12);
     // in bands: the old line goes straight to the new (DISP-25)
-    ferrite_ui::canvas::banded(lcd, 0, HEAD_Y, 240, 21, BG, |lcd| {
-        lcd.text4_rows(8, HEAD_Y + 14, w::fit(left, &UI_12, 224 - rw - 12), &UI_12, SUB, BG, HEAD_Y, HEAD_Y + 20);
-        w::field(lcd, 232 - rw, rw + 8, HEAD_Y, HEAD_Y + 20, HEAD_Y + 14, right, const { &w::st(&UI_12, SUB, BG, Align::Left) });
-        lcd.fill(0, HEAD_Y + 20, 240, 1, LINE);
+    ferrite_ui::canvas::banded(lcd, 0, y, 240, 21, BG, |lcd| {
+        lcd.text4_rows(8, y + 14, w::fit(left, &UI_12, 224 - rw - 12), &UI_12, SUB, BG, y, y + 20);
+        w::field(lcd, 232 - rw, rw + 8, y, y + 20, y + 14, right, const { &w::st(&UI_12, SUB, BG, Align::Left) });
+        lcd.fill(0, y + 20, 240, 1, LINE);
     });
 }
 
@@ -645,10 +713,12 @@ pub(crate) fn z(v: u32) -> &'static str {
     if v < 10 { "0" } else { "" }
 }
 
-/// The Maidenhead grid square, six characters ("FN25dk").
+/// The Maidenhead grid square, six characters ("FN25dk"). GPS-3.2: a position off the globe is taken at its edge, and
+/// the poles and the date line themselves fall in the last square (RR99xx), not past it (ferrite#149).
 pub fn grid(p: Pos) -> [u8; 6] {
-    let lon = p.lon as i64 + 1_800_000_000; // 0..360 degrees, x 1e7
-    let lat = p.lat as i64 + 900_000_000;
+    let p = p.on_globe();
+    let lon = (p.lon as i64 + 1_800_000_000).min(3_599_999_999); // 0..360 degrees, x 1e7
+    let lat = (p.lat as i64 + 900_000_000).min(1_799_999_999);
     let d = 10_000_000i64;
     [
         b'A' + (lon / (20 * d)) as u8,
@@ -700,6 +770,25 @@ pub fn mhz_text(f: u32, b: &mut Buf<16>) {
 
 #[cfg(test)]
 mod tests {
+    /// GPS-3.2 (ferrite#149): a position off the globe (a damaged record, the link) gives the edge's square, never
+    /// a panic or letters past R; the poles and the date line fall in the last square.
+    #[test]
+    fn grid_off_the_globe() {
+        use crate::data::Pos;
+        let g = |lat: i32, lon: i32| std::string::String::from_utf8(grid(Pos { lat, lon }).to_vec()).unwrap();
+        assert_eq!(g(900_000_000, 1_800_000_000), "RR99xx", "the north pole on the date line");
+        assert_eq!(g(-900_000_000, -1_800_000_000), "AA00aa", "the south pole, the other side");
+        assert_eq!(g(i32::MAX, i32::MAX), "RR99xx");
+        assert_eq!(g(i32::MIN, i32::MIN), "AA00aa");
+        assert_eq!(g(950_000_000, 0), g(900_000_000, 0), "past the pole: the pole");
+        let p = Pos { lat: -950_000_000, lon: 2_000_000_000 }.on_globe();
+        assert_eq!((p.lat, p.lon), (-900_000_000, 1_800_000_000));
+        let mut s = crate::settings::Settings::DEFAULT;
+        s.fixed = Pos { lat: i32::MAX, lon: i32::MIN };
+        s.sanitize();
+        assert_eq!((s.fixed.lat, s.fixed.lon), (900_000_000, -1_800_000_000), "a loaded record's position kept on the globe");
+    }
+
     /// DISP-24: more above or below, with and without a filter.
     #[test]
     fn more_rows() {

@@ -33,7 +33,7 @@ pub const TONE_DEVIATION: u16 = 0x043C;
 
 /// Tone 1's gain for a transmitted single tone (tone burst, end tone, CW ID): stock V0.29's REG_70 0x9700
 /// (0x0801F33C: `(R & 0x7F) | 0x9700`, with REG_30 mode 4). V0.27 sent 0xBC00 (gain 0x3C, 0x0801EB8C), about 8 dB
-/// more; V0.29 lowered it, as it did the local beep ([`crate::BEEP_GAIN`]).
+/// more; V0.29 lowered it, as it did its local beep.
 pub const TONE_TX_GAIN: u8 = 0x17;
 /// Both generators' gain for a DTMF pair: stock's REG_70 0xC5C5 (0x0801DFA8).
 pub const DTMF_GAIN: u8 = 0x45;

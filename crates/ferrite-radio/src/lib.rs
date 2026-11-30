@@ -20,6 +20,8 @@
 pub mod bt;
 pub mod cable;
 pub mod chip;
+#[cfg(feature = "sim")]
+pub mod chipsim;
 pub mod flash;
 pub mod gps;
 pub mod ptt;

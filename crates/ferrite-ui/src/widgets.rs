@@ -152,7 +152,7 @@ pub fn card_border(lcd: &mut impl Panel, x: i32, y: i32, w: i32, h: i32, c: u16,
     }
 }
 
-/// An outlined chip ("FM-N", "T 100.0"); returns its width.
+/// An outlined chip ("NFM", "T 100.0"); returns its width.
 #[cfg_attr(feature = "clipcheck", track_caller)]
 pub fn chip(lcd: &mut impl Panel, x: i32, y: i32, s: &[u8], fg: u16, bg: u16) -> i32 {
     clip_site!();
@@ -164,7 +164,7 @@ pub fn chip(lcd: &mut impl Panel, x: i32, y: i32, s: &[u8], fg: u16, bg: u16) ->
 
 /// The big card's chip row in fixed slots (HOME-4): mode, tone, shift and power each keep their own x and width, so
 /// a value coming or going never moves its neighbours; power is pinned to the right edge. Widths fit the widest
-/// text each can show in UI_12 (7 px a character, 4 px padding each side): "FM-N", "T 254.1", "R-12.5M" (a
+/// text each can show in UI_12 (7 px a character, 4 px padding each side): "NFM", "T 254.1", "R-12.5M" (a
 /// reversed shift) and "No TX". x..x+w, all inside 15..226.
 pub const SLOT_MODE: (i32, i32) = (15, 36);
 pub const SLOT_TONE: (i32, i32) = (54, 57);
@@ -215,7 +215,8 @@ pub fn chips_sel(lcd: &mut impl Panel, x: i32, y: i32, w: i32, items: &[&[u8]], 
 
 /// "146.520" in `big` and "00" in `small` on one baseline, painting only the digits' rows (the big font's line
 /// box would reach into its neighbours) and clearing to x_end. The small digits (10 Hz) only where they end by
-/// x_end: 1000 MHz and up on home's big card leaves them out. Returns where the text ends.
+/// x_end: 1000 MHz and up on home's big card leaves them out. An 8.33 kHz channel name ([`freq::NAMED`], VFO-18.2)
+/// has none. Returns where the text ends.
 pub fn freq(
     lcd: &mut impl Panel,
     x: i32,
@@ -229,7 +230,7 @@ pub fn freq(
     bg: u16,
 ) -> i32 {
     let mut b = [0u8; 16];
-    let n = freq::format(f, &mut b);
+    let n = freq::format(f & !freq::NAMED, &mut b);
     let split = n.saturating_sub(3);
     let h = digit_h(big);
     let (y0, y1) = (baseline - h, baseline + 1);
@@ -238,7 +239,7 @@ pub fn freq(
     lcd.fill(x + w, y0, 4, y1 - y0, bg);
     let hs = digit_h(small);
     let tail = &b[split + 1..n];
-    let tail = if sx + text4_width(tail, small) <= x_end { tail } else { &[] };
+    let tail = if f & freq::NAMED == 0 && sx + text4_width(tail, small) <= x_end { tail } else { &[] };
     lcd.fill(sx, y0, text4_width(tail, small), h - hs, bg);
     let ws = lcd.text4_rows(sx, baseline, tail, small, fg_small, bg, baseline - hs, y1);
     lcd.fill(sx + ws, y0, x_end - sx - ws, y1 - y0, bg);
@@ -260,9 +261,10 @@ pub fn freq_centred(
     bg: u16,
 ) -> i32 {
     let mut b = [0u8; 16];
-    let n = freq::format(f, &mut b);
+    let n = freq::format(f & !freq::NAMED, &mut b);
     let split = n.saturating_sub(3);
-    let w = text4_width(&b[..split], big) + 4 + text4_width(&b[split + 1..n], small);
+    let tail = if f & freq::NAMED == 0 { &b[split + 1..n] } else { &[] };
+    let w = text4_width(&b[..split], big) + 4 + text4_width(tail, small);
     let sx = (x + (x_end - x - w) / 2).max(x);
     let (y0, y1) = (baseline - digit_h(big), baseline + 1);
     lcd.fill(x, y0, sx - x, y1 - y0, bg);
@@ -274,10 +276,10 @@ pub fn digit_h(f: &Font4) -> i32 {
     f.glyph('0' as u32).map_or(f.ascent as i32, |g| -(g.y as i32))
 }
 
-/// "146.520" (three decimals), for compact lines.
+/// "146.520" (three decimals), for compact lines; an 8.33 kHz channel name ([`freq::NAMED`]) as it is.
 pub fn freq3(f: Freq10) -> Buf<12> {
     let mut b = [0u8; 16];
-    let n = freq::format(f, &mut b);
+    let n = freq::format(f & !freq::NAMED, &mut b);
     Buf::from(&b[..n.saturating_sub(3)])
 }
 
@@ -294,6 +296,51 @@ pub fn meter(lcd: &mut impl Panel, x: i32, y: i32, old: Option<u8>, lit: u8, on:
         crate::canvas::banded(lcd, x, y, METER_SEGS as i32 * 10, 8, bg, |band| meter_segs(band, x, y, 0, METER_SEGS, lit, on));
     } else {
         meter_segs(lcd, x, y, a, b, lit, on);
+    }
+}
+
+/// [`meter`] with a held peak: `peak` (a level as [`meter_level`] gives, 0 none) above the live bar marks its top
+/// segment, drawn empty with an amber stripe down its middle so it reads apart from the bar and from an empty
+/// segment in every theme (night red and cyberpunk draw green and amber alike; night red outlines the empty segment
+/// around the stripe). `old` is the (lit, peak) last drawn: only the segments whose look changed are drawn (None:
+/// all of them, in one band).
+pub fn meter_peak(lcd: &mut impl Panel, x: i32, y: i32, old: Option<(u8, u8)>, now: (u8, u8), on: u16, bg: u16) {
+    let on = if crate::theme::outlined(on) { SUB } else { on };
+    match old {
+        None => crate::canvas::banded(lcd, x, y, METER_SEGS as i32 * 10, 8, bg, |band| {
+            for i in 0..METER_SEGS {
+                peak_seg(band, x + i as i32 * 10, y, seg_look(i, now), on);
+            }
+        }),
+        Some(was) => {
+            for i in 0..METER_SEGS {
+                let look = seg_look(i, now);
+                if look != seg_look(i, was) {
+                    // DISP-25: off-screen, sent once: a lit segment becoming the peak showed its empty colour
+                    // under the peak's mark for a moment (ferrite#294's sim runs)
+                    let sx = x + i as i32 * 10;
+                    crate::canvas::banded(lcd, sx, y, 8, 8, bg, |band| peak_seg(band, sx, y, look, on));
+                }
+            }
+        }
+    }
+}
+
+/// Segment `i` (from 0) of a meter showing `(lit, peak)`: 0 empty, 1 lit, 2 the held peak.
+fn seg_look(i: u8, (lit, peak): (u8, u8)) -> u8 {
+    if i < lit {
+        1
+    } else if peak > lit && i + 1 == peak {
+        2
+    } else {
+        0
+    }
+}
+
+fn peak_seg(lcd: &mut impl Panel, x: i32, y: i32, look: u8, on: u16) {
+    lcd.fill_r(x, y, 8, 8, 1, if look == 1 { on } else { LINE });
+    if look == 2 {
+        lcd.fill(x + 2, y, 4, 8, AMBER);
     }
 }
 
@@ -873,10 +920,16 @@ pub struct StatusBar {
     pub scan: bool,
     /// Watched slots: 3 = TW, 2 = DW, else nothing (SBAR-16).
     pub watch: u8,
+    /// VOX on (0 8 2, SBAR-25): `VOX` in amber after TW/DW, as speech can key the radio.
+    pub vox: bool,
+    /// A speaker mic plugged in (SND-12, SBAR-26): `SPK` after VOX, so it's clear which mic is live.
+    pub spk: bool,
     pub inbox: u8,
     pub alert: bool,
     pub clock: Option<u16>,
     pub utc: bool,
+    /// The 12 h clock (MENU 0 6 6, SBAR-2.1): `2:32p`; UTC stays 24 h, as it always is (`14:32Z`).
+    pub h12: bool,
     /// The callsign, drawn in the clock's place while there's no time (SBAR-2); empty with none set. The slot holds
     /// 6 characters (AX.25's, SETUP-13), so a longer callsign keeps its first 6.
     pub call: Buf<6>,
@@ -909,8 +962,8 @@ pub const SAT_TEXT: u16 = 0x8000;
 
 impl StatusBar {
     fn left_eq(&self, o: &Self) -> bool {
-        (self.name, self.locked, self.lock_ptt, self.scan, self.watch, self.inbox, self.alert, self.alerts_paused)
-            == (o.name, o.locked, o.lock_ptt, o.scan, o.watch, o.inbox, o.alert, o.alerts_paused)
+        (self.name, self.locked, self.lock_ptt, self.scan, self.watch, self.vox, self.spk, self.inbox, self.alert, self.alerts_paused)
+            == (o.name, o.locked, o.lock_ptt, o.scan, o.watch, o.vox, o.spk, o.inbox, o.alert, o.alerts_paused)
     }
 
     fn right_eq(&self, o: &Self) -> bool {
@@ -927,11 +980,11 @@ impl StatusBar {
         if old.is_none_or(|o| !self.left_eq(o)) {
             crate::canvas::banded(lcd, 0, 0, 98, SBAR_H - 1, BG, |b| self.draw_left(b));
         }
-        if old.is_none_or(|o| (o.clock, o.utc, o.call) != (self.clock, self.utc, self.call)) {
+        if old.is_none_or(|o| (o.clock, o.utc, o.h12, o.call) != (self.clock, self.utc, self.h12, self.call)) {
             let mut b = Buf::<8>::new();
             let t = match self.clock {
                 Some(m) => {
-                    let _ = ufmt::uwrite!(b, "{}:{}", crate::text::Zero((m / 60) as u32, 2), crate::text::Zero((m % 60) as u32, 2));
+                    let _ = ufmt::uwrite!(b, "{}", crate::text::Clock(m, self.h12 && !self.utc));
                     if self.utc {
                         b.push(b"Z");
                     }
@@ -956,6 +1009,8 @@ impl StatusBar {
         let icons = if self.locked { 14 + gap } else { 0 }
             + if self.scan { 21 + gap } else { 0 }
             + if self.watch >= 2 { 14 + gap } else { 0 }
+            + if self.vox { text4_width(b"VOX", &UI_12) + gap } else { 0 }
+            + if self.spk { text4_width(b"SPK", &UI_12) + gap } else { 0 }
             + if self.inbox > 0 { 14 + text4_width(count.as_bytes(), &UI_12B) + gap } else { 0 }
             + if self.alerts_paused { 11 + gap } else { 0 };
         let mut x = 8;
@@ -978,6 +1033,18 @@ impl StatusBar {
                 field(lcd, x, w + gap, y0, y1, base, t, const { &st(&UI_12, SUB, BG, Align::Left) });
                 x += w + gap;
             }
+        }
+        // SBAR-25: VOX on, in amber (attention, SBAR-12): speech keys the radio.
+        if self.vox {
+            let w = text4_width(b"VOX", &UI_12);
+            field(lcd, x, w + gap, y0, y1, base, b"VOX", const { &st(&UI_12, AMBER, BG, Align::Left) });
+            x += w + gap;
+        }
+        // SBAR-26: a speaker mic plugged in, in grey (a state, not a warning).
+        if self.spk {
+            let w = text4_width(b"SPK", &UI_12);
+            field(lcd, x, w + gap, y0, y1, base, b"SPK", const { &st(&UI_12, SUB, BG, Align::Left) });
+            x += w + gap;
         }
         if self.inbox > 0 {
             let c = if self.alert { RED } else { SUB };
@@ -1029,9 +1096,12 @@ impl StatusBar {
         }
         if self.gps != GpsState::Off {
             x -= 17;
-            lcd.mask4(x, 4, &ICON_GPS, SUB, None, BG);
+            // SBAR-7: searching dim, the ring only; a fix green with its centre filled (a colour and a shape).
             if self.gps == GpsState::Fix {
-                lcd.fill_r(x + 3, 7, 6, 6, 3, SUB);
+                lcd.mask4(x, 4, &ICON_GPS, GREEN, None, BG);
+                lcd.fill_r(x + 3, 7, 6, 6, 3, GREEN);
+            } else {
+                lcd.mask4(x, 4, &ICON_GPS, DIM, None, BG);
             }
         }
         // SBAR-22: Dry TX in amber (night red's red, cyberpunk's magenta), a word as DISP-10 asks: 151..175 at most.
@@ -1089,6 +1159,19 @@ mod tests {
     use super::*;
     use crate::fb::FrameBuffer;
 
+    /// DISP-25, HOME-6.1: the signal falls back one segment under a peak just reached: that lit segment becomes the
+    /// peak's mark with no blank between (it was filled empty, then marked: 32 px of flicker in the sim's runs).
+    #[test]
+    fn meter_peak_mark_over_a_lit_segment_does_not_flicker() {
+        let mut fb = FrameBuffer::new();
+        meter_peak(&mut fb, 14, 100, None, (5, 5), GREEN, SURFACE);
+        fb.begin_pass();
+        meter_peak(&mut fb, 14, 100, Some((5, 5)), (4, 5), GREEN, SURFACE);
+        let r = fb.end_pass(false);
+        assert_eq!(r.flicker, 0, "{:?}", r.bbox);
+        assert_eq!(fb.at(14 + 4 * 10 + 3, 104), AMBER, "the peak's mark");
+    }
+
     /// APRS-5.1: a position in degrees and minutes breaks between latitude and longitude, never inside one (a
     /// lone "W" on the second line, found on the clear radio, Oct 22, 2026).
     #[test]
@@ -1110,6 +1193,64 @@ mod tests {
         assert_eq!(s_text(-85).as_bytes(), b"S7");
         assert_eq!(s_text(-60).as_bytes(), b"+10");
         assert_eq!(s_text(-140).as_bytes(), b"S0");
+    }
+
+    /// The held peak's segment reads apart from a lit and an empty one in every theme: night red and cyberpunk draw
+    /// green and amber alike, so the mark is a stripe in an empty segment, not a filled one.
+    #[test]
+    fn meter_peak_reads_apart_in_every_theme() {
+        let row = |fb: &FrameBuffer, seg: i32, y: i32| (0..8).map(|dx| fb.at(10 + seg * 10 + dx, y)).collect::<std::vec::Vec<_>>();
+        for th in [crate::theme::DARK, crate::theme::DAYLIGHT, crate::theme::NIGHT_RED, crate::theme::CYBERPUNK] {
+            crate::theme::set(th);
+            let mut fb = FrameBuffer::new();
+            // segments 0-2 lit, 3-5 empty, 6 the peak (a level of 7), 7-19 empty
+            meter_peak(&mut fb, 10, 50, None, (3, 7), GREEN, SURFACE);
+            let look = |seg| (row(&fb, seg, 51), row(&fb, seg, 54));
+            let (lit, empty, peak) = (look(1), look(4), look(6));
+            assert_ne!(peak, lit, "theme {th}: the peak isn't another lit segment");
+            assert_ne!(peak, empty, "theme {th}: the peak isn't an empty segment");
+            assert_eq!(look(5), empty, "theme {th}: below the peak, empty");
+            assert_eq!(look(7), empty, "theme {th}: above the peak, empty");
+        }
+        crate::theme::set(crate::theme::DARK);
+    }
+
+    /// A change draws only the segments whose look changed, and ends in the picture drawing it whole gives; no peak
+    /// at or under the bar.
+    #[test]
+    fn meter_peak_draws_only_what_changed() {
+        struct Count(FrameBuffer, u64);
+        impl Panel for Count {
+            fn window(&mut self, a: i32, b: i32, c: i32, d: i32) {
+                self.0.window(a, b, c, d)
+            }
+            fn push(&mut self, c: u16, n: u32) {
+                self.1 += n as u64;
+                self.0.push(c, n)
+            }
+            fn push_buf(&mut self, p: &[u16]) {
+                self.1 += p.len() as u64;
+                self.0.push_buf(p)
+            }
+        }
+        let steps = [(3, 7), (3, 7), (5, 7), (5, 0), (9, 0), (2, 9), (2, 2), (8, 3), (0, 20), (20, 0)];
+        let mut lcd = Count(FrameBuffer::new(), 0);
+        meter_peak(&mut lcd, 10, 50, None, steps[0], GREEN, SURFACE);
+        for w in steps.windows(2) {
+            lcd.1 = 0;
+            meter_peak(&mut lcd, 10, 50, Some(w[0]), w[1], GREEN, SURFACE);
+            let changed = (0..METER_SEGS).filter(|&i| seg_look(i, w[0]) != seg_look(i, w[1])).count() as u64;
+            assert!(lcd.1 <= changed * (64 + 32), "{:?} to {:?}: {} px for {changed} segments", w[0], w[1], lcd.1);
+            let mut whole = FrameBuffer::new();
+            meter_peak(&mut whole, 10, 50, None, w[1], GREEN, SURFACE);
+            for y in 50..58 {
+                for x in 10..210 {
+                    assert_eq!(lcd.0.at(x, y), whole.at(x, y), "{:?} to {:?} at ({x}, {y})", w[0], w[1]);
+                }
+            }
+        }
+        assert_eq!(seg_look(2, (3, 3)), 1, "a peak at the bar is the bar");
+        assert!((0..METER_SEGS).all(|i| seg_look(i, (5, 2)) != 2), "a peak under the bar isn't marked");
     }
 
     #[test]
@@ -1186,6 +1327,61 @@ mod tests {
         crate::theme::set(crate::theme::DARK);
     }
 
+    /// SBAR-26: a speaker mic plugged in draws "SPK" in the left half beside VOX, and nothing else; the screen
+    /// name gives way for it (SBAR-5).
+    #[test]
+    fn status_bar_spk_mark() {
+        let off = StatusBar { scan: true, watch: 3, vox: true, inbox: 12, battery: 4, ..Default::default() };
+        let on = StatusBar { spk: true, ..off };
+        let (mut a, mut b) = (FrameBuffer::new(), FrameBuffer::new());
+        off.draw(&mut a, None);
+        on.draw(&mut b, None);
+        let diff: std::vec::Vec<(i32, i32)> =
+            (0..SBAR_H).flat_map(|y| (0..240).map(move |x| (x, y))).filter(|&(x, y)| a.at(x, y) != b.at(x, y)).collect();
+        assert!(!diff.is_empty(), "SPK drawn");
+        assert!(diff.iter().all(|&(x, _)| x < 98), "inside the left half");
+        off.draw(&mut b, Some(&on));
+        assert!(b.px == a.px, "off again as before");
+    }
+
+    /// SBAR-25: VOX on draws "VOX" in the left half (before the clock's 98) and nothing else, in every theme;
+    /// night red stays red or black (DISP-18).
+    #[test]
+    fn status_bar_vox_mark() {
+        for t in [crate::theme::DARK, crate::theme::DAYLIGHT, crate::theme::NIGHT_RED, crate::theme::CYBERPUNK] {
+            crate::theme::set(t);
+            let off = StatusBar { scan: true, watch: 3, inbox: 12, battery: 4, ..Default::default() };
+            let on = StatusBar { vox: true, ..off };
+            let (mut a, mut b) = (FrameBuffer::new(), FrameBuffer::new());
+            off.draw(&mut a, None);
+            on.draw(&mut b, None);
+            let diff: std::vec::Vec<(i32, i32)> =
+                (0..SBAR_H).flat_map(|y| (0..240).map(move |x| (x, y))).filter(|&(x, y)| a.at(x, y) != b.at(x, y)).collect();
+            assert!(!diff.is_empty(), "theme {t}: VOX drawn");
+            assert!(diff.iter().all(|&(x, _)| x < 98), "theme {t}: inside the left half");
+            if t == crate::theme::NIGHT_RED {
+                assert!(diff.iter().all(|&(x, y)| b.at(x, y) & 0x07FF == 0), "night red: red or black only");
+            }
+            off.draw(&mut b, Some(&on));
+            assert!(b.px == a.px, "theme {t}: off again as before");
+        }
+        crate::theme::set(crate::theme::DARK);
+    }
+
+    /// SBAR-7: the GPS mark with a fix is green with its centre filled; searching, dim with the centre empty.
+    #[test]
+    fn status_bar_gps_fix_stands_out() {
+        crate::theme::set(crate::theme::DARK);
+        let (mut a, mut b) = (FrameBuffer::new(), FrameBuffer::new());
+        StatusBar { gps: GpsState::Searching, ..Default::default() }.draw(&mut a, None);
+        StatusBar { gps: GpsState::Fix, ..Default::default() }.draw(&mut b, None);
+        let x = 212 - 17;
+        let px = |f: &FrameBuffer, c: u16| (0..SBAR_H).flat_map(|y| (x..x + 12).map(move |x| (x, y))).filter(|&(x, y)| f.at(x, y) == c).count();
+        assert!(px(&b, GREEN) > 20 && px(&b, DIM) == 0, "a fix: green");
+        assert!(px(&a, DIM) > 0 && px(&a, SUB) == 0 && px(&a, GREEN) == 0, "searching: dim");
+        assert_ne!(a.at(x + 6, 10), b.at(x + 6, 10), "the centre filled only with a fix");
+    }
+
     /// SBAR-24, PWR-24: Low Power Mode's "LOW" sits left of the battery (GPS and Bluetooth are off in the mode),
     /// inside the right half, with DRY beside it too, in every theme.
     #[test]
@@ -1215,7 +1411,7 @@ mod tests {
         freq(&mut fb, 15, 225, 89, 14_652_000, &DIG_46, &DIG_28, TEXT, SUB, SURFACE);
         assert!(fb.at(15, 89 - digit_h(&DIG_46) - 1) == 0x1234, "freq painted above its digits");
         assert!(fb.at(15, 90) == 0x1234, "freq painted below the baseline");
-        chips(&mut fb, 15, 97, 210, &[b"FM-N", "T 100.0".as_bytes()], SURFACE);
+        chips(&mut fb, 15, 97, 210, &[b"NFM", "T 100.0".as_bytes()], SURFACE);
         meter(&mut fb, 15, 124, None, 7, GREEN, SURFACE);
         assert_eq!(fb.at(16, 128), GREEN);
         assert_eq!(fb.at(15 + 8 * 10 + 1, 128), LINE);
@@ -1265,6 +1461,11 @@ mod tests {
         assert!(local != none && utc != local && call != none && call != local);
         let ink = |v: &[u16]| v.iter().filter(|&&c| c != BG).count();
         assert!(ink(&utc) > ink(&local), "the Z added");
+        // SBAR-2.1: 12 h draws differently, and not in UTC (which stays 24 h); `12:32p` fits the field.
+        let h12 = field_px(&StatusBar { clock: Some(14 * 60 + 32), h12: true, ..Default::default() });
+        assert!(h12 != local);
+        assert_eq!(field_px(&StatusBar { clock: Some(14 * 60 + 32), utc: true, h12: true, ..Default::default() }), utc);
+        assert!(crate::gfx::text4_width(b"12:32p", &UI_12B) <= 44, "the longest fits the 44 px field");
     }
 
     /// A tag is outlined in its colour; in night red it is filled (red, with black text: DISP-18).

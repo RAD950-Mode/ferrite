@@ -52,6 +52,7 @@ use ferrite_core::freq::{self, mhz, Freq10};
 #[cfg(feature = "bench")]
 use ferrite_core::msg::{bk_write_refused, DebugAns, DebugReq};
 use ferrite_core::msg::{BroadcastCmd, Event, Kind, LiveAll, ModeLive, Param, RadioCmd, SameDecoded, SiOpts, Source, SLOTS};
+use ferrite_core::chipown::{Act, Owners, Use};
 use ferrite_core::same_rx::{Assembler, Repeats, Step};
 #[cfg(feature = "bench")]
 use ferrite_core::path::Blocked;
@@ -86,13 +87,14 @@ mod tune;
 pub(crate) mod shadow;
 mod tick;
 mod same;
+mod pager;
 mod dtmf;
 mod bcast;
 mod hf;
+mod acars;
 mod sat;
 mod rad950;
 mod rtcw;
-mod acars;
 mod beep;
 mod counter;
 mod scope;
@@ -147,11 +149,17 @@ fn speaker(on: bool) {
     AMP_EN[1].write(on);
 }
 
+/// SND-12.7: this key-up uses the radio's own mic with a speaker mic connected (its PTT pressed), so PB8, which
+/// silences the radio's mic, isn't held on for the speaker mic. Set by `mic_route` and cleared at the unkey.
+static RADIO_MIC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// The shared audio stage (PB8). Held on while a speaker mic is connected (SND-12): stock's arbiter and PTT
-/// handler never clear it while its PC15 flag is set.
+/// handler never clear it while its PC15 flag is set. Not during a key-up on the radio's mic (SND-12.7).
 #[inline(never)]
 fn pb8(on: bool) {
-    AMP_EN[0].write(on || crate::chan::ACCESSORY.load(core::sync::atomic::Ordering::Relaxed) & ferrite_core::acc::ON != 0);
+    use core::sync::atomic::Ordering::Relaxed;
+    let held = crate::chan::ACCESSORY.load(Relaxed) & ferrite_core::acc::ON != 0 && !RADIO_MIC.load(Relaxed);
+    AMP_EN[0].write(on || held);
 }
 
 /// What the Radio task keeps of a slot's settings for receiving (the transmit side is the `tx` build's).
@@ -199,7 +207,8 @@ type SsbAt = Option<(u16, bool)>;
 struct HfOn {
     freq: Freq10,
     mode: u8,
-    /// The SI4732 (below 18 MHz, and AM up to 30 MHz: HF-10); otherwise chip 1 through the energised relay.
+    /// The SI4732 (below 18 MHz, and USB, LSB and CW up to 30 MHz: HF-10, HF-10.1); otherwise chip 1 through the
+    /// energised relay.
     si: bool,
 }
 
@@ -212,6 +221,16 @@ struct Radio {
     /// each chip was last given (REG_78, REG_4F), so a retune writes them only when they change.
     sqcal: ferrite_core::sqcal::SqCal,
     sq_regs: [Option<(u16, u16)>; 2],
+    /// SQL-18.10: the receive set-up each chip has now (None once it slept, transmitted or was used by anything but
+    /// a receive tune), and whether this tune may be the light one: `Some(same_slot)`.
+    rx_set: [Option<radio_chip::RxSetup>; 2],
+    light: [Option<bool>; 2],
+    /// SQL-18.10 (decision 494): each chip (bit n) was still receiving its last set-up when its tune started.
+    receiving: u8,
+    /// BCR-23.1: the chips the watch let go of beside a broadcast, kept receiving (muted) instead of sleeping, so
+    /// the hop back is a light retune with no power step; and whether the broadcast holds both band selects on.
+    rx_kept: u8,
+    bcast_both: bool,
     /// SQL-18: each chip's software squelch, and the (slot, frequency) it is for (a retune starts it closed).
     soft_sq: [ferrite_core::softsq::SoftSq; 2],
     /// SQL-19: the APRS slot's squelch over the chip's, per chip.
@@ -222,6 +241,18 @@ struct Radio {
     /// TERM-29.4 (a bench test): slots received on the other band's chip (`bk swap`); 0 outside the bench builds.
     swap: u8,
     sq_key: [Option<(u8, Freq10)>; 2],
+    /// SQL-18.5: when each chip's squelch was last read (ms), so a reading counts for its own time.
+    sq_at: [u32; 2],
+    /// SQL-18.7: stock's debounce over each chip's own squelch bit (the default, 0 9 5 Chip).
+    chip_sq: [ferrite_core::softsq::ChipSq; 2],
+    /// Bench: when each chip was last retuned, and whether its bit has read open since (the squelch timing log).
+    #[cfg(feature = "bench")]
+    sq_tuned: [(u32, bool); 2],
+    /// Bench: when each chip's squelch bit first read closed while receive was still open (the close timing log).
+    #[cfg(feature = "bench")]
+    sq_bit_shut: [Option<u32>; 2],
+    /// SQL-18.8: each chip's tone match, held through a short loss.
+    tone_hold: [ferrite_core::softsq::ToneHold; 2],
     /// SQL-17: each chip's squelch open delay as last written (true: 0, for a scan step or the strip's look; false:
     /// stock's 7); None after a sleep or a scope start, so the next look or tick writes it.
     open_fast: [Option<bool>; 2],
@@ -262,9 +293,18 @@ struct Radio {
     hop: Hop,
     scans: [Scan; SLOTS],
     ranges: [Range<'static>; SLOTS],
+    /// SCAN-27: a slot whose next scan is the range set in `ranges` (a bit per slot), and the one preset's skips
+    /// (SCAN-10: for `preset_slot`'s range scan only).
+    preset_arm: u8,
+    preset_slot: u8,
+    preset_n: u8,
+    preset_skips: [Freq10; ferrite_core::msg::RANGE_SKIPS],
     /// Channel scans: each slot's set of channel numbers and the frequencies asked for (SCAN-3, SCAN-12,
     /// SCAN-22; decision 86).
     chans: scan::ChanScans,
+    /// SCAN-28: each slot's own mode, bandwidth and receive tone (narrow, AM, tone) while a channel scan tunes its
+    /// stops with theirs; put back when the scan ends.
+    scan_own: [Option<(bool, bool, u16)>; SLOTS],
     /// What each chip is tuned to now: the slot and its receive frequency; None asleep, or to tune again.
     tuned: [Option<(u8, Freq10)>; 2],
     /// Chips that may be awake, a bit per chip: set when one is tuned or keyed, cleared when it sleeps. A reset of
@@ -290,6 +330,8 @@ struct Radio {
     floor: [i16; 2],
     /// Monitor latched, a bit per slot (SQL-2).
     monitor: u8,
+    /// SQL-13.1: each slot's carrier as the squelch last decided it (not level 0's open, not monitor).
+    carrier: u8,
     /// Quick mute from the UI, a bit per slot (HOME-15): still received, never on the speaker.
     user_mute: u8,
     /// Slots turned off from the UI, a bit per slot (HOME-15.1): no chip listens to them, never on the speaker.
@@ -306,14 +348,17 @@ struct Radio {
     /// The DAC beep's level (1-11, `hal::tone`), from the beep volume (SND-3: Low, Mid, High -> 5, 7, 9).
     beep_level: u8,
     hf: Option<HfOn>,
+    /// HF-23.1 (ferrite#130): a key-up ended while HF mode runs: its receive route, tune and speaker go back on the
+    /// next tick (the unkey leaves the BK path and the speaker off, and the UI doesn't send HF mode again).
+    hf_resume: bool,
     /// Satellite mode (SAT-1), while the satellite screen is open.
     sat: Option<sat::SatRun>,
     /// RAD950 10 m weak-signal mode, while the RAD950 screen is open.
     rad950: Option<rad950::Rad950Run>,
     /// RTCW ("Radtel CW") mode, while the RTCW screen is open.
     rtcw: Option<rtcw::RtcwRun>,
-    /// VHF ACARS receive mode, while the ACARS screen is open.
-    acars: Option<acars::AcarsRun>,
+    /// ACARS-11: the frequency the VHF chip listens on for the decoder while the ACARS screen is open.
+    acars: Option<Freq10>,
     /// HF-31, BCR-18: an SI4732 seek running (HF mode's or FM broadcast's), polled by the tick (MODE-7: no command
     /// waits for it).
     seek: Option<SiSeek>,
@@ -328,11 +373,14 @@ struct Radio {
     scope_cfg: (u8, u8, bool),
     /// SAME weather alerts (WX-4, DEC-19): on from the UI, and the BK4829 receiver's state.
     same_on: bool,
-    /// DEC-6: the DTMF detector wanted, what each chip was armed for, and each slot's digits.
+    /// DEC-6: the DTMF detector wanted, and each slot's digits.
     dtmf_on: bool,
-    dtmf_key: [Option<(u8, Freq10)>; 2],
     dtmf: [ferrite_core::dtmfrx::Track; SLOTS],
     same: SameRx,
+    /// DEC-23: POCSAG on slot C's chip.
+    pager: pager::PagerState,
+    /// TX-49.2 (decision 492): who has each chip's tone register, modem and mode now.
+    own: Owners,
     /// TERM-42 (decision 305): `bk rxaf`'s REG_2B bits 10:8, written after every FM tune; None off. RAM only.
     #[cfg(feature = "bench")]
     rxaf: Option<u16>,
@@ -417,23 +465,28 @@ const LOOK_WAITS: u8 = 7;
 /// The hold ends after this many closed polls in a row: stock's 100 ms receive-end debounce at the 10 ms tick.
 const HOLD_CLOSED: u8 = 10;
 
-/// The frequency counter: which chip measures now, when its scan started, and its last reading (stock keeps a
-/// reading only when the next one agrees, `tonegen::counter_agree`).
+/// The frequency counter. With both chips, both measure at once with both band receive selects on (TSRCH-10.3,
+/// SAFE-24): `pair` keeps each chip's readings. Otherwise (one chip, or the selects refused) they take turns:
+/// which chip measures now, when its scan started, and its last reading (stock keeps a reading only when the next
+/// one agrees, `tonegen::counter_agree`).
 #[derive(Clone, Copy)]
 struct Counter {
+    /// Both chips at once (TSRCH-10.3).
+    both: bool,
+    /// The counter set the both-selects hold, so it clears it when it closes (not when the bench test had it on).
+    held: bool,
     chip: u8,
     since: u32,
     last: Option<Freq10>,
+    pair: tonegen::CounterPair,
 }
 
 /// The BK4829's SAME receiver (DEC-19): on the chip of a slot tuned to a weather channel, the burst being put
-/// together, and the headers already raised. 280 bytes.
+/// together, and the headers already raised. Whether the modem is set up is the owner table's (TX-49.2). 280 bytes.
 struct SameRx {
     chip: Option<u8>,
-    /// The slot and frequency it was set up for: a retune sets it up again.
+    /// The slot and frequency it listens on (an alert names them).
     at: Option<(u8, Freq10)>,
-    /// The modem is set up and listening for the sync word.
-    armed: bool,
     asm: Assembler,
     repeats: Repeats,
 }
@@ -472,6 +525,8 @@ struct Tx {
     /// Each slot's end tone (TONE-10: an index into `tonegen::END_TONES`, 0 off) and transmit tail elimination
     /// (TONE-5), the channel's over the radio's as the UI resolved them; the slot keyed now (index 3: HF mode).
     end: [u8; 4],
+    /// TONE-8.1 (ferrite#296): the end tone just sent on air, to play on the radio's own speaker after the unkey (0 none).
+    end_heard: u8,
     tail: [bool; 4],
     slot: u8,
     /// 0 8 8 3's phase (0 55 Hz, 1-3 the CTCSS phase shifts), 0 8 6 2's CW ID (0 off, 1 every 10 min, 2 on unkey)
@@ -498,8 +553,12 @@ struct Tx {
     dialled: bool,
     /// DTMF-1: the sequence being dialled ([`Radio::dial_step`]).
     dial: Option<Dial>,
-    /// Mic gain 1-9 (0 8 3, VOX-15): REG_7D at each voice key-up.
+    /// Mic gain 1-12 (0 8 3, VOX-15, VOX-15.3): REG_7D, and REG_2C above 9, at each voice key-up.
     mic: u8,
+    /// VOX-15.3: the chip whose pre-emphasis gain this key-up raised, put back to stock's at the unkey.
+    pre_raised: Option<u8>,
+    /// TX-12.5: this key-up's REG_7D[5:0] and REG_2C[5:0], for the mic meter (REG_64 reads before them).
+    meter_gain: (u8, u8),
     /// TX-30: 0 8 1's timeout (s); the sequencer's backstop is [`TX_BACKSTOP_S`] after it.
     timeout_s: u16,
     /// The keyed slot's bandwidth: stock keys through REG_30 0x0200 when wide (TX audit F3).
@@ -777,12 +836,24 @@ pub async fn task() {
         bat_at: None,
         sqcal: ferrite_core::sqcal::SqCal::DEFAULT,
         sq_regs: [None; 2],
+        rx_set: [None; 2],
+        light: [None; 2],
+        receiving: 0,
+        rx_kept: 0,
+        bcast_both: false,
         soft_sq: [ferrite_core::softsq::SoftSq::DEFAULT; 2],
         aprs_sq: [ferrite_core::aprssq::AprsSq::NEW; 2],
         aprs_open_sent: false,
         ssb_at: None,
         swap: 0,
         sq_key: [None; 2],
+        sq_at: [0; 2],
+        chip_sq: [ferrite_core::softsq::ChipSq::DEFAULT; 2],
+        #[cfg(feature = "bench")]
+        sq_tuned: [(0, false); 2],
+        #[cfg(feature = "bench")]
+        sq_bit_shut: [None; 2],
+        tone_hold: [ferrite_core::softsq::ToneHold::DEFAULT; 2],
         open_fast: [None; 2],
         data_rx: [None; 2],
         path: Path::new(),
@@ -800,7 +871,12 @@ pub async fn task() {
         hop: Hop::new(),
         scans: [Scan::new(); SLOTS],
         ranges: [scan::band_range(DEFAULT); SLOTS],
+        preset_arm: 0,
+        preset_slot: u8::MAX,
+        preset_n: 0,
+        preset_skips: [0; ferrite_core::msg::RANGE_SKIPS],
         chans: scan::ChanScans::new(),
+        scan_own: [None; SLOTS],
         tuned: [None; 2],
         maybe_awake: 0,
         settle: Settle::DEFAULT,
@@ -812,6 +888,7 @@ pub async fn task() {
         aprs_slots: 0,
         floor: [-125; 2],
         monitor: 0,
+        carrier: 0,
         user_mute: 0,
         user_off: 0,
         hints: [Hint::new(); SLOTS],
@@ -820,6 +897,7 @@ pub async fn task() {
         beep_gain: tonegen::beep_gain(3), // Mid
         beep_level: 7,
         hf: None,
+        hf_resume: false,
         sat: None,
         rad950: None,
         rtcw: None,
@@ -832,9 +910,10 @@ pub async fn task() {
         scope_cfg: (60, 100, false),
         same_on: false,
         dtmf_on: false,
-        dtmf_key: [None; 2],
         dtmf: [ferrite_core::dtmfrx::Track::NEW; SLOTS],
-        same: SameRx { chip: None, at: None, armed: false, asm: Assembler::new(), repeats: Repeats::new() },
+        same: SameRx { chip: None, at: None, asm: Assembler::new(), repeats: Repeats::new() },
+        pager: pager::PagerState::new(),
+        own: Owners::new(),
         #[cfg(feature = "bench")]
         rxaf: None,
         #[cfg(feature = "bench")]
@@ -858,6 +937,7 @@ pub async fn task() {
             reg3b: [0; 2],
             adc: false,
             end: [0; 4],
+            end_heard: 0,
             tail: [false; 4],
             slot: 0,
             phase: 0,
@@ -876,6 +956,8 @@ pub async fn task() {
             vox_screen: false,
             region: None,
             mic: 5,
+            pre_raised: None,
+            meter_gain: (0x3F, ferrite_core::vox::PRE_STOCK),
             timeout_s: 120,
             narrow: false,
             #[cfg(feature = "bench")]
@@ -924,7 +1006,7 @@ pub async fn task() {
         // SCAN-21: a fast scan step's end ticks on time too (on the 10 ms tick alone a step waited for the next), but
         // only a due time still ahead of the last tick's start, and never within MIN_GAP_MS of its end
         // (`scan::tick_wake`, decision 165: a due time the tick didn't move woke it every 1 ms and hung the radio).
-        let tick_at = (!r.save.asleep() || r.kept() != 0 || r.hf.is_some() || r.sat.is_some() || r.rad950.is_some() || r.rtcw.is_some() || r.fm.is_some() || r.seek.is_some()).then(|| {
+        let tick_at = (!r.save.asleep() || r.kept() != 0 || r.hf.is_some() || r.sat.is_some() || r.acars.is_some() || r.rad950.is_some() || r.rtcw.is_some() || r.fm.is_some() || r.seek.is_some()).then(|| {
             let period = if r.rtcw.is_some_and(|c| c.tx_active) {
                 1
             } else if r.busy() {

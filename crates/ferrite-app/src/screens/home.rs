@@ -99,6 +99,126 @@ pub(crate) fn card_kind(app: &App, s: u8) -> u8 {
     }
 }
 
+/// How long the S-meter holds a peak after the signal falls back from it.
+pub(crate) const PEAK_HOLD_MS: u32 = 2_000;
+/// How long a new signal's readings are left out of the peak: the Radio task reads the level, then retunes (a scan's
+/// step, a turn of the knob) and publishes both together, so the first snapshots on a new frequency or channel can
+/// still carry the old one's level and squelch. Four of its 50 ms polls; a scan's 70 ms steps never settle, a scan
+/// held on a hit does.
+const PEAK_SETTLE_MS: u32 = 200;
+
+/// What the active slot is on, for the held peak: a change lets the peak go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeterOn {
+    Vfo,
+    /// A memory channel, by its number.
+    Channel(u16),
+    /// A scan's step, by its position in the scan's list (`SlotLive::chan`, 1-based; 0 a VFO range step).
+    ScanStep(u16),
+}
+
+/// The signal a held peak belongs to: the slot, the frequency it shows and what it is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeterSource {
+    slot: u8,
+    freq: Freq10,
+    on: MeterOn,
+}
+
+/// The S-meter's held peak: the active slot's bars on home, watch and single layouts (not the activity layout, the
+/// dBm number, a broadcast, APRS or off slot's card). The highest level the open squelch showed stays marked above
+/// the live bar until [`PEAK_HOLD_MS`] pass without the level reaching it again (a level as high renews the hold, a
+/// higher one takes over); then it goes, and the next peak starts from the level then (lower ones in between
+/// aren't kept). A new signal's first [`PEAK_SETTLE_MS`] make none. A [`MeterSource`] laid out flat, 16 bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MeterPeak {
+    /// The slot it is held for, [`MeterPeak::NO_SLOT`] for none; what that slot is on and the frequency it shows.
+    slot: u8,
+    /// Segments, as [`w::meter_level`] gives (0: none).
+    level: u8,
+    on: MeterOn,
+    freq: Freq10,
+    /// When it was last reached; with no level, when its signal took over (or, settled, [`PEAK_SETTLE_MS`] before the
+    /// last one ran out) (ms, the App's clock).
+    at: u32,
+}
+
+impl MeterPeak {
+    const NO_SLOT: u8 = 0xFF;
+    pub(crate) const NONE: MeterPeak = MeterPeak { slot: Self::NO_SLOT, level: 0, on: MeterOn::Vfo, freq: 0, at: 0 };
+
+    fn source(&self) -> Option<MeterSource> {
+        (self.slot != Self::NO_SLOT).then_some(MeterSource { slot: self.slot, freq: self.freq, on: self.on })
+    }
+
+    /// Held for `source`, which took over at `now`: none reached yet, settling.
+    fn new(source: Option<MeterSource>, now: u32) -> Self {
+        match source {
+            Some(src) => MeterPeak { slot: src.slot, level: 0, on: src.on, freq: src.freq, at: now },
+            None => MeterPeak { at: now, ..Self::NONE },
+        }
+    }
+}
+
+impl App {
+    /// The signal the meter's peak is held for now, or None where the meter holds none.
+    fn meter_source(&self, live: &LiveAll) -> Option<MeterSource> {
+        let s = self.active;
+        let lv = &live.slots[s as usize];
+        let freq = self.shown_freq(s, live);
+        if self.screen != Screen::Home || self.home_layout() > 1 || self.set.smeter_dbm || card_kind(self, s) != 0 {
+            return None;
+        }
+        // keyed, waiting for the other band relay (WATCH-11), or a retune the radio hasn't confirmed yet
+        if live.tx.keyed || self.radio.keyed.is_some() || lv.relay || lv.freq == 0 || lv.freq != freq {
+            return None;
+        }
+        let slot = self.slot(s);
+        let on = match slot.ch.filter(|_| slot.on_channel()) {
+            _ if lv.scanning => MeterOn::ScanStep(lv.chan),
+            Some(c) => MeterOn::Channel(c.num),
+            None => MeterOn::Vfo,
+        };
+        Some(MeterSource { slot: s, freq, on })
+    }
+
+    /// The held peak, each tick: let go when its signal changed or its hold ran out, then raised (or renewed) by
+    /// the level now. Only a level the open squelch shows counts (the closed meter is empty, SQL-12.4), so noise
+    /// under the threshold never leaves a mark; a receiver asleep (Battery Save) adds nothing either, nor does a new
+    /// signal until it has settled ([`PEAK_SETTLE_MS`]). A hold running out on the same signal leaves it settled, so
+    /// a burst right then is taken.
+    pub(crate) fn meter_peak_tick(&mut self, now: u32, live: &LiveAll) {
+        let source = self.meter_source(live);
+        let p = &mut self.meter_peak;
+        if p.source() != source {
+            *p = MeterPeak::new(source, now);
+        } else if now.wrapping_sub(p.at) >= PEAK_HOLD_MS {
+            (p.level, p.at) = (0, now.wrapping_sub(PEAK_SETTLE_MS));
+        }
+        let Some(src) = source else { return };
+        let lv = &live.slots[src.slot as usize];
+        if live.rx_asleep || !lv.squelch_open || p.level == 0 && now.wrapping_sub(p.at) < PEAK_SETTLE_MS {
+            return;
+        }
+        let level = w::meter_level(lv.rssi);
+        if level > 0 && level >= p.level {
+            (p.level, p.at) = (level, now);
+        }
+    }
+
+    /// The peak to mark on slot `s`'s meter showing `lit` segments: the held one while it is above the bar, its
+    /// hold hasn't run out and it is this slot's signal still; 0 none.
+    pub(crate) fn meter_peak(&self, s: u8, live: &LiveAll, lit: u8) -> u8 {
+        let p = &self.meter_peak;
+        let held = p.slot == s && p.level > lit && self.now.wrapping_sub(p.at) < PEAK_HOLD_MS;
+        if held && p.source() == self.meter_source(live) {
+            p.level
+        } else {
+            0
+        }
+    }
+}
+
 /// BCR-26: a slot in the broadcast band: the frequency with the stereo pilot and SNR, the RDS text (the radio text
 /// whole, wrapped on the large card; else the station name) and the signal. A slot in the band while another has
 /// the broadcast says where it plays instead (BCR-22).
@@ -122,7 +242,9 @@ pub(crate) fn bcast_shown(app: &App, live: &LiveAll, s: u8) -> (bool, u8, u8, Bu
     }
 }
 
-fn bcast_card(app: &mut App, lcd: &mut impl Panel, live: &LiveAll, s: u8, y: i32, big: bool) {
+/// BCR-26.9 (ferrite#178): on a channel with a name (as 0 2 4 shows it), the name goes beside the frequency, at the
+/// right (the SNR's place on the large card, the stereo tag's on the small one); the frequency stays large.
+fn bcast_card(app: &mut App, lcd: &mut impl Panel, live: &LiveAll, s: u8, y: i32, big: bool, name: &Buf<16>) {
     let p = s as usize;
     let f = (app.tuned_freq(s) / 1000) as u16;
     let mine = app.bcast_slot() == Some(s);
@@ -136,16 +258,25 @@ fn bcast_card(app: &mut App, lcd: &mut impl Panel, live: &LiveAll, s: u8, y: i32
         let _ = uwrite!(snr_t, "SNR {} dB", snr);
     }
     let heard = app.bcast_heard(live) && mine;
+    let nb = name.as_bytes();
     if big {
-        // The frequency row: MHz at 28 px, the stereo tag and SNR at the right.
-        if app.dirty(R_FREQ + p, Mix::new().n(f as u32 | (stereo as u32) << 16).b(snr_t.as_bytes()).get()) {
+        // The frequency row: MHz at 28 px, the stereo tag and SNR at the right; on a named channel the name in
+        // the SNR's place (BCR-26.9).
+        if app.dirty(R_FREQ + p, Mix::new().n(f as u32 | (stereo as u32) << 16).b(snr_t.as_bytes()).b(nb).get()) {
             canvas::banded(lcd, 14, y + 26, 212, 35, SURFACE, |lcd| {
                 let x2 = 15 + lcd.text4_rows(15, y + 56, fb.as_bytes(), &DIG_28, TEXT, SURFACE, y + 26, y + 61);
                 lcd.text4(x2 + 5, y + 56, b"MHz", &UI_12B, SUB, SURFACE);
                 if stereo {
                     w::tag(lcd, 226, y + 28, b"STEREO", SUB, SURFACE);
                 }
-                w::field(lcd, 140, 86, y + 44, y + 61, y + 57, snr_t.as_bytes(), const { &w::st(&UI_12, SUB, SURFACE, Align::Right) });
+                if nb.is_empty() {
+                    w::field(lcd, 140, 86, y + 44, y + 61, y + 57, snr_t.as_bytes(), const { &w::st(&UI_12, SUB, SURFACE, Align::Right) });
+                } else {
+                    // BCR-26.9: right after "MHz" (21 px) and a gap, to the card's edge; cut to fit
+                    let x = x2 + 5 + 21 + 10;
+                    let wd = 226 - x;
+                    w::field(lcd, x, wd, y + 44, y + 61, y + 57, w::fit(nb, &UI_15B, wd), const { &w::st(&UI_15B, TEXT, SURFACE, Align::Right) });
+                }
             });
         }
         // Three lines of RDS: 64 characters wrap into them.
@@ -162,19 +293,28 @@ fn bcast_card(app: &mut App, lcd: &mut impl Panel, live: &LiveAll, s: u8, y: i32
         }
         // The signal: the FM screen's scale, green while it plays.
         let lit = (rssi as u32 * w::METER_SEGS as u32 / 70).min(w::METER_SEGS as u32) as u8;
-        let old = app.drawn.meter[p].filter(|&(_, o)| o == heard).map(|(l, _)| l);
-        if app.drawn.meter[p] != Some((lit, heard)) {
+        let old = app.drawn.meter[p].filter(|&(_, o, k)| o == heard && k == 0).map(|(l, _, _)| l);
+        if app.drawn.meter[p] != Some((lit, heard, 0)) {
             w::meter(lcd, 14, y + 109, old, lit, if heard { GREEN } else { DIM }, SURFACE);
-            app.drawn.meter[p] = Some((lit, heard));
+            app.drawn.meter[p] = Some((lit, heard, 0));
         }
     } else {
         app.drawn.meter[p] = None;
-        if app.dirty(R_FREQ + p, Mix::new().n(f as u32 | (stereo as u32) << 16).get()) {
+        if app.dirty(R_FREQ + p, Mix::new().n(f as u32 | (stereo as u32) << 16).b(nb).get()) {
             canvas::banded(lcd, 14, y + 25, 212, 25, SURFACE, |lcd| {
-                let x2 = 15 + lcd.text4_rows(15, y + 45, fb.as_bytes(), &DIG_26, TEXT, SURFACE, y + 25, y + 50);
-                lcd.text4(x2 + 5, y + 45, b"MHz", &UI_12B, SUB, SURFACE);
-                if stereo {
-                    w::tag(lcd, 226, y + 30, b"STEREO", SUB, SURFACE);
+                if nb.is_empty() {
+                    let x2 = 15 + lcd.text4_rows(15, y + 45, fb.as_bytes(), &DIG_26, TEXT, SURFACE, y + 25, y + 50);
+                    lcd.text4(x2 + 5, y + 45, b"MHz", &UI_12B, SUB, SURFACE);
+                    if stereo {
+                        w::tag(lcd, 226, y + 30, b"STEREO", SUB, SURFACE);
+                    }
+                } else {
+                    // BCR-26.9: the frequency large, the name at its right in the stereo tag's place
+                    let x2 = 15 + lcd.text4_rows(15, y + 45, fb.as_bytes(), &DIG_26, TEXT, SURFACE, y + 25, y + 50);
+                    lcd.text4(x2 + 5, y + 45, b"MHz", &UI_12B, SUB, SURFACE);
+                    let x = x2 + 5 + 21 + 10;
+                    let wd = 226 - x;
+                    w::field(lcd, x, wd, y + 25, y + 50, y + 45, w::fit(nb, &UI_15B, wd), const { &w::st(&UI_15B, TEXT, SURFACE, Align::Right) });
                 }
             });
         }
@@ -194,7 +334,7 @@ fn bcast_card(app: &mut App, lcd: &mut impl Panel, live: &LiveAll, s: u8, y: i32
 fn aprs_card(app: &mut App, lcd: &mut impl Panel, data: &dyn Data, s: u8, y: i32, big: bool) {
     use crate::aprs::Holder;
     let p = s as usize;
-    let f = app.aprs_freq();
+    let f = app.c_freq(); // DEC-20: the pager frequency in Pager mode
     let Some(k) = app.aprs_card_as(data, big) else { return };
     app.drawn.meter[p] = None;
     if big {
@@ -205,9 +345,11 @@ fn aprs_card(app: &mut App, lcd: &mut impl Panel, data: &dyn Data, s: u8, y: i32
         let (n, h) = k.counts.unwrap_or_default();
         let mut hr = Buf::<16>::new();
         let mut cnt = Buf::<16>::new();
-        if k.holder == Holder::Kiss {
-            cnt = k.right;
-        } else {
+        // APRS-29.2: Tracker decodes nothing, so no counts
+        let tracker = k.holder == Holder::Beacon;
+        if matches!(k.holder, Holder::Kiss | Holder::Pager) {
+            cnt = k.right; // DEC-20.1: the pages
+        } else if !tracker {
             let _ = uwrite!(cnt, "{} heard", n);
             let _ = uwrite!(hr, " \u{b7} {} /hr", h);
         }
@@ -224,16 +366,22 @@ fn aprs_card(app: &mut App, lcd: &mut impl Panel, data: &dyn Data, s: u8, y: i32
             });
         }
         // APRS-17.2.2 – 17.2.4: the newest station, then unread messages or the next station; KISS its frames.
-        let msg = k.unread > 0;
+        let msg = k.unread > 0 && !tracker;
         let mut mt = Buf::<32>::new();
         if msg {
-            let _ = uwrite!(mt, "{} new from {}", k.unread, crate::screens::lists::Txt(k.unread_from.as_bytes()));
+            if k.holder == Holder::Pager {
+                let _ = uwrite!(mt, "{} new page{}", k.unread, if k.unread == 1 { "" } else { "s" }); // DEC-22
+            } else {
+                let _ = uwrite!(mt, "{} new from {}", k.unread, crate::screens::lists::Txt(k.unread_from.as_bytes()));
+            }
         }
-        let kiss = k.holder == Holder::Kiss;
-        let first = if kiss { k.line.as_bytes() } else { app.nothing_heard(data).as_bytes() };
+        // DEC-20.1: the pager card is drawn as KISS's: its line, no stations or beacon fate
+        let kiss = matches!(k.holder, Holder::Kiss | Holder::Pager);
+        // KISS its frames; Tracker its interval and position source (APRS-29.2: no stations, it decodes nothing)
+        let first = if kiss || tracker { k.line.as_bytes() } else { app.nothing_heard(data).as_bytes() };
         if app.dirty(R_INFO + p, Mix::new().any(&k.rows[..2]).h(&k.rows_n.min(2)).h(&mt).h(&first).get()) {
             canvas::banded(lcd, 14, y + 52, 212, 34, SURFACE, |lcd| {
-                if k.rows_n == 0 || kiss {
+                if k.rows_n == 0 || kiss || tracker {
                     w::field(lcd, 15, 211, y + 52, y + 69, y + 65, first, const { &w::st(&UI_12, SUB, SURFACE, Align::Left) });
                 } else {
                     station_row(lcd, y + 52, &k.rows[0], true);
@@ -242,7 +390,7 @@ fn aprs_card(app: &mut App, lcd: &mut impl Panel, data: &dyn Data, s: u8, y: i32
                     w::field(lcd, 15, 18, y + 69, y + 86, y + 82, b"", const { &w::st(&UI_12, SUB, SURFACE, Align::Left) });
                     w::envelope(lcd, 15, y + 73, VIOLET);
                     w::field(lcd, 33, 193, y + 69, y + 86, y + 82, w::fit(mt.as_bytes(), &UI_12, 193), const { &w::st(&UI_12, VIOLET, SURFACE, Align::Left) });
-                } else if k.rows_n > 1 && !kiss {
+                } else if k.rows_n > 1 && !kiss && !tracker {
                     station_row(lcd, y + 69, &k.rows[1], false);
                 }
             });
@@ -250,10 +398,9 @@ fn aprs_card(app: &mut App, lcd: &mut impl Panel, data: &dyn Data, s: u8, y: i32
         // APRS-17.2.3: our last beacon's fate; before any beacon this power-on a third station (beacons alone: the
         // interval and the position's source).
         let third = if msg { 1 } else { 2 };
-        let (ft, fc) = if !k.fate.is_empty() && !kiss {
+        // DEC-20.1: the pager's third row counts its hidden pages
+        let (ft, fc) = if !k.fate.is_empty() && (!kiss || k.holder == Holder::Pager) {
             (k.fate.as_bytes(), if k.fate_warn { AMBER } else { SUB })
-        } else if k.holder == Holder::Beacon {
-            (k.line.as_bytes(), if k.line_warn { AMBER } else { SUB })
         } else {
             (&b""[..], SUB)
         };
@@ -341,6 +488,10 @@ fn bottom_row(lcd: &mut impl Panel, y0: i32, t: &[u8], c: u16, fix_note: bool, p
 }
 
 impl View for Home {
+    fn own_side1(self) -> bool {
+        true
+    }
+
     /// KEY-19: ◀▶ step the band or zone (NAV-2).
     fn own_arrows(self) -> bool {
         true
@@ -381,6 +532,10 @@ impl View for Home {
                 // APRS-17.3 (decisions 181, 257): OK (MENU) or hold MENU on the APRS slot opens the APRS list on the
                 // row the hint bar names, one more OK runs it; a digit opens its row (OK 1: messages); 0 there is
                 // still the full menu (MENU-25), so MENU 0 paths work as ever.
+                // DEC-21: in Pager mode the pager list, on Pages
+                (Key::Menu, Short | Long) if app.pager_on() => {
+                    return app.open_screen(Screen::Options(super::opts::Options { of: super::opts::Of::PagerCard, row: 0, confirm: false }));
+                }
                 (Key::Menu, Short | Long) => {
                     let row = if app.aprs_holder() == Some(crate::aprs::Holder::Beacon) { super::opts::APRS_ROW_BEACON_NOW } else { super::opts::APRS_ROW_HEARD };
                     return app.open_screen(Screen::Options(super::opts::Options { of: super::opts::Of::AprsCard, row, confirm: false }));
@@ -391,9 +546,9 @@ impl View for Home {
                 // MENU-34: hold ABC on the APRS slot opens its quick page, whatever holds C
                 (Key::Slot, Long) => return app.open_screen(super::qgrid::Page::Aprs.screen()),
                 // APRS-17.8: hold V/M on the APRS slot sends a beacon (a hold, so a bump never transmits)
-                (Key::VfoMem, Long) => return super::opts::beacon_now(app, store),
-                // a tap says how (KISS holds C with no beacons: its refusal, below)
-                (Key::VfoMem, Short) if app.aprs_holder() != Some(crate::aprs::Holder::Kiss) => {
+                (Key::VfoMem, Long) if !app.pager_on() => return super::opts::beacon_now(app, store),
+                // a tap says how (KISS and Pager hold C with no beacons: their refusal, below)
+                (Key::VfoMem, Short) if !matches!(app.aprs_holder(), Some(crate::aprs::Holder::Kiss | crate::aprs::Holder::Pager)) => {
                     app.show_toast(b"Hold V/M", b"to send a beacon", false);
                     return;
                 }
@@ -425,23 +580,48 @@ impl View for Home {
             (Key::Left | Key::Right, Short) if app.bcast_slot() == Some(app.active) && !app.slots[app.active as usize].on_channel() => {
                 app.fm_seek(e.key == Key::Right)
             }
+            // BCR-25.1 (ferrite#154, #95): a hold that starts on the broadcast VFO steps one band, to the neighbour,
+            // and its further repeats do nothing; a hold elsewhere repeats through the bands as ever (KEY-4)
+            (Key::Left | Key::Right, Repeat) if !app.slots[app.active as usize].on_channel() => {
+                let m = app.keys.mark(e.key);
+                if m != HOLD_OFF_BCAST {
+                    let off = m == 0 && app.bcast_slot() == Some(app.active);
+                    group(app, if e.key == Key::Right { 1 } else { -1 }, store);
+                    app.keys.set_mark(e.key, if off { HOLD_OFF_BCAST } else { HOLD_STEPPED });
+                }
+            }
             (Key::Left | Key::Right, Short | Repeat) => group(app, if e.key == Key::Right { 1 } else { -1 }, store),
             (Key::Slot, Short) => {
                 // NAV-5
+                let old = app.active;
                 app.active = (app.active + 1) % SLOTS as u8;
                 app.out.push(RadioCmd::Active(app.active));
+                app.monitor_off_leaving(old); // SQL-14.1
             }
             (Key::Slot, Long) if app.slots[app.active as usize].on_channel() => app.screen = Screen::ChEdit(super::chedit::ChEdit { cell: 0 }), // EDIT-2
             (Key::Slot, Long) => app.screen = Screen::Edit(super::edit::Edit { cell: 0 }), // EDIT-1
             (Key::VfoMem, Short) => toggle_vfo(app, store),
             (Key::VfoMem, Long) => app.open(Dest::Zones), // KEY-26: the zone list, in VFO and channel mode alike
             (Key::Hash, Short) => {
-                if app.watched_rx() {
+                // ferrite#134: with the strip paused and a watched slot receiving, # is the watch's pause (WATCH-6)
+                if app.strip_pausable() && !(app.strip_paused && app.watched_rx()) {
+                    // MODE-5.1 (ferrite#120): single + scope: # pauses the strip, so the watch and APRS have the
+                    // receiver; # again sweeps (this view's # is the pause, not the quick help)
+                    app.strip_paused = !app.strip_paused;
+                    if app.strip_paused {
+                        app.show_toast(b"Scope paused", b"APRS, watch on", false);
+                    } else {
+                        app.show_toast(b"Scope on", b"# pauses it", false);
+                    }
+                } else if app.watched_rx() {
                     // HOME-10, WATCH-6
                     let pause = app.set.pause_s(); // 0 1 6 1
                     app.paused_until = Some(app.now.wrapping_add(pause as u32 * 1000));
                     app.out.push(RadioCmd::PauseWatch(pause));
-                    app.show_toast(b"Watch paused", b"for 1 min", false);
+                    // WATCH-6: the time 0 1 6 1 set, not always a minute
+                    let mut t = Buf::<12>::from(b"for ");
+                    t.push(app.set.pause_name().as_bytes());
+                    app.show_toast(b"Watch paused", t.as_bytes(), false);
                 } else {
                     // HOME-10: the quick help, its first page the holds; # goes on through the help pages,
                     // BACK home (the Status page is MENU 0 0 since decision 376)
@@ -455,20 +635,7 @@ impl View for Home {
             // KEY-22: SIDE2 held alone opens the frequency counter when it comes up; SIDE2 + knob or ▲▼ (big
             // steps) never does, whenever the knob turns.
             (Key::Side(2), LongUp) => app.open(Dest::Counter),
-            (Key::Side(1), Short) if app.off_refuse(app.active) => {} // HOME-15.4
-            (Key::Side(1), Short) => {
-                // A tap latches monitor on the active slot until tapped again; its card says MON.
-                let a = app.active;
-                app.monitor ^= 1 << a;
-                let on = app.monitor & 1 << a != 0;
-                app.out.push(RadioCmd::Monitor { slot: a, on });
-                app.show_toast(b"Monitor", if on { b"on: tap SIDE1 again" } else { b"off" }, false);
-            }
-            // SQL-9.1: held alone, the squelch is open while SIDE1 is held (App::tick_keys closes it at the release).
-            (Key::Side(1), Long) if app.monitor & 1 << app.active == 0 => {
-                app.mon_held = app.active + 1;
-                app.out.push(RadioCmd::Monitor { slot: app.active, on: true });
-            }
+            (Key::Side(1), Short | Long) => app.monitor_key(e.press), // SQL-9
             // KEY-18, SCAN-11: on a scanning slot \* skips the hit, as on the scan screen; otherwise quick mute.
             (Key::Star, Short) if app.scan_mask & 1 << app.active != 0 => super::scan::skip(app, app.active),
             (Key::Star, Short) => quick_mute(app), // HOME-15
@@ -507,12 +674,29 @@ impl View for Home {
             return Hints::new(&[("#", "Hold: unlock")]);
         }
         let group = if app.slots[app.active as usize].on_channel() { "Zone" } else { "Band" };
-        let mid = if app.watched_rx() { ("#", "Pause") } else { ("OK", "Quick") };
+        // MODE-5.1: in single + scope # is the strip's pause and says which way it goes
+        let mid = if app.strip_pausable() && !(app.strip_paused && app.watched_rx()) {
+            ("#", if app.strip_paused { "Scope" } else { "Pause" })
+        } else if app.watched_rx() {
+            ("#", "Pause")
+        } else {
+            ("OK", "Quick")
+        };
         if app.aprs_slot(app.active) {
             // APRS-17 (decision 181): OK leads to the heard list, or with beacons alone to Beacon now; # pauses
             // watch while a watched slot is receiving (WATCH-6), else hold MENU is the APRS page.
-            let ok = if app.aprs_holder() == Some(crate::aprs::Holder::Beacon) { ("OK", "Send") } else { ("OK", "Heard") };
-            let third = if app.watched_rx() { ("#", "Pause") } else { ("Hold MENU", "APRS") };
+            let ok = match app.aprs_holder() {
+                Some(crate::aprs::Holder::Beacon) => ("OK", "Send"),
+                Some(crate::aprs::Holder::Pager) => ("OK", "Pages"), // DEC-21
+                _ => ("OK", "Heard"),
+            };
+            let third = if app.watched_rx() {
+                ("#", "Pause")
+            } else if app.pager_on() {
+                ("Hold MENU", "Pager")
+            } else {
+                ("Hold MENU", "APRS")
+            };
             return Hints::new(&[("ABC", "Next"), ok, third]); // the key as it is marked
         }
         let a = app.active;
@@ -525,6 +709,20 @@ impl View for Home {
 
 /// [`Home`]'s drawing, on the panel or in a band.
 fn render(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>) {
+    // HOME-3.1: the layout changed while home is up (from the terminal or Console: the menu's way goes through a
+    // screen change, which clears): the whole area cleared and every region forgotten, as a new page. The cards
+    // stayed behind under the strip's one card before. On a fresh screen (regions all forgotten) nothing more.
+    // Low Power Mode's home keeps its own page state in R_PAGE (lowpower.rs); leaving it clears once from here.
+    let key = Mix::new().h(&app.home_layout()).get() | 1;
+    let was = app.drawn.hash[R_PAGE];
+    if was != key && app.home_layout() != crate::lpm::HOME_LOW_POWER {
+        if was != 0 {
+            lcd.fill(0, w::SBAR_H, 240, w::HINT_Y - w::SBAR_H, BG);
+            app.drawn.hash[R_HINT + 1..R_PAGE].fill(0);
+            app.drawn.meter = [None; SLOTS];
+        }
+        app.drawn.hash[R_PAGE] = key;
+    }
     // HOME-3: the other two layouts draw differently; the keys are the same.
     match app.home_layout() {
         crate::lpm::HOME_LOW_POWER => return super::lowpower::render(app, lcd, cx), // PWR-24.7
@@ -786,7 +984,7 @@ fn draw_card(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>, 
     let mut clr = Buf::<16>::new();
     let mut clr_c = AMBER;
     let c = app.slots[s as usize].clar;
-    let tagged = matches!(state, "RX" | "TX" | "MON" | "FM");
+    let tagged = matches!(state, "RX" | "TX" | "MON" | "WFM");
     if let Some((t, ab)) = app.aprs_priority().filter(|_| aprs) {
         clr.set(t.as_bytes());
         clr_c = if ab { AMBER } else { SUB };
@@ -882,24 +1080,26 @@ fn draw_card(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>, 
         return;
     }
     if kind == 2 {
-        bcast_card(app, lcd, live, s, y, big);
+        let name = app.card_name(s, live, cx.store); // BCR-26.9: a saved channel's name, as other cards
+        bcast_card(app, lcd, live, s, y, big, &name);
         return;
     }
     let f = app.shown_freq(s, live);
+    let fl = app.label(s, f); // VFO-18.2
     // Channel mode puts the name first, the frequency small under it (HOME-4); a VFO, a scan or a channel
     // without a name shows the frequency large.
     let name = app.card_name(s, live, cx.store);
     if big {
-        if let Some(clear) = app.dirty_shape(R_FREQ + p, Mix::new().h(&f).h(&name).get(), name.is_empty()) {
+        if let Some(clear) = app.dirty_shape(R_FREQ + p, Mix::new().h(&fl).h(&name).get(), name.is_empty()) {
             redraw_box!(clear, lcd, (15, y + 28, 211, 49, SURFACE), {
                 if name.is_empty() {
-                    w::freq(lcd, 15, 226, y + 67, f, &DIG_46, &DIG_28, FREQ, SUB, SURFACE);
+                    w::freq(lcd, 15, 226, y + 67, fl, &DIG_46, &DIG_28, FREQ, SUB, SURFACE);
                 } else {
                     // 26 px when the whole name fits (13 characters), else 22 px (16 always fit).
                     let nb = name.as_bytes();
                     let (font, base) = if text4_width(nb, &NAME_26) <= 211 { (&NAME_26, y + 54) } else { (&NAME_22, y + 52) };
                     w::field(lcd, 15, 211, y + 29, y + 60, base, w::fit(nb, font, 211), &w::st(font, TEXT, SURFACE, Align::Left));
-                    w::freq(lcd, 15, 226, y + 75, f, &DIG_17, &DIG_17, SUB, SUB, SURFACE);
+                    w::freq(lcd, 15, 226, y + 75, fl, &DIG_17, &DIG_17, SUB, SUB, SURFACE);
                 }
             });
         }
@@ -933,14 +1133,15 @@ fn draw_card(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>, 
                 w::field(lcd, 212, 21, y + 103, y + 120, y + 117, st.as_bytes(), const { &w::st(&UI_12B, TEXT, SURFACE, Align::Right) });
             }
         }
-        // S-meter: only the segments that changed (HOME-6, HOME-7).
+        // S-meter: only the segments that changed (HOME-6, HOME-7), with the held peak above the bar.
         if !dbm {
             let lit = w::meter_level(lv.rssi);
+            let peak = app.meter_peak(s, live, lit);
             let col = if lv.squelch_open { GREEN } else { DIM };
-            let old = app.drawn.meter[p].filter(|&(_, o)| o == lv.squelch_open).map(|(l, _)| l);
-            if app.drawn.meter[p] != Some((lit, lv.squelch_open)) {
-                w::meter(lcd, 14, y + 109, old, lit, col, SURFACE);
-                app.drawn.meter[p] = Some((lit, lv.squelch_open));
+            let old = app.drawn.meter[p].filter(|&(_, o, _)| o == lv.squelch_open).map(|(l, _, k)| (l, k));
+            if app.drawn.meter[p] != Some((lit, lv.squelch_open, peak)) {
+                w::meter_peak(lcd, 14, y + 109, old, (lit, peak), col, SURFACE);
+                app.drawn.meter[p] = Some((lit, lv.squelch_open, peak));
             }
         }
     } else {
@@ -949,16 +1150,16 @@ fn draw_card(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>, 
         if lv.scanning {
             let _ = uwrite!(right, "{} hits", lv.hits);
         } else if !name.is_empty() {
-            right.set(w::freq3(f).as_bytes());
+            right.set(w::freq3(fl).as_bytes());
         }
         let (x, c) = if name.is_empty() { (130, TEXT) } else { (170, SUB) };
         let info = app.dirty(R_INFO + p, Mix::new().h(&right).get());
-        let freq = app.dirty_shape(R_FREQ + p, Mix::new().h(&f).h(&name).get(), name.is_empty());
+        let freq = app.dirty_shape(R_FREQ + p, Mix::new().h(&fl).h(&name).get(), name.is_empty());
         if let Some(clear) = freq {
             // A new layout redraws the row in bands with the right-hand text, which shares it.
             redraw_box!(clear, lcd, (15, y + 25, 211, 24, SURFACE), {
                 if name.is_empty() {
-                    w::freq(lcd, 15, 130, y + 45, f, &DIG_26, &DIG_17, TEXT, SUB, SURFACE);
+                    w::freq(lcd, 15, 130, y + 45, fl, &DIG_26, &DIG_17, TEXT, SUB, SURFACE);
                 } else {
                     // The 22 px name when it fits beside the frequency, else 15 px bold.
                     let nb = name.as_bytes();
@@ -978,7 +1179,7 @@ fn draw_card(app: &mut App, lcd: &mut canvas::Band, cx: &Cx<impl ChannelStore>, 
         let mut cols = [Buf::<16>::new(), Buf::<16>::new(), Buf::<16>::new()];
         if lv.scanning {
             let c = &mut cols[0];
-            c.set(slot::MODES[cfg.mode as usize % 6].as_bytes());
+            c.set(slot::MODES[cfg.mode as usize % slot::MODES.len()].as_bytes());
             if lv.hits > 0 && lv.last_hit != f {
                 let mut b = Buf::<16>::new();
                 b.set(b"last ");
@@ -1021,9 +1222,9 @@ pub(crate) fn step(app: &mut App, d: i32, big: bool, store: &impl ChannelStore) 
             return;
         }
         let mut p = (pos as i32 + d * if big { 10 } else { 1 }).rem_euclid(n);
-        // CHAN-26: HF channels are HF mode's; stepping goes past them
+        // CHAN-26: channels below 18 MHz are HF mode's; stepping goes past them
         for _ in 0..n {
-            if app.zat(store, z, p as u16).is_some_and(|c| !c.is_hf()) {
+            if app.zat(store, z, p as u16).is_some_and(|c| !c.hf_mode_only()) {
                 break;
             }
             p = (p + d.signum()).rem_euclid(n);
@@ -1036,7 +1237,13 @@ pub(crate) fn step(app: &mut App, d: i32, big: bool, store: &impl ChannelStore) 
         let step = if big { 100_000 } else { fm_step.unwrap_or(STEPS[s.cfg.step as usize % STEPS.len()].0 as i32) };
         // Plain steps from where it is (146.520 stays on its 5 kHz raster with a 12.5 kHz step); snapping to
         // the step is for typed entry (VFO-12). Kept inside what the chips tune.
-        let f = (s.vfo as i32 + d * step).clamp(mhz(1) as i32 + 80_000, mhz(1300) as i32) as Freq10;
+        // VFO-18.1: the 8.33 kHz step moves channel to channel on its grid (25 kHz / 3), not by a flat 8.330 kHz
+        let to = if !big && fm_step.is_none() && s.cfg.step == crate::slot::STEP_833 {
+            crate::slot::step_833(s.vfo, d) as i32
+        } else {
+            s.vfo as i32 + d * step
+        };
+        let f = to.clamp(mhz(1) as i32 + 80_000, mhz(1300) as i32) as Freq10;
         let from = s.vfo;
         (s.vfo, s.clar) = (f, 0); // VFO-22: a retune clears the clarifier
         s.mem[band_near(f)] = f;
@@ -1047,6 +1254,11 @@ pub(crate) fn step(app: &mut App, d: i32, big: bool, store: &impl ChannelStore) 
         }
     }
 }
+
+/// BCR-25.1: an ◀▶ hold on a home VFO that has stepped a band (its mark on the key tracker)...
+const HOLD_STEPPED: u8 = 1;
+/// ...and one that started on the broadcast VFO and stepped off it: its further repeats do nothing.
+const HOLD_OFF_BCAST: u8 = 2;
 
 /// ◀▶ on home: next band in VFO mode (NAV-2), next zone with channels in channel mode (NAV-1, CHAN-11); Local,
 /// when on, after the last stored zone (CHAN-34).
@@ -1079,10 +1291,10 @@ pub(crate) fn group(app: &mut App, d: i32, store: &impl ChannelStore) {
         let nb = (b as i32 + d).rem_euclid(BANDS.len() as i32) as usize;
         s.vfo = s.mem[nb];
         s.cfg.mode = crate::slot::band_mode(nb, region);
-        s.cfg.narrow = s.cfg.mode == 1;
+        s.cfg.narrow = crate::slot::mode_narrow(s.cfg.mode);
         s.cfg.step = crate::slot::band_step(nb, region);
         if s.cfg.offset != 0 && !s.cfg.split {
-            s.cfg.offset = s.cfg.offset.signum() * BANDS[nb].shift; // a split's TX stays where it is
+            s.cfg.offset = s.cfg.offset.signum() * crate::slot::band_shift(nb, region); // a split's TX stays where it is
         }
         app.hf_starts_low(a as u8, from); // TX-36
         app.send_slot(a as u8);
@@ -1132,15 +1344,15 @@ pub(crate) fn head_right_w(big: bool, state: &str, clr: &Buf<16>) -> i32 {
     }
     match state {
         "RX muted" => beside(32 + muted - 8), // HOME-15.3: the RX tag and "Muted" left of it
-        "RX" | "TX" | "MON" | "FM" => (text4_width(state.as_bytes(), &UI_12B) + 10).max(if cw > 0 { 32 + cw } else { 0 }),
+        "RX" | "TX" | "MON" | "WFM" => (text4_width(state.as_bytes(), &UI_12B) + 10).max(if cw > 0 { 32 + cw } else { 0 }),
         "idle" => cw,
         _ => beside(text4_width(state.as_bytes(), &UI_12)),
     }
 }
 
-/// The first channel in a zone a home slot can sit on: not an HF channel (CHAN-26); Local's nearest (CHAN-34).
+/// The first channel in a zone a home slot can sit on: not one below 18 MHz (CHAN-26); Local's nearest (CHAN-34).
 pub(crate) fn first_slot_channel(app: &App, store: &impl ChannelStore, z: ZoneId) -> Option<u16> {
-    (0..app.zlen(store, z)).find(|&i| app.zat(store, z, i).is_some_and(|c| !c.is_hf()))
+    (0..app.zlen(store, z)).find(|&i| app.zat(store, z, i).is_some_and(|c| !c.hf_mode_only()))
 }
 
 fn toggle_vfo(app: &mut App, store: &impl ChannelStore) {
@@ -1209,7 +1421,7 @@ mod tests {
         let head = "999 \u{b7} WWWWWWWWWWWWWWWW";
         let hw = |big: bool, state: &str, clr: &[u8]| (226 - 6 - super::head_right_w(big, state, &Buf::from(clr)) - 34).max(120);
         let need = text4_width(head.as_bytes(), &UI_12);
-        for st in ["idle", "RX", "MON", "FM"] {
+        for st in ["idle", "RX", "MON", "WFM"] {
             assert!(need <= hw(true, st, b""), "large card, {st}: {need} > {}", hw(true, st, b""));
         }
         // ("scanning" heads "SCAN · band": no zone name)

@@ -1,0 +1,3 @@
+dac beep 1000
+speaker 1
+speaker 0

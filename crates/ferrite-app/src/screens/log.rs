@@ -33,6 +33,12 @@ impl Log {
         Log { cur: Cursor::default(), filter: 0, detail: false }
     }
 
+    /// DEC-22: Pages, the log on its POCSAG filter.
+    pub fn pages() -> Self {
+        let i = Src::ALL.iter().position(|&s| s == Src::Pocsag).unwrap_or(0);
+        Log { filter: i as u8 + 1, ..Log::new() }
+    }
+
     fn src(self) -> Option<Src> {
         self.filter.checked_sub(1).map(|i| Src::ALL[i as usize])
     }
@@ -79,7 +85,9 @@ impl View for Log {
             (Key::Left | Key::Right, Short | Repeat) => self.knob(app, if e.key == Key::Right { 1 } else { -1 }, store),
             (Key::Menu, Short) if !self.detail && sel.is_some() => {
                 d.request(Op::Read(self.cur.sel));
-                app.log_unread = app.log_unread.saturating_sub(sel.is_some_and(|e| e.unread) as u8);
+                if let Some(e) = sel {
+                    app.event_read(&e); // INBOX-7, DEC-22
+                }
                 app.screen = Screen::Log(Log { detail: true, ..self });
             }
             // INBOX-10: Go
@@ -98,12 +106,25 @@ impl View for Log {
         let cur = self.cur.step(d, n, ROWS2, &keep(store, self.src()));
         if self.detail && cur.sel != self.cur.sel {
             store.data().request(Op::Read(cur.sel));
+            if let Some(e) = store.data().event(cur.sel) {
+                app.event_read(&e); // INBOX-7, DEC-22
+            }
         }
         app.screen = Screen::Log(Log { cur, ..self });
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         let data = cx.store.data();
+        if !self.detail && self.filter != 0 {
+            // DEC-22: opened on a filter (Pages) the cursor starts on the first event the filter keeps
+            let k = keep(cx.store, self.src());
+            let first = Cursor::first(data.events(), &k);
+            if !k(self.cur.sel) && k(first.sel) {
+                let s = Log { cur: first, ..self };
+                app.screen = Screen::Log(s);
+                return s.render(app, lcd, cx);
+            }
+        }
         app.page(lcd, self.detail);
         if !app.gate((self, data.version(), cx.dev.clock_min)) {
             return;
@@ -138,7 +159,7 @@ impl View for Log {
         let rows = self.cur.rows(n, ROWS2, &k, |row, i| {
             if let Some(e) = data.event(i) {
                 let (mut t, mut sub, mut time, mut f) = (Buf::<24>::new(), Buf::<48>::new(), Buf::<12>::new(), Buf::<16>::new());
-                title(&e, &mut t);
+                title(&e, &mut t, true);
                 summary(&e, &mut sub);
                 clock_text(cx.dev.clock_min, e.ago_s, &mut time);
                 mhz_text(e.freq, &mut f);
@@ -180,13 +201,14 @@ fn is_distress(e: &Event) -> bool {
     e.src == Src::Dsc && e.x == 3
 }
 
-/// The row's title: who or what.
-fn title(e: &Event, b: &mut Buf<24>) {
+/// The row's title: who or what. On a list's row a page's capcode is the number alone (DEC-22: the row's tag says
+/// POCSAG); the detail names it.
+fn title(e: &Event, b: &mut Buf<24>, row: bool) {
     b.clear();
     match e.src {
         Src::Aprs | Src::Ais | Src::Gps => b.push(e.name.as_bytes()),
         Src::Pocsag => {
-            let _ = uwrite!(b, "Capcode {}", e.id);
+            let _ = if row { uwrite!(b, "{}", e.id) } else { uwrite!(b, "Capcode {}", e.id) };
         }
         Src::Same => b.push(same(e.text.as_bytes()).event.as_bytes()),
         Src::Dsc => {
@@ -293,7 +315,7 @@ fn same(h: &[u8]) -> Same<'_> {
 /// C2: the event's fields by type (chapter 27, "Event detail").
 fn detail(app: &mut App, lcd: &mut impl Panel, e: &Event, cx: &Cx<impl ChannelStore>) {
     let (mut t, mut time, mut age) = (Buf::<24>::new(), Buf::<12>::new(), Buf::<12>::new());
-    title(e, &mut t);
+    title(e, &mut t, false);
     clock_text(cx.dev.clock_min, e.ago_s, &mut time);
     age_text(e.ago_s, &mut age);
     let top = Row2 { tag: e.src.name().as_bytes(), title: t.as_bytes(), big: e.src == Src::Aprs, right: time.as_bytes(), sub: e.src_text(), tag_w: 58, ..Row2::default() };

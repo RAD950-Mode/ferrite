@@ -67,11 +67,13 @@ pub struct Needs {
     pub rad950_time: bool,
     /// (f) RAD950 needs an onboard GPS position fix while active with GPS grid enabled.
     pub rad950_pos: bool,
+    /// (g) The satellite screens open (or under their options) with no fixed position: passes need one.
+    pub sat: bool,
 }
 
 impl Needs {
     pub fn any(&self) -> bool {
-        self.aprs || self.screen || self.alarm || self.clock || self.rad950_time || self.rad950_pos
+        self.aprs || self.screen || self.alarm || self.clock || self.rad950_time || self.rad950_pos || self.sat
     }
 }
 
@@ -81,12 +83,13 @@ pub fn needs(app: &crate::App, alarm: bool) -> Needs {
     let c = app.aprs_cfg();
     let rad950 = app.rad950_open();
     Needs {
-        aprs: app.aprs_on() && (c.mode() != 0 || c.after_voice) && !set.fixed_on,
+        aprs: app.aprs_positions() && (c.mode() != 0 || c.after_voice) && !set.fixed_on,
         screen: matches!(app.screen(), crate::Screen::Gps(_)),
         alarm,
         clock: set.clock_gps,
         rad950_time: rad950,
         rad950_pos: rad950 && app.rad950_wants_gps_grid(),
+        sat: app.sat_open() && !set.fixed_on,
     }
 }
 
@@ -150,7 +153,7 @@ pub fn demand(app: &crate::App, data: &dyn Data, alarm: bool, now_ms: u32) -> Gp
     let watch = alarm || matches!(app.screen(), crate::Screen::Gps(_)) || app.rad950_open();
     let sky = matches!(app.screen(), crate::Screen::Gps(g) if matches!(g.page, Page::Position | Page::Satellites));
     let (mut track, mut beacon_at) = (false, None);
-    if app.aprs_on() {
+    if app.aprs_positions() {
         let c = data.aprs_cfg();
         track = c.smart();
         // Due now or overdue (waiting for a fix, the relay or a callsign) holds nothing: the minute wakes bring the fix.
@@ -703,6 +706,39 @@ mod tests {
         assert!(!a.armed(100), "no waypoint being gone to: a stored waypoint alone is not a need");
         a.target(Some((0, Pos { lat: 0, lon: 0 })));
         assert!(a.armed(100));
+    }
+
+    /// GPS-1.5 (e): the satellite tracker open needs a position unless a fixed one stands in; Auto then powers
+    /// the module (a Discord report, ferrite#98: Auto never searched with the tracker open).
+    #[test]
+    fn auto_needs_the_satellite_tracker_without_a_fixed_position() {
+        use crate::screens::nav::Dest;
+        let mut app = auto_app();
+        app.open(Dest::Satellites);
+        assert!(app.sat_open());
+        assert!(needs(&app, false).sat, "the tracker, no fixed position");
+        auto_step(&mut app, &F(false), false, 0);
+        assert!(app.gps_cfg().on, "Auto powers the module for the tracker");
+        app.settings_mut().fixed_on = true;
+        assert!(!needs(&app, false).sat, "the fixed position stands in (GPS-3)");
+        app.settings_mut().fixed_on = false;
+        app.go_home();
+        assert!(!needs(&app, false).any(), "the tracker closed");
+    }
+
+    /// GPS-1.5 (a), APRS-29.2: Tracker (beacons only, APRS mode itself off) needs a position like APRS mode does,
+    /// so Auto powers the module for its beacons; a fixed position stands in.
+    #[test]
+    fn auto_needs_a_position_for_tracker() {
+        let mut app = auto_app();
+        app.set_aprs_select(1);
+        assert!(!app.aprs_on() && app.aprs_positions(), "Tracker: APRS mode off, beacons on");
+        assert!(needs(&app, false).aprs, "Tracker's beacons need a position");
+        app.settings_mut().fixed_on = true;
+        assert!(!needs(&app, false).aprs, "the fixed position stands in (GPS-3)");
+        app.settings_mut().fixed_on = false;
+        app.set_aprs_select(0);
+        assert!(!needs(&app, false).aprs, "Off needs nothing");
     }
 
     /// GPS-1.5: when the last need ends the module powers off a minute later, and a screen closed and opened

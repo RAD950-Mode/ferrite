@@ -1,28 +1,20 @@
-//! VHF ACARS receive mode: tunes BK4829 chip 0 in AM on the selected airband frequency (`131.550 MHz`
-//! default) with `AfOut::Normal` open to `EARO` -> `ADC1` PA2 so the DSP task's `uacars` 2400 bps MSK
-//! decoder runs continuously regardless of squelch. Speaker output is muted unless `monitor` is enabled.
+//! ACARS (manual chapter 27b, ACARS-11): while the ACARS screen is open the VHF chip receives the chosen frequency in
+//! narrow AM and its audio goes to the decoder (EARO, PA2: the DSP task's ACARS receiver, `ferrite_core::acarsrx`);
+//! the speaker stays off unless the monitor is latched; the UHF chip sleeps; watch, scans, Battery Save's sleeps
+//! and the other decoders wait, as in satellite mode. The relay never moves (`Cause::Auto`: airband is on the VHF
+//! path either way).
 
 use super::*;
 
-/// Dedicated `Radio::tuned` slot index for VHF ACARS (after `sat::SAT_TUNED = 6`).
+/// ACARS's own index in [`Radio::tuned`] (after satellite mode's).
 pub(super) const ACARS_TUNED: u8 = 7;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct AcarsRun {
-    pub freq: Freq10,
-    pub monitor: bool,
-}
-
 impl Radio {
-    /// Enter, retune, update monitor, or leave VHF ACARS AM receive mode.
-    pub(super) async fn acars_rx(&mut self, freq: Freq10, flags: u8) {
-        let on = (flags & 1) != 0;
-        let monitor = (flags & 2) != 0;
-        if !on || freq == 0 {
+    /// ACARS-11: on (or retuned) at `f`, or off with 0: everything back as before (the next tick retunes the slots
+    /// and the active slot's receive path).
+    pub(super) async fn acars_rx(&mut self, f: Freq10) {
+        if f == 0 {
             if self.acars.take().is_some() {
-                if self.has(0) {
-                    self.chip(0).af_out(AfOut::Mute);
-                }
                 self.tuned = [None; 2];
                 self.live.mode = ModeLive::Off;
                 speaker(false);
@@ -32,50 +24,49 @@ impl Radio {
             }
             return;
         }
-
-        let prev = self.acars;
-        let retune = prev.is_none_or(|p| p.freq != freq);
-        self.acars = Some(AcarsRun { freq, monitor });
-
-        if prev.is_none() {
+        if self.acars.replace(f).is_none() {
+            // Battery Save's receivers awake (the tick steps it as busy); watch and scans don't run
             let a = self.save.activity(now_ms());
             self.apply(a).await;
-            // Put chip 1 to sleep so only chip 0 drives EARO.
-            self.tune_chip(1, None).await;
-            self.tuned[0] = None;
-            log(b"acars on, khz ", freq / 100);
+            self.tuned = [None; 2];
+            speaker(false);
+            log(b"acars on, khz ", f / 100);
         }
-
-        if retune {
-            self.select_rx(freq, Cause::Auto).await;
-            self.tuned[0] = None;
-            self.tune_chip(0, Some((ACARS_TUNED, freq))).await;
+        if self.path.keyed().is_none() {
+            self.acars_tune(f).await;
         }
-
-        if self.has(0) {
-            let mut bk = self.chip(0);
-            bk.af_gain_rx();
-            bk.af_out(AfOut::Normal);
-        }
-        speaker(monitor);
-        self.acars_poll();
     }
 
-    /// Periodic tick while ACARS mode is active: read chip 0 RSSI and publish `ModeLive::Acars`.
-    pub(super) fn acars_poll(&mut self) {
-        let Some(r) = self.acars else { return };
-        let rssi = if self.has(0) {
-            let mut bk = self.chip(0);
-            bk.af_out(AfOut::Normal);
-            bk.rssi_dbm()
-        } else {
-            -127
-        };
-        speaker(r.monitor);
-        self.live.mode = ModeLive::Acars {
-            freq: r.freq,
-            rssi,
-            monitor: r.monitor,
-        };
+    /// The VHF chip on `f`, the other asleep; the receive path to it.
+    async fn acars_tune(&mut self, f: Freq10) {
+        let n = Sel::rx(f).chip();
+        self.tune_chip(n, Some((ACARS_TUNED, f))).await;
+        self.tune_chip(n ^ 1, None).await;
+        self.select_rx(f, Cause::Auto).await;
+    }
+
+    /// The tick while ACARS listens (instead of watch and scans): keyed (PTT on another slot's frequency is still a
+    /// key-up), the sequencer's checks; else the chip kept tuned, its audio always to the decoder (a burst's start
+    /// must not wait for the squelch), the speaker only with the monitor latched.
+    pub(super) async fn acars_tick(&mut self) {
+        let Some(f) = self.acars else { return };
+        let a = self.save.tick(now_ms(), true);
+        self.apply(a).await;
+        #[cfg(feature = "tx")]
+        if self.path.keyed().is_some() {
+            return self.tx_tick(now_ms() as u32).await;
+        }
+        self.acars_tune(f).await; // only what changed (back after an unkey, which cleared `tuned`)
+        let n = Sel::rx(f).chip();
+        if !self.has(n) || self.tuned[n as usize] != Some((ACARS_TUNED, f)) {
+            self.live.mode = ModeLive::Acars { freq: 0, rssi: -127, open: false };
+            return;
+        }
+        let mut bk = self.chip(n);
+        let (rssi, st) = (bk.rssi_dbm(), bk.status());
+        bk.af_out(AfOut::Normal);
+        let monitored = self.monitor & !(self.user_mute | self.user_off) & 1 << self.active != 0;
+        speaker(monitored && !self.muted);
+        self.live.mode = ModeLive::Acars { freq: f, rssi, open: st.squelch_open };
     }
 }

@@ -59,8 +59,53 @@ fn every_refusal_has_a_reason_and_maybe_a_fix() {
     t.shows("It transmits again in a few minutes.");
     refused(&mut t, Refusal::RelayMismatch);
     t.shows("Keep RX and TX on the same side of 64 MHz.");
+    t.dev.selftest.mcu_ok = true;
     refused(&mut t, Refusal::Locked);
     t.shows("Which check failed:");
+}
+
+/// CAL-20.1 (issue #40): the lock names the check that failed, as About does: the MCU, a blank or invalid
+/// calibration, or one changed since Ferrite first read it (with how to use it as it is).
+#[test]
+fn the_lock_names_its_check() {
+    use ferrite_core::msg::CalState;
+    let mut t = T::ready();
+    t.dev.selftest.mcu_ok = true;
+    for (cal, text) in [
+        (CalState::Blank, "the calibration is blank."),
+        (CalState::Invalid, "a calibration value failed its check (Passed)."),
+        (CalState::CrcMismatch, "the calibration changed since Ferrite first read it."),
+    ] {
+        t.dev.selftest.cal = cal;
+        t.app.screen = Screen::Home;
+        t.draw();
+        refused(&mut t, Refusal::Locked);
+        t.shows(text);
+    }
+    t.shows("OK on About uses it as it is, if it checks out:");
+    // CAL-20.4: which value, and the store not ready
+    (t.dev.selftest.cal, t.dev.selftest.cal_fault, t.dev.selftest.cal_at) = (CalState::Invalid, ferrite_core::msg::CalFault::Windows, [0; 3]);
+    t.app.screen = Screen::Home;
+    t.draw();
+    refused(&mut t, Refusal::Locked);
+    t.shows("(TX windows).");
+    // CAL-6.1: a band's curves: the sector valid, that band locked, the rest transmits
+    (t.dev.selftest.cal, t.dev.selftest.cal_fault, t.dev.selftest.cal_at) = (CalState::Ok, ferrite_core::msg::CalFault::LevelOrder, [3, 1, 0]);
+    t.app.screen = Screen::Home;
+    t.draw();
+    refused(&mut t, Refusal::Locked);
+    t.shows("locked on this band");
+    t.shows("The other bands transmit.");
+    (t.dev.selftest.cal, t.dev.selftest.cal_fault) = (CalState::CrcMismatch, ferrite_core::msg::CalFault::Unchecked);
+    t.app.screen = Screen::Home;
+    t.draw();
+    refused(&mut t, Refusal::Locked);
+    t.shows("couldn't be checked");
+    t.dev.selftest.mcu_ok = false;
+    t.app.screen = Screen::Home;
+    t.draw();
+    refused(&mut t, Refusal::Locked);
+    t.shows("the MCU isn't the one this radio has.");
 }
 
 /// TX-20.1: out of band, the reason names the nearest band with its edges (as short as they go: "24.89"), and
@@ -295,6 +340,28 @@ fn aprs_frequency_prompt() {
     t.shows("carries APRS packets; voice blocks them.");
 }
 
+/// TX-35.5.1: an automatic transmission's refusal toast fits the hint bar's line whatever the transmission and the
+/// reason: "Beacon not sent:" and the reason, else the transmission alone as the head, else "Not sent:"; only WFM's
+/// reason is ever cut (crash hunts, ferrite#144).
+#[test]
+fn not_sent_toast_fits() {
+    use ferrite_ui::widgets::toast_fits;
+    let mut t = T::ready();
+    let refusals = ALL.into_iter().chain([Refusal::WfmRxOnly]).map(tx::short);
+    let whys = refusals.chain(["emergency frequency", "no callsign set", "callsign over 6", "no position", "channel busy"]);
+    for why in whys {
+        for what in ["Beacon", "KISS", "Digipeat", "Message", "Ack", "Query reply", "SSTV"] {
+            tx::not_sent(&mut t.app, what.as_bytes(), why.as_bytes());
+            let shown = t.toast();
+            let (head, body) = shown.split_once(" / ").unwrap();
+            assert!(toast_fits(head.as_bytes(), body.as_bytes(), false), "{what}, {why}: {shown}");
+            assert!(head == std::format!("{what} not sent:") || head == std::format!("{what}:") || head == "Not sent:", "{shown}");
+            // WFM's reason only, on no automatic transmission's slot but SSTV's (which has it whole)
+            assert!(body == why || why.starts_with(body) && why.starts_with("WFM") && what != "SSTV", "{what}, {why}: cut to {body:?}");
+        }
+    }
+}
+
 /// TX-35: automatic transmissions are refused with a toast: an emergency frequency, no callsign, a callsign over
 /// 6 (KISS excepted), the repeater running; a frame that couldn't be built says why too.
 #[test]
@@ -313,7 +380,7 @@ fn automatic_transmissions_checks() {
     assert_eq!(tx::refusal(&t.app, a), Some(Refusal::Crossband));
     assert_eq!(tx::ptt_refusal(&t.app, a), None, "XB-14: a person's PTT isn't refused");
     assert!(!tx::auto_tx(&mut t.app, a, b"Beacon"));
-    assert_eq!(t.toast(), "Beacon not sent: / repeater running");
+    assert_eq!(t.toast(), "Beacon: / repeater running", "too long after \"Beacon not sent:\": the head shortened");
     t.app.radio.mode = crate::screens::activity::Mode::Off;
     t.app.radio.keyed = Some(1);
     assert_eq!(tx::ptt_refusal(&t.app, a), Some(Refusal::InProgress));
@@ -326,4 +393,20 @@ fn automatic_transmissions_checks() {
     // APRS-10.1: a data frame on C while nothing holds C is dropped quietly.
     assert!(!tx::data_key(&mut t.app, crate::aprs::APRS_SLOT, 0, b"Beacon"));
     assert!(t.cmds().is_empty());
+}
+
+/// TX-12.4: with a speaker mic plugged in, the mic row names the mic in use ("Spk mic", or "Radio mic" when the
+/// radio's own PTT picked its mic); without one, nothing.
+#[test]
+fn mic_row_names_the_mic_in_use() {
+    use ferrite_core::msg::{MIC_SRC_RADIO, MIC_SRC_SPK};
+    let mut t = T::ready();
+    t.down(Key::Ptt(0), true);
+    t.live.tx = TxLive { keyed: true, slot: 0, mic: 40, ..TxLive::default() };
+    let s = t.texts();
+    assert!(s.contains("Mic") && !s.contains("Spk mic") && !s.contains("Radio mic"), "{s}");
+    t.live.tx.mic_src = MIC_SRC_SPK;
+    assert!(t.texts().contains("Spk mic"));
+    t.live.tx.mic_src = MIC_SRC_RADIO;
+    assert!(t.texts().contains("Radio mic"));
 }

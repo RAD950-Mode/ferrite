@@ -253,6 +253,10 @@ pub struct SimCore {
     /// Every render pass's flicker and overdraw, when [`SimCore::watch_passes`] is on (tests, DISP-25).
     pub passes: Vec<PassHit>,
     watch: bool,
+    /// DISP-31: each render's screen against the same state drawn from scratch, when [`SimCore::check_repaint`] is on
+    /// (tests): every difference, as stale pixels the incremental drawing left.
+    pub repaint_misses: Vec<RepaintMiss>,
+    repaint: bool,
     /// The screen the last watched pass drew.
     last_screen: &'static str,
     last_page: u32,
@@ -275,6 +279,18 @@ pub struct SimCore {
     rad950_wf_tick: u32,
     /// Pre-synthesized authentic `urad950::Receiver` waterfall sequence (lazily generated on first RAD950 open).
     rad950_wf_seq: Vec<([u8; 12], bool)>,
+}
+
+/// One render whose screen differed from a fresh repaint of the same state ([`SimCore::check_repaint`]).
+#[derive(Clone, Debug)]
+pub struct RepaintMiss {
+    pub at: u32,
+    pub screen: &'static str,
+    /// How many pixels differ, and the box around them (x0, y0, x1, y1).
+    pub pixels: u32,
+    pub area: (u16, u16, u16, u16),
+    /// The first eight misses: the screen as drawn and as drawn from scratch (RGB565, row by row).
+    pub shots: Option<(Vec<u16>, Vec<u16>)>,
 }
 
 /// One render pass as [`SimCore::watch_passes`] records it.
@@ -368,13 +384,18 @@ impl SimCore {
     /// A radio switched on now with the flash holding `stored` (see [`Stored`]).
     pub fn with_flash(scale: usize, owner_card: bool, stored: Stored) -> Self {
         let scale = scale.clamp(1, MAX_SCALE);
-        let nor = match &stored {
+        let mut nor = match &stored {
             Stored::Image(img) if img.len() == ferrite_store::sim::IMAGE_LEN => SimFlash::from_image(img),
             _ => SimFlash::new(),
         };
         // a kept image from another layout (its length): the sample, as if none was kept
         let sample = matches!(&stored, Stored::Sample) || matches!(&stored, Stored::Image(img) if !img.is_empty() && img.len() != ferrite_store::sim::IMAGE_LEN);
         let stored = if sample { Stored::Sample } else { stored };
+        // ACARS-6: the airline table's test fixture, as Console would write it (the kept image doesn't hold it)
+        let mut air = [0u8; ferrite_core::airlines::HEADER + ferrite_core::airlines::FIXTURE.len() * ferrite_core::airlines::ROW];
+        ferrite_core::airlines::fixture(&mut air);
+        let at = SimFlash::at(ferrite_core::layout::AIRLINES.start);
+        nor.mem[at..at + air.len()].copy_from_slice(&air);
         let store = Box::new(FlashStore::mount(nor, Sample::new()));
         if matches!(stored, Stored::Sample) && store.first_boot() {
             seed(&store);
@@ -430,6 +451,8 @@ impl SimCore {
             log_cmds: false,
             passes: Vec::new(),
             watch: false,
+            repaint_misses: Vec::new(),
+            repaint: false,
             last_screen: "",
             last_page: 0,
             last_theme: 0,
@@ -550,13 +573,13 @@ impl SimCore {
         if self.booting && !self.off && now > self.boot_end {
             self.booting = false;
             // As the firmware does: setup on a first boot (BOOT-12); MENU held through the boot screen: the
-            // settings reset (PIN-6, BOOT-14); else the PIN if one is set.
+            // settings reset (PIN-6, BOOT-14); else the PIN if one is set, then the tool open at power off (BOOT-19).
             if self.store.first_boot() {
                 self.app.first_boot();
             } else if self.menu_held() {
                 self.app.power_on_reset();
             } else {
-                self.app.ask_pin();
+                self.app.power_on(true);
             }
         }
         if self.live() {
@@ -612,7 +635,8 @@ impl SimCore {
                 for (peer, text, st) in n.states.into_iter().flatten() {
                     store.message_state(peer.as_bytes(), text.as_bytes(), st);
                 }
-                if let Some(what) = n.tx {
+                // TX-51: none while HF mode, the scope, the counter, tone search or the satellite screen runs
+                if let Some(what) = n.tx.filter(|_| !app.auto_tx_paused()) {
                     if ferrite_app::screens::transmit::auto_tx(app, 2, what.as_bytes()) {
                         radio.burst(2);
                     }
@@ -831,6 +855,28 @@ impl SimCore {
                 self.lcd.fb.begin_pass();
             }
             app.render(&mut self.lcd, &radio.live, dev, store);
+            if self.repaint && !app.redraw_deferred() {
+                // DISP-31: the same state drawn from scratch must give the same screen.
+                let before: Vec<u16> = (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| self.lcd.fb.at(x, y)).collect();
+                app.redraw_all();
+                app.render(&mut self.lcd, &radio.live, dev, store);
+                let (mut n, mut b) = (0u32, (u16::MAX, u16::MAX, 0u16, 0u16));
+                for y in 0..H {
+                    for x in 0..W {
+                        if before[(y * W + x) as usize] != self.lcd.fb.at(x, y) {
+                            n += 1;
+                            b = (b.0.min(x as u16), b.1.min(y as u16), b.2.max(x as u16), b.3.max(y as u16));
+                        }
+                    }
+                }
+                if n > 0 {
+                    if std::env::var("FERRITE_REPAINT_DEBUG").is_ok() {
+                        eprintln!("REPAINT miss at {now}: screen {} toast_up {} lock {}", app.screen().name(), app.toast_up(), app.locked());
+                    }
+                    let shots = (self.repaint_misses.len() < 8).then(|| (before, (0..H).flat_map(|y| (0..W).map(move |x| (x, y))).map(|(x, y)| self.lcd.fb.at(x, y)).collect()));
+                    self.repaint_misses.push(RepaintMiss { at: now, screen: app.screen().name(), pixels: n, area: b, shots });
+                }
+            }
             if self.watch {
                 let screen = app.screen().name();
                 let page = app.page_shown();
@@ -1243,6 +1289,12 @@ impl SimCore {
 
     /// Opens screen `i` of [`jump_names`] (0 = home), from home, so BACK returns there.
     /// Record every render pass's flicker and overdraw in [`SimCore::passes`] (tests, DISP-25).
+    /// DISP-31: draw every frame twice, the second time from scratch, and record where they differ
+    /// ([`SimCore::repaint_misses`]). Slower; tests only.
+    pub fn check_repaint(&mut self, on: bool) {
+        self.repaint = on;
+    }
+
     pub fn watch_passes(&mut self, on: bool) {
         self.watch = on;
         self.passes.clear();

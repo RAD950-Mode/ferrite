@@ -6,7 +6,8 @@
 //!   Battery Save's wakes and every retune; a key-up's `flat`/`data` restore puts REG_2B back as it found it and the
 //!   unkey's retune writes the override again.
 //! - `fsk rx`: the modem set up on the chip that has the active slot, again whenever that chip retunes or wakes
-//!   (as SAME's, which stands aside meanwhile, as does DTMF on that chip: the interrupt flags are the test's). Each
+//!   (as SAME's, which stands aside meanwhile, as does the pager); it takes the chip from a decoder on the owner
+//!   table (TX-49.3: DTMF detection's off, or SAME's or the pager's modem), and gives it back at `fsk off`. Each
 //!   tick reads the flags: a sync starts a frame, FIFO almost full gives 4 words, done the rest, the chip's CRC
 //!   verdict, and receive on again.
 //! - `fsk tx`: armed for the next PTT key-up (a data key-up, as `txtest`), only with Dry TX on; the keyed chip goes
@@ -128,12 +129,15 @@ impl Radio {
     }
 
     /// The run ended: a receiving chip's modem off and its slot retuned as normal (a sending one stops sending,
-    /// keyed until the release); SAME sets its modem up again where it wants it.
+    /// keyed until the release); SAME and the pager set their modems up again where they want them.
     fn fsk_stop(&mut self) {
         let Some(run) = self.fsk.take() else { return };
         if let Some(n) = run.chip.filter(|&n| self.has(n)) {
             if run.tx.is_none() {
-                self.chip(n).fsk_off();
+                // TX-49.2: the bench lets go of its chip, its modem off (asleep or not, as before)
+                if let Some(off) = self.own.release(n, Use::FskBench, true) {
+                    radio_chip::own_off(&mut self.chip(n), off);
+                }
                 if let Some((s, _)) = run.at {
                     self.retune(s);
                 }
@@ -144,12 +148,11 @@ impl Radio {
                 }
             }
         }
-        (self.same.chip, self.same.at, self.same.armed) = (None, None, false);
-    }
-
-    /// TERM-43: the chip the receive test listens with (its interrupt flags are the test's), if any.
-    pub(super) fn fsk_chip(&self) -> Option<u8> {
-        self.fsk.as_ref().filter(|r| r.tx.is_none()).and_then(|r| r.chip)
+        (self.same.chip, self.same.at) = (None, None);
+        if let Some(n) = self.own.chip_of(Use::Same) {
+            self.own.again(n, Use::Same);
+        }
+        self.pager_after_fsk();
     }
 
     /// TERM-43 `fsk rx`, each tick in SAME's place: set up on the active slot's chip after any retune, then its flags.
@@ -166,16 +169,19 @@ impl Radio {
         let chip = (0..2u8).find(|&n| self.has(n) && self.tuned[n as usize].is_some_and(|(s, f)| s == active && f != 0));
         let at = chip.and_then(|n| self.tuned[n as usize]);
         if chip != run.chip || at != run.at {
-            if let Some(old) = run.chip.filter(|&o| Some(o) != chip && self.tuned[o as usize].is_some()) {
-                self.chip(old).fsk_off();
-            }
             (run.chip, run.at, run.frame) = (chip, at, RxFrame::default());
-            if let Some(n) = chip {
-                radio_chip::fsk_bench_rx(&mut self.chip(n), &run.cfg);
-            }
-            return;
         }
+        // TX-49.2, TX-49.3: the chip let go of (its modem off) or taken, from a decoder too
+        let acts = self.own_step(Use::FskBench, [chip == Some(0), chip == Some(1)]);
         let Some(n) = chip else { return };
+        match acts[n as usize] {
+            Act::SetUp(_) => {
+                run.frame = RxFrame::default();
+                return radio_chip::fsk_bench_rx(&mut self.chip(n), &run.cfg);
+            }
+            Act::Keep => {}
+            _ => return, // transmit has it
+        }
         let mut bk = self.chip(n);
         let flags = bk.interrupts();
         if flags & int::FSK_SYNC != 0 {

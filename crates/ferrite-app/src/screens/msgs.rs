@@ -32,7 +32,107 @@ pub struct Msgs {
 
 const ALL: fn(u16) -> bool = |_| true;
 
-fn state_text(m: &Message, b: &mut Buf<16>) -> u16 {
+/// What a list row is: a message to everyone (APRS-6.4, first), then the stored messages and the pages from the
+/// event log (DEC-22), newest first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum At {
+    Notice(u16),
+    Msg(u16),
+    /// The event log's index.
+    Page(u16),
+}
+
+/// DEC-22: walks the messages and the log's pages together by age, from where it was when the row asked for is
+/// further on (the list's rows ask in order), else from the start.
+struct Walk<'a> {
+    d: &'a dyn crate::data::Data,
+    /// The rows after the notices walked so far, the next message and the next event to look at.
+    pos: u16,
+    k: u16,
+    j: u16,
+}
+
+impl<'a> Walk<'a> {
+    fn new(d: &'a dyn crate::data::Data) -> Self {
+        Walk { d, pos: 0, k: 0, j: 0 }
+    }
+
+    /// The next page at or after `j`, with its age.
+    fn page(&mut self) -> Option<(u16, u32)> {
+        while self.j < self.d.events() {
+            if let Some(e) = self.d.event(self.j).filter(|e| e.src == crate::data::Src::Pocsag) {
+                return Some((self.j, e.ago_s));
+            }
+            self.j += 1;
+        }
+        None
+    }
+
+    fn at(&mut self, sel: u16) -> Option<At> {
+        let g = self.d.notices();
+        let Some(r) = sel.checked_sub(g) else { return Some(At::Notice(sel)) };
+        if r < self.pos {
+            (self.pos, self.k, self.j) = (0, 0, 0);
+        }
+        loop {
+            let m = (self.k < self.d.messages()).then(|| self.d.message(self.k).map_or(crate::data::AGO_UNKNOWN, |m| m.ago_s));
+            let p = self.page();
+            let here = match (m, p) {
+                (Some(ma), Some((j, pa))) if pa < ma => At::Page(j),
+                (Some(_), _) => At::Msg(self.k),
+                (None, Some((j, _))) => At::Page(j),
+                (None, None) => return None,
+            };
+            if self.pos == r {
+                return Some(here);
+            }
+            match here {
+                At::Page(_) => self.j += 1,
+                _ => self.k += 1,
+            }
+            self.pos += 1;
+        }
+    }
+}
+
+/// The pages in the event log (DEC-22) and how many are unread.
+fn pages(d: &dyn crate::data::Data) -> (u16, u16) {
+    let (mut n, mut new) = (0, 0);
+    for e in (0..d.events()).filter_map(|i| d.event(i)).filter(|e| e.src == crate::data::Src::Pocsag) {
+        n += 1;
+        new += e.unread as u16;
+    }
+    (n, new)
+}
+
+/// The list's length: the notices, the messages and the pages.
+fn rows_of(d: &dyn crate::data::Data) -> u16 {
+    d.notices() + d.messages() + pages(d).0
+}
+
+/// The stored message at list row `sel`, if it is one.
+fn msg_index(sel: u16, d: &dyn crate::data::Data) -> Option<u16> {
+    match Walk::new(d).at(sel) {
+        Some(At::Msg(k)) => Some(k),
+        _ => None,
+    }
+}
+
+/// The page at list row `sel` (its event index), if it is one (DEC-22).
+fn page_at(sel: u16, d: &dyn crate::data::Data) -> Option<u16> {
+    match Walk::new(d).at(sel) {
+        Some(At::Page(j)) => Some(j),
+        _ => None,
+    }
+}
+
+/// The message to everyone at list row `sel`, when it is one (APRS-6.4).
+fn notice_at(sel: u16, d: &dyn crate::data::Data) -> Option<crate::data::Notice> {
+    (sel < d.notices()).then(|| d.notice(sel)).flatten()
+}
+
+/// `tries`: how often a message is tried in all now (APRS-13.6), for "try 2/5".
+fn state_text(m: &Message, tries: u8, b: &mut Buf<16>) -> u16 {
     b.clear();
     match m.state {
         MsgState::Unread => {
@@ -49,8 +149,8 @@ fn state_text(m: &Message, b: &mut Buf<16>) -> u16 {
             GREEN
         }
         MsgState::Retrying(n) => {
-            // APRS-13: the try it's on of the five ("retry 2" read as a second retry on the first)
-            let _ = uwrite!(b, "try {}/{}", n, crate::aprs::TRIES);
+            // APRS-13: the try it's on of its tries (APRS-13.6; "retry 2" read as a second retry on the first)
+            let _ = uwrite!(b, "try {}/{}", n, tries.max(n));
             AMBER
         }
         MsgState::Failed => {
@@ -94,9 +194,10 @@ fn compose(app: &mut App, store: &impl ChannelStore, to: &[u8]) {
 pub(crate) fn stop_or_resend(app: &mut App, store: &impl ChannelStore, stop: bool) {
     let Screen::Msgs(s) = app.screen else { return };
     let data = store.data();
-    let Some(m) = data.message(s.cur.sel) else { return };
+    let Some(k) = msg_index(s.cur.sel, data) else { return };
+    let Some(m) = data.message(k) else { return };
     if stop {
-        let ok = data.request(Op::StopMessage(s.cur.sel));
+        let ok = data.request(Op::StopMessage(k));
         return app.show_toast(if ok { b"Sending stopped" } else { b"Not sending" }, m.peer.as_bytes(), false);
     }
     if app.remote_tx_refused() {
@@ -111,7 +212,7 @@ pub(crate) fn stop_or_resend(app: &mut App, store: &impl ChannelStore, stop: boo
     if !data.send_room() {
         return app.show_toast(b"Not sent", b"4 messages sending", false);
     }
-    if data.request(Op::ResendMessage(s.cur.sel)) {
+    if data.request(Op::ResendMessage(k)) {
         // the new one is the newest: the list's first row
         app.screen = Screen::Msgs(Msgs { cur: Cursor::default(), ..s });
         app.show_toast(b"Message queued", m.peer.as_bytes(), false);
@@ -124,14 +225,15 @@ pub(crate) fn stop_or_resend(app: &mut App, store: &impl ChannelStore, stop: boo
 pub(crate) fn delete(app: &mut App, store: &impl ChannelStore) {
     let Screen::Msgs(s) = app.screen else { return };
     let data = store.data();
-    let Some(m) = data.message(s.cur.sel) else { return };
-    if !data.request(Op::DeleteMessage(s.cur.sel)) {
+    let Some(k) = msg_index(s.cur.sel, data) else { return };
+    let Some(m) = data.message(k) else { return };
+    if !data.request(Op::DeleteMessage(k)) {
         return app.show_toast(b"Not deleted", b"try again", false);
     }
     if m.inbound && m.state == MsgState::Unread {
         app.inbox = app.inbox.saturating_sub(1); // INBOX-3.1: one unread fewer
     }
-    let n = data.messages();
+    let n = rows_of(data);
     let mut cur = s.cur;
     cur.sel = cur.sel.min(n.saturating_sub(1));
     cur.top = cur.top.min(cur.sel);
@@ -156,7 +258,9 @@ impl View for Msgs {
     fn key(self, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
         use Press::*;
         let d = store.data();
-        let m = d.message(self.cur.sel);
+        let k = msg_index(self.cur.sel, d);
+        let m = k.and_then(|k| d.message(k));
+        let note = notice_at(self.cur.sel, d);
         match (e.key, e.press) {
             (Key::Up | Key::Down, Short | Repeat) => self.knob(app, if e.key == Key::Up { -1 } else { 1 }, store),
             (Key::Menu, Long) => {
@@ -168,9 +272,24 @@ impl View for Msgs {
                 };
                 app.open_screen(of.screen());
             }
+            // DEC-22: a page opens as the event log's detail, read there (INBOX-7) and in the badge
+            (Key::Menu, Short) if !self.open && page_at(self.cur.sel, d).is_some() => {
+                let Some(j) = page_at(self.cur.sel, d) else { return };
+                d.request(Op::Read(j));
+                if let Some(e) = d.event(j) {
+                    app.event_read(&e);
+                }
+                let mut log = super::log::Log::pages();
+                (log.cur, log.detail) = (Cursor { sel: j, top: j }, true);
+                app.open_screen(Screen::Log(log));
+            }
+            (Key::Menu, Short) if !self.open && note.is_some() => {
+                d.notice_read(self.cur.sel); // APRS-6.4: not in the envelope's count, so nothing to take off
+                app.screen = Screen::Msgs(Msgs { open: true, ..self });
+            }
             (Key::Menu, Short) if !self.open && m.is_some() => {
                 let unread = m.is_some_and(|m| m.inbound && m.state == MsgState::Unread);
-                if d.request(Op::MessageRead(self.cur.sel)) && unread {
+                if k.is_some_and(|k| d.request(Op::MessageRead(k))) && unread {
                     // INBOX-3.1: one message fewer; INBOX-7.1: its log entry read with it.
                     (app.inbox, app.log_unread) = (app.inbox.saturating_sub(1), app.log_unread.saturating_sub(1));
                 }
@@ -179,6 +298,8 @@ impl View for Msgs {
             (Key::Menu, Short) => {
                 if let Some(m) = m {
                     compose(app, store, m.peer.as_bytes()); // reply
+                } else if let Some(n) = note {
+                    compose(app, store, n.from.as_bytes()); // APRS-6.4: a reply goes to its sender
                 }
             }
             (Key::Hash, Short) if !self.open => compose(app, store, b""),
@@ -189,10 +310,13 @@ impl View for Msgs {
     }
 
     fn knob(self, app: &mut App, d: i32, store: &impl ChannelStore) {
-        let cur = self.cur.step(d, store.data().messages(), ROWS2, &ALL);
-        if self.open && cur.sel != self.cur.sel {
-            let unread = store.data().message(cur.sel).is_some_and(|m| m.inbound && m.state == MsgState::Unread);
-            if store.data().request(Op::MessageRead(cur.sel)) && unread {
+        let data = store.data();
+        let cur = self.cur.step(d, rows_of(data), ROWS2, &ALL);
+        if self.open && cur.sel != self.cur.sel && notice_at(cur.sel, data).is_some() {
+            data.notice_read(cur.sel);
+        } else if let Some(k) = msg_index(cur.sel, data).filter(|_| self.open && cur.sel != self.cur.sel) {
+            let unread = data.message(k).is_some_and(|m| m.inbound && m.state == MsgState::Unread);
+            if data.request(Op::MessageRead(k)) && unread {
                 (app.inbox, app.log_unread) = (app.inbox.saturating_sub(1), app.log_unread.saturating_sub(1)); // INBOX-3.1, INBOX-7.1
             }
         }
@@ -205,19 +329,32 @@ impl View for Msgs {
         if !app.gate((self, data.version(), cx.dev.clock_min)) {
             return;
         }
+        let tries = app.aprs_cfg().tries();
         let row = |m: &Message, time: &mut Buf<12>, st: &mut Buf<16>| -> u16 {
             clock_text(cx.dev.clock_min, m.ago_s, time);
-            state_text(m, st)
+            state_text(m, tries, st)
         };
         if self.open {
-            if data.message(self.cur.sel).is_none() {
+            let k = msg_index(self.cur.sel, data);
+            if let Some(n) = notice_at(self.cur.sel, data) {
+                return notice_page(app, lcd, cx.dev.clock_min, &n);
+            }
+            if k.and_then(|k| data.message(k)).is_none() {
                 app.empty(lcd, b"No such message", b"");
             }
-            if let Some(m) = data.message(self.cur.sel) {
+            if let Some(m) = k.and_then(|k| data.message(k)) {
                 let (mut time, mut st, mut age) = (Buf::<12>::new(), Buf::<16>::new(), Buf::<12>::new());
                 let c = row(&m, &mut time, &mut st);
                 age_text(m.ago_s, &mut age);
-                let top = Row2 { tag: if m.inbound { b"From" } else { b"To" }, title: m.peer.as_bytes(), big: true, right: time.as_bytes(), sub: if m.inbound { b"Received" } else { b"Sent" }, ..Row2::default() };
+                // APRS-6.5: a message to us says which of our addresses it was sent to (with or without the SSID)
+                let mut to = Buf::<16>::new();
+                if m.inbound && !m.to.is_empty() {
+                    to.push(b"To ");
+                    to.push(m.to.as_bytes());
+                } else {
+                    to.push(if m.inbound { b"Received" } else { b"Sent" });
+                }
+                let top = Row2 { tag: if m.inbound { b"From" } else { b"To" }, title: m.peer.as_bytes(), big: true, right: time.as_bytes(), sub: to.as_bytes(), ..Row2::default() };
                 if app.dirty(R_TOP, Mix::new().any(&top).get()) {
                     row2(lcd, 22, &top, w::Cue::default());
                 }
@@ -234,8 +371,13 @@ impl View for Msgs {
             }
             return;
         }
-        let n = data.messages();
-        let new = (0..n).filter(|&i| data.message(i).is_some_and(|m| m.state == MsgState::Unread)).count();
+        let g = data.notices();
+        let (pn, pnew) = pages(data);
+        let n = g + data.messages() + pn;
+        let new = (0..data.messages()).filter(|&i| data.message(i).is_some_and(|m| m.state == MsgState::Unread)).count()
+            + (0..g).filter(|&i| data.notice(i).is_some_and(|m| m.unread)).count()
+            + pnew as usize;
+        let mut walk = Walk::new(data);
         let mut l = Buf::<24>::new();
         let _ = uwrite!(l, "{} {}", n, if n == 1 { "message" } else { "messages" });
         if new > 0 {
@@ -243,7 +385,29 @@ impl View for Msgs {
         }
         app.list_head(lcd, l.as_bytes(), b"");
         let rows = self.cur.rows(n, ROWS2, &ALL, |r, i| {
-            if let Some(m) = data.message(i) {
+            if let Some(m) = notice_at(i, data) {
+                // APRS-6.4: a message to everyone: its addressee as the tag, the sender, how long ago
+                let mut time = Buf::<12>::new();
+                clock_text(cx.dev.clock_min, m.ago_s, &mut time);
+                let r2 = Row2 { tag: m.to.as_bytes(), title: m.from.as_bytes(), big: true, right: time.as_bytes(), sub: m.text.as_bytes(), dot: m.unread, selected: i == self.cur.sel, ..Row2::default() };
+                return app.row2(lcd, r, &r2);
+            }
+            let at = walk.at(i);
+            if let Some(e) = match at {
+                Some(At::Page(j)) => data.event(j),
+                _ => None,
+            } {
+                // DEC-22: a page among the messages: "Page", its capcode for a sender, how long ago, its text
+                let (mut time, mut cap) = (Buf::<12>::new(), Buf::<10>::new());
+                clock_text(cx.dev.clock_min, e.ago_s, &mut time);
+                let _ = uwrite!(cap, "{}", e.id);
+                let r2 = Row2 { tag: b"Page", title: cap.as_bytes(), big: true, right: time.as_bytes(), sub: e.text.as_bytes(), dot: e.unread, selected: i == self.cur.sel, ..Row2::default() };
+                return app.row2(lcd, r, &r2);
+            }
+            if let Some(m) = match at {
+                Some(At::Msg(k)) => data.message(k),
+                _ => None,
+            } {
                 let (mut time, mut st) = (Buf::<12>::new(), Buf::<16>::new());
                 let c = row(&m, &mut time, &mut st);
                 // APRS-43: a saved contact's name leads the line
@@ -284,17 +448,39 @@ impl View for Msgs {
     }
 }
 
+/// APRS-6.4: a message to everyone, opened: as a message to us, its addressee (CQ, QST or ALL) under the sender.
+fn notice_page(app: &mut App, lcd: &mut impl Panel, clock_min: Option<u16>, n: &crate::data::Notice) {
+    let (mut time, mut age) = (Buf::<12>::new(), Buf::<12>::new());
+    clock_text(clock_min, n.ago_s, &mut time);
+    age_text(n.ago_s, &mut age);
+    let mut sub = Buf::<16>::new();
+    sub.push(b"To ");
+    sub.push(n.to.as_bytes());
+    let top = Row2 { tag: b"From", title: n.from.as_bytes(), big: true, right: time.as_bytes(), sub: sub.as_bytes(), ..Row2::default() };
+    if app.dirty(R_TOP, Mix::new().any(&top).get()) {
+        row2(lcd, 22, &top, w::Cue::default());
+    }
+    let mut b = Buf::<40>::new();
+    let y = app.kv(lcd, 0, 58, 0, &w::KV_DETAIL, b"Age", ferrite_ui::v!(b, "{} ago", Txt(age.as_bytes())), TEXT, false);
+    app.kv(lcd, 1, y, 0, &w::KV_DETAIL, b"", b"", TEXT, false);
+    if app.dirty(R_NOTE, Mix::new().h(&n.text).get()) {
+        ferrite_ui::canvas::banded(lcd, 0, 100, 240, 196, BG, |b| {
+            wrap(b, 8, 104, 224, 296, n.text.as_bytes(), TEXT);
+        });
+    }
+}
+
 // ---- compose (A16) ----
 
 /// Multi-tap letters per digit (KEY-12); 1 has the punctuation, the same marks as predictive's (TEXT-2.1).
-const TAPS: [&[u8]; 10] = [b" 0", b".,?!'/-@:1", b"abc2", b"def3", b"ghi4", b"jkl5", b"mno6", b"pqrs7", b"tuv8", b"wxyz9"];
+const TAPS: [&[u8]; 10] = [b" 0", b".,?!'/-@:+1", b"abc2", b"def3", b"ghi4", b"jkl5", b"mno6", b"pqrs7", b"tuv8", b"wxyz9"];
 /// The same key again within this many ms changes the last letter instead of adding one.
 pub const TAP_MS: u32 = 1000;
 /// APRS limits: an addressee of 9, a message of 67 characters.
 const TO_MAX: usize = 9;
 const TEXT_MAX: usize = 67;
 /// Predictive: what 1 cycles through (TEXT-2.1). Printable ASCII, none of APRS's | ~ { (TEXT-13).
-const PUNCT: &[u8] = b".,?!'/-@:";
+const PUNCT: &[u8] = b".,?!'/-@:+";
 /// Compose's text is the draft's, unless a quick message is being edited (TEXT-7) or the comment (APRS-50).
 const DRAFT: u8 = 255;
 const COMMENT: u8 = 254;
@@ -973,7 +1159,7 @@ impl View for Compose {
                     } else if self.reply_on() {
                         "Sent to who messages you"
                     } else {
-                        "# in the list: the factory text again"
+                        "# in the list: back to factory"
                     };
                     lcd.text4(8, 56, sub.as_bytes(), &UI_12, SUB, BG);
                 });
@@ -993,7 +1179,7 @@ impl View for Compose {
         } else {
             app.forget(R_LIST_GATE, 1); // the book draws whole when it comes back
             let focus = self.field == 1;
-            let bg = if focus { FOCUS } else { SURFACE };
+            let bg = if focus { focus_fill() } else { SURFACE };
             let key = Mix::new().h(&full).h(&self.tail).h(&word).h(&self.field).h(&(pending_tap && self.field == 1)).h(&quick_list).get();
             // DISP-28: the quick list's box once; its rows below, each when it changes.
             let boxed = app.dirty(R_LIST_BOX, if quick_list { Mix::new().h(&2u8).h(&self.field).get() } else { Mix::new().h(&9u8).h(&key).get() });
@@ -1084,7 +1270,7 @@ impl View for Compose {
                 } else if pred && self.field == 1 {
                     b"* space   hold a digit: digit"
                 } else {
-                    b"1 . , ? ! ' / - @ :   * space"
+                    b"1 . , ? ! ' / - @ : +   * space"
                 };
                 lcd.text4(8, y + 55, help, &UI_12, DIM, BG);
             });
@@ -1141,7 +1327,7 @@ fn book_rows(app: &mut App, lcd: &mut impl Panel, d: &dyn crate::data::Data, b: 
     }
     if app.dirty(R_LIST_BOX, Mix::new().h(&3u8).get()) {
         ferrite_ui::canvas::banded(lcd, 0, y + 18, 240, h + 6, BG, |lcd| {
-            lcd.fill_r(8, y + 18, 224, h, 2, FOCUS);
+            lcd.fill_r(8, y + 18, 224, h, 2, focus_fill());
             lcd.frame_r(8, y + 18, 224, h, 2, BLUE);
         });
         app.forget(R_LIST_ROW, LIST_VIS);
@@ -1155,8 +1341,8 @@ fn book_rows(app: &mut App, lcd: &mut impl Panel, d: &dyn crate::data::Data, b: 
             continue;
         }
         let ry = y + 22 + k as i32 * 19;
-        let (fg, dim, rb) = if on { (BLUE_FG, BLUE_FG, BLUE) } else { (TEXT, SUB, FOCUS) };
-        ferrite_ui::canvas::banded(lcd, 10, ry, 220, 19, FOCUS, |lcd| {
+        let (fg, dim, rb) = if on { (BLUE_FG, BLUE_FG, BLUE) } else { (TEXT, SUB, focus_fill()) };
+        ferrite_ui::canvas::banded(lcd, 10, ry, 220, 19, focus_fill(), |lcd| {
             let Some((g, call, sub)) = (i < n).then(|| b.row(d, i)).flatten() else { return };
             if on {
                 lcd.fill_r(10, ry, 220, 19, 1, BLUE);
@@ -1234,11 +1420,18 @@ pub(crate) fn taps() -> [&'static [u8]; 10] {
 
 /// While 1 cycles the marks (TEXT-2.1): every mark, the one in the text highlighted.
 fn mark_strip(lcd: &mut impl Panel, y: i32, punct: u8) {
-    let mut items: [&[u8]; 9] = [b""; 9];
+    let mut items: [&[u8]; PUNCT.len()] = [b""; PUNCT.len()];
     for (i, it) in items.iter_mut().enumerate() {
         *it = &PUNCT[i..i + 1];
     }
     w::chips_sel(lcd, 8, y, 224, &items, Some(punct as usize - 1), BG);
+}
+
+/// The focused field's and list's fill (DISP-18.2): FOCUS, but none in night red, where FOCUS is solid red and
+/// the selected row's red bar was lost in it (a Discord report, ferrite#119): red text on black, the selection the
+/// one red bar.
+fn focus_fill() -> u16 {
+    if ferrite_ui::theme::get() == ferrite_ui::theme::NIGHT_RED { BG } else { FOCUS }
 }
 
 fn pop<const N: usize>(b: &mut Buf<N>) {
@@ -1250,7 +1443,7 @@ fn pop<const N: usize>(b: &mut Buf<N>) {
 fn field_box(lcd: &mut impl Panel, y: i32, h: i32, label: &[u8], v: &[u8], focus: bool, pending: bool, empty: &[u8]) {
     ferrite_ui::canvas::banded(lcd, 0, y, 240, h + 26, BG, |lcd| {
         lcd.text4(8, y + 12, label, &UI_12, SUB, BG);
-        let bg = if focus { FOCUS } else { SURFACE };
+        let bg = if focus { focus_fill() } else { SURFACE };
         lcd.fill_r(8, y + 18, 224, h, 2, bg);
         lcd.frame_r(8, y + 18, 224, h, 2, if focus { BLUE } else { LINE });
         let base = y + 18 + h / 2 + 6;

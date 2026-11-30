@@ -422,6 +422,7 @@ fn gps_pages_and_waypoints() {
     assert_eq!(t.s.waypoint(0).unwrap().name.as_bytes(), b"VE3KPW-9");
 }
 
+/// SCAN-17.1: on the Skip list OK lets one back in and # clears them all after the shared confirm; range presets.
 #[test]
 fn skips_and_presets() {
     let mut t = T::new();
@@ -429,7 +430,11 @@ fn skips_and_presets() {
     t.tap(Key::Menu);
     assert_eq!(t.s.skips(), 2, "OK lets one back in");
     t.tap(Key::Hash);
+    assert!(matches!(t.app.screen(), Screen::Confirm(_)), "SCAN-17.1: # asks before clearing them all");
+    assert_eq!(t.s.skips(), 2);
+    t.tap(Key::Menu);
     assert_eq!(t.s.skips(), 0);
+    assert_eq!(t.name(), "Skip list", "back on the list");
     t.open(Dest::RangePresets);
     t.tap(Key::Menu);
     assert_eq!(t.name(), "Range preset");
@@ -906,7 +911,7 @@ fn quick_list_put_away() {
     assert!(hint_keys(&t).contains(&("1", "Mark")), "{:?}", hint_keys(&t));
 }
 
-/// TEXT-2.1: 1 cycles . , ? ! ' / - @ : (and round again), the same marks as multi-tap's 1 (KEY-12); on an
+/// TEXT-2.1: 1 cycles . , ? ! ' / - @ : + (and round again), the same marks as multi-tap's 1 (KEY-12); on an
 /// empty message too.
 #[test]
 fn marks_cycle() {
@@ -915,12 +920,12 @@ fn marks_cycle() {
     t.tap(Key::Digit(1));
     assert_eq!(text(&t), ".");
     let mut seen = std::string::String::new();
-    for _ in 0..9 {
+    for _ in 0..10 {
         seen.push(text(&t).chars().last().unwrap());
         t.tap(Key::Digit(1));
         t.draw();
     }
-    assert_eq!(seen, ".,?!'/-@:");
+    assert_eq!(seen, ".,?!'/-@:+");
     assert_eq!(text(&t), ".", "round again");
     t.tap(Key::Exit);
     t.tap(Key::Digit(1));
@@ -929,11 +934,11 @@ fn marks_cycle() {
     t.hold(Key::Star);
     t.tap(Key::Hash);
     let mut seen = std::string::String::new();
-    for _ in 0..10 {
+    for _ in 0..11 {
         t.tap(Key::Digit(1));
         seen.push(text(&t).chars().last().unwrap());
     }
-    assert_eq!(seen, ".,?!'/-@:1");
+    assert_eq!(seen, ".,?!'/-@:+1");
 }
 
 /// TEXT-13: compose types printable ASCII only, never APRS's | ~ {.
@@ -999,6 +1004,25 @@ fn beacon_comment_edited() {
     assert!(t.app.aprs_cfg().comment_text().is_empty());
     crate::screens::groups::wired(&t.app, &dev, &[5, 5, 3], &mut b);
     assert_eq!(b.as_bytes(), b"Empty");
+}
+
+/// APRS-24.1 (ferrite#101): the APRS menu's Beacon row (0 5 6) shows the beacon mode; it read "Off" whatever the
+/// mode was. Beacons go out only with APRS mode on (APRS-29.1).
+#[test]
+fn the_beacon_row_shows_the_mode() {
+    use crate::screens::groups::{change, wired};
+    let mut t = T::new();
+    let dev = Device::default();
+    let mut b = ferrite_ui::text::Buf::<24>::new();
+    assert_eq!(wired(&t.app, &dev, &[5, 6], &mut b), Some(false));
+    assert_eq!(b.as_bytes(), b"Off");
+    change(&mut t.app, &[5, 6, 1], 4); // off, manual, 1, 2, 5 min
+    assert!(!t.app.beacons_on() && !t.app.aprs_on(), "set, but APRS mode is off: no beacons (APRS-29.1)");
+    assert_eq!(wired(&t.app, &dev, &[5, 6], &mut b), Some(true), "and the dot: not the default");
+    assert_eq!(b.as_bytes(), b"Every 5 min");
+    let grp = crate::screens::groups::Group { g: 5, sub: 0, row: 255 };
+    let (name, v, dot, _) = grp.row(&t.app, &dev, &t.s, 5);
+    assert_eq!((name, v.as_bytes(), dot), ("Beacon", &b"Every 5 min"[..], true), "the row as drawn");
 }
 
 /// APRS-51: 0 5 5 6 steps Exact, then 1 to 4 digits, stopping at the ends; # resets it.
@@ -1296,6 +1320,37 @@ fn waypoint_as_fixed_position() {
     assert!(t.app.set.fixed_on && t.app.set.fixed == w.pos);
 }
 
+/// GPS-10.2: the waypoints' options delete the selected one after a confirm (BACK keeps it); the later ones move
+/// up and the list stays (ferrite#220). From the one being gone to, the list comes back.
+#[test]
+fn waypoint_delete() {
+    let mut t = T::new();
+    t.open(Dest::Waypoints);
+    t.tap(Key::Down);
+    let n = t.s.waypoints();
+    let (w, next) = (t.s.waypoint(1).unwrap(), t.s.waypoint(2).unwrap());
+    t.hold(Key::Menu);
+    t.tap(Key::Digit(6));
+    t.tap(Key::Menu);
+    assert_eq!(t.name(), "Options");
+    t.tap(Key::Exit); // BACK keeps it
+    assert_eq!(t.s.waypoints(), n);
+    t.tap(Key::Menu);
+    t.tap(Key::Menu);
+    assert_eq!(t.name(), "Waypoints");
+    assert_eq!(t.s.waypoints(), n - 1);
+    assert_eq!(t.s.waypoint(1).unwrap().name, next.name);
+    assert_eq!(t.app.toast.map(|x| x.head.as_bytes().to_vec()), Some(w.name.as_bytes().to_vec()), "the toast names it");
+    t.tap(Key::Menu); // Go to the one now selected
+    assert_eq!(t.name(), "Go to waypoint");
+    t.hold(Key::Menu);
+    t.tap(Key::Digit(6));
+    t.tap(Key::Menu);
+    t.tap(Key::Menu);
+    assert_eq!(t.name(), "Waypoints");
+    assert_eq!(t.s.waypoints(), n - 2);
+}
+
 /// APRS-43: a saved contact's name is found for its rows in Heard and Messages; one not saved has none.
 #[test]
 fn contact_names_in_rows() {
@@ -1425,4 +1480,205 @@ fn quick_page_beacon_text_is_typed_in_t9() {
     assert!(matches!(t.app.screen(), Screen::Compose(_)), "{}", t.name());
     assert!(t.app.set.predictive, "typed in T9");
     t.tap(Key::Exit);
+}
+
+/// SCAN-27 (ferrite#83): MENU 0 1's Range presets row says how many presets there are; it said "4 presets" always
+/// (the table's placeholder), with 0, 8 or 16.
+#[test]
+fn range_presets_row_counts_them() {
+    use crate::data::Op;
+    let t = T::new();
+    let grp = crate::screens::groups::Group { g: 1, sub: 0, row: 255 };
+    let row = |t: &T| {
+        let (name, v, _, _) = grp.row(&t.app, &Device::default(), &t.s, 3);
+        assert_eq!(name, "Range presets");
+        std::string::String::from_utf8(v.as_bytes().to_vec()).unwrap()
+    };
+    while t.s.request(Op::NewPreset) {}
+    assert_eq!(t.s.data().presets(), 16);
+    assert_eq!(row(&t), "16 presets");
+    while t.s.data().presets() > 1 {
+        assert!(t.s.request(Op::DeletePreset(0)));
+    }
+    assert_eq!(row(&t), "1 preset");
+    assert!(t.s.request(Op::DeletePreset(0)));
+    assert_eq!(row(&t), "None");
+}
+
+/// SCAN-27 (ferrite#83): SIDE2 on a range preset scans it on the active slot: the slot's VFO at the preset's start,
+/// mode and step; the preset's range, step and skips to the Radio task before the scan starts; its resume rule;
+/// the Scan screen. A slot already inside the range stays where it is.
+#[test]
+fn side2_scans_a_range_preset() {
+    use crate::data::Op;
+    use ferrite_core::msg::{RANGE_HI, RANGE_LO, RANGE_SKIP, RANGE_STEP};
+    let mut t = T::new();
+    while t.s.data().presets() > 0 {
+        assert!(t.s.request(Op::DeletePreset(0)));
+    }
+    let mut p = crate::data::RangePreset { name: ferrite_ui::text::Buf::from(b"TEST AIR"), start: 11_800_000, end: 12_100_000, step: 7, mode: 2, narrow: false, skips: 0, resume: 11 };
+    p.step = crate::slot::STEPS.iter().position(|s| s.0 == 2_500).unwrap() as u8; // 25 kHz
+    assert!(t.s.request(Op::PutPreset(0, p)));
+    let mut f = [0u32; crate::data::SKIP_CHUNK];
+    (f[0], f[1]) = (11_900_000, 11_950_000);
+    assert!(t.s.request(Op::PresetSkips { preset: 0, at: 0, count: 2, f }));
+    assert_eq!(t.s.data().preset(0).unwrap().skips, 2);
+    let _ = t.cmds();
+    t.open(Dest::RangePresets);
+    t.tap(Key::Side(2));
+    t.wait(300); // the skips go a few a tick, then the start
+    assert_eq!(t.name(), "Scan", "the Scan screen");
+    let a = t.app.active;
+    assert_eq!(t.app.slot(a).freq(), 11_800_000, "the VFO at the preset's start");
+    assert!(!t.app.slot(a).on_channel());
+    assert_eq!((t.app.slot(a).cfg.mode, t.app.slot(a).cfg.step), (2, p.step), "the preset's mode (AM) and step");
+    let c = t.cmds();
+    let set: Vec<(u8, u32)> = c.iter().filter_map(|c| if let RadioCmd::ScanRangeSet { slot, what, f } = c { assert_eq!(*slot, a); Some((*what, *f)) } else { None }).collect();
+    assert_eq!(&set[..3], &[(RANGE_LO, 11_800_000), (RANGE_HI, 12_100_000), (RANGE_STEP, 2_500)]);
+    let start = c.iter().position(|c| *c == RadioCmd::Scan { slot: a, on: true }).expect("the scan starts");
+    let last_set = c.iter().rposition(|c| matches!(c, RadioCmd::ScanRangeSet { .. })).unwrap();
+    assert!(last_set < start, "the range is set before the scan starts");
+    let tune = c.iter().position(|c| matches!(c, RadioCmd::TuneSlot { slot, .. } if *slot == a)).expect("the slot retuned");
+    assert!(tune < start, "the retune goes before the start (a retune stops a scan)");
+    assert!(c.contains(&RadioCmd::ScanResume { slot: a, code: 11 }), "its own resume: carrier drop");
+    assert_eq!(&set[3..], &[(RANGE_SKIP, 11_900_000), (RANGE_SKIP, 11_950_000)], "its skips (SCAN-10)");
+}
+
+/// SCAN-27, SCAN-10: a preset with all 48 skips: every one reaches the Radio task, then the scan starts; the
+/// command queue (32) never drops one, as they go a few a tick.
+#[test]
+fn all_48_skips_reach_the_radio() {
+    use crate::data::{Op, SKIP_CHUNK};
+    use ferrite_core::msg::RANGE_SKIP;
+    let mut t = T::new();
+    while t.s.data().presets() > 0 {
+        assert!(t.s.request(Op::DeletePreset(0)));
+    }
+    let step = crate::slot::STEPS.iter().position(|s| s.0 == 1_250).unwrap() as u8;
+    let p = crate::data::RangePreset { name: ferrite_ui::text::Buf::from(b"70 CM"), start: 44_000_000, end: 45_000_000, step, mode: 1, narrow: true, skips: 0, resume: 0 };
+    assert!(t.s.request(Op::PutPreset(0, p)));
+    for at in (0..48u8).step_by(SKIP_CHUNK) {
+        let mut f = [0u32; SKIP_CHUNK];
+        for (k, x) in f.iter_mut().enumerate() {
+            *x = 44_000_000 + (at as u32 + k as u32 + 1) * 1_250;
+        }
+        assert!(t.s.request(Op::PresetSkips { preset: 0, at, count: 48, f }));
+    }
+    assert_eq!(t.s.data().preset(0).unwrap().skips, 48);
+    let _ = t.cmds();
+    t.open(Dest::RangePresets);
+    t.tap(Key::Side(2));
+    let mut c = Vec::new();
+    for _ in 0..20 {
+        t.wait(50);
+        c.extend(t.cmds());
+    }
+    let skips: Vec<u32> = c.iter().filter_map(|c| if let RadioCmd::ScanRangeSet { what: RANGE_SKIP, f, .. } = c { Some(*f) } else { None }).collect();
+    assert_eq!(skips.len(), 48, "every skip");
+    assert_eq!(skips[47], 44_000_000 + 48 * 1_250);
+    let a = t.app.active;
+    let start = c.iter().position(|c| *c == RadioCmd::Scan { slot: a, on: true }).expect("the scan starts");
+    let last = c.iter().rposition(|c| matches!(c, RadioCmd::ScanRangeSet { .. })).unwrap();
+    assert!(last < start, "after the last skip");
+}
+
+/// DISP-18.1: in night red, compose's quick messages list has no filled ground: rows are red text on black and the
+/// selected row is the one red bar (a Discord report, ferrite#119: the whole box was red and the selection lost).
+#[test]
+fn night_red_quick_list_shows_the_selection() {
+    let ground = |t: &T, row: i32| t.fb.at(228, 108 + 19 * row + 2);
+    let mut t = T::new();
+    t.app.set.theme = crate::settings::NIGHT_RED;
+    compose_to(&mut t);
+    t.draw();
+    let (sel, other) = (ground(&t, 0), ground(&t, 1));
+    assert_eq!(sel, ferrite_ui::theme::NIGHT_INK, "the selected row: the red bar");
+    assert_eq!(other, ferrite_ui::gfx::BLACK, "the other rows: no ground");
+}
+
+/// WATCH-6: the watch-pause toast says the time 0 1 6 1 set (it always said 1 min); TX-20: the refusals' fixes
+/// name the right place: Status is MENU 0 0 (# is the quick help, decision 376), Extend TX is 0 8 8 4.
+#[test]
+fn pause_toast_and_refusal_fixes_say_the_truth() {
+    use crate::screens::transmit::fix;
+    use ferrite_core::txplan::Refusal;
+    let mut t = T::new();
+    for (i, name) in crate::settings::PAUSE_TIME_NAMES.iter().enumerate() {
+        t.app.set.pause_time = i as u8;
+        assert_eq!(t.app.set.pause_name(), *name);
+        assert_eq!(t.app.set.pause_s(), crate::settings::PAUSE_TIMES_S[i]);
+    }
+    assert_eq!(fix(&t.app, Refusal::Battery).map(|f| (f.0, f.1)), Some(("MENU 0 0", "Status page")));
+    t.app.settings_mut().set_region(Some(ferrite_core::txplan::Region::Us));
+    assert_eq!(fix(&t.app, Refusal::OutOfBand).map(|f| (f.0, f.1)), Some(("MENU 0 8 8 4", "Extend TX")));
+}
+
+/// SCAN-17, SCAN-10: # on a range preset scan's hit adds the frequency to the preset's skipped list (kept, up to
+/// 48), tells the scan to leave it out now and go on; once the scan stops, # adds nothing to the preset. It said
+/// "No skip list" for every VFO scan (the audit of Nov 23, 2026).
+#[test]
+fn hash_on_a_range_scan_hit_skips_it_in_the_preset() {
+    use crate::data::Op;
+    use ferrite_core::msg::RANGE_SKIP;
+    let mut t = T::new();
+    while t.s.data().presets() > 0 {
+        assert!(t.s.request(Op::DeletePreset(0)));
+    }
+    let mut p = crate::data::RangePreset { name: ferrite_ui::text::Buf::from(b"TEST AIR"), start: 11_800_000, end: 12_100_000, step: 7, mode: 2, narrow: false, skips: 0, resume: 11 };
+    p.step = crate::slot::STEPS.iter().position(|s| s.0 == 2_500).unwrap() as u8;
+    assert!(t.s.request(Op::PutPreset(0, p)));
+    let mut f = [0u32; crate::data::SKIP_CHUNK];
+    (f[0], f[1]) = (11_900_000, 11_950_000);
+    assert!(t.s.request(Op::PresetSkips { preset: 0, at: 0, count: 2, f }));
+    t.open(Dest::RangePresets);
+    t.tap(Key::Side(2));
+    t.wait(300);
+    let a = t.app.active;
+    assert_eq!(t.app.range_scan, Some((a, 0)));
+    // the Radio task reports it scanning, stopped on 120.000; # on the Scan screen (the harness's own ticks would
+    // report nothing scanning)
+    t.app.scan_mask |= 1 << a;
+    t.app.scan_hit[a as usize] = 12_000_000;
+    let _ = t.cmds();
+    crate::screens::scan::lasting_skip(&mut t.app, a, &t.s);
+    let pr = t.s.data().preset(0).unwrap();
+    assert_eq!(pr.skips, 3, "kept with the preset");
+    assert_eq!(t.s.data().preset_skip(0, 2), Some(12_000_000));
+    assert_eq!(t.s.data().preset_skip(0, 0), Some(11_900_000), "the others kept");
+    let c = t.cmds();
+    assert!(c.contains(&RadioCmd::ScanRangeSet { slot: a, what: RANGE_SKIP, f: 12_000_000 }), "{c:?}");
+    assert!(c.contains(&RadioCmd::ScanSkip { slot: a }), "and the scan goes on: {c:?}");
+    assert!(t.app.toast_up(), "says so");
+    t.app.stop_scan(a, &t.s);
+    assert_eq!(t.app.range_scan, None, "a stopped scan's hits go to no preset");
+}
+
+/// MENU-12.1 (ferrite#135): a group's row shows its setting's live value, not the menu table's text: changing the
+/// setting under it changes the row, and the dot follows.
+#[test]
+fn group_rows_show_live_values() {
+    use crate::screens::groups::{change, wired};
+    let mut t = T::new();
+    let dev = Device::default();
+    let val = |t: &T, p: &[u8]| {
+        let mut b = ferrite_ui::text::Buf::<24>::new(); // a fresh buffer per call, as the menu draws
+        let d = wired(&t.app, &dev, p, &mut b);
+        (d, b.as_bytes().to_vec())
+    };
+    for (g, item) in [([3u8, 1], [3u8, 1, 1]), ([4, 5], [4, 5, 1]), ([7, 3], [7, 3, 1]), ([7, 5], [7, 5, 1]), ([8, 5], [8, 5, 3])] {
+        let (d, before) = val(&t, &g);
+        assert_eq!(d, Some(false), "{g:?} at its default");
+        change(&mut t.app, &item, 1);
+        let (d, after) = val(&t, &g);
+        assert_eq!(d, Some(true), "{g:?}: the dot after a change");
+        assert_eq!(after, val(&t, &item).1, "{g:?} shows {item:?}'s value");
+        assert_ne!(after, before, "{g:?} changed with its setting");
+    }
+    // 0 1 5: the scan's skip count, from the store (the test store holds some)
+    let n = t.s.data().skips();
+    assert!(n > 1);
+    let grp = crate::screens::groups::Group { g: 1, sub: 0, row: 255 };
+    let (name, v, _, _) = grp.row(&t.app, &dev, &t.s, 4);
+    assert_eq!(name, "Skip list");
+    assert_eq!(v.as_bytes(), std::format!("{n} skipped").as_bytes());
 }

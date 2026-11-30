@@ -176,7 +176,7 @@ persist!(Settings {
     scope_dwell, scope_trig, scope_line, scope_wf, scope_mode, term_colour,
     aprs_mode, predictive,
     lpm, lpm_below, spare_tokens, backlight, keypad_light, leds, auto_off, auto_lock, dtmf_sidetone, arrival_tone,
-} bits { show_hidden, chan_only, cable_log, aprs_fixed, scan_tx } then { pon, pon_text, tone_level, scan_resume, scan_prio, tail_mode, tail_phase, end_tone, dtmf_ms, dtmf_delay, cw_id, gps, gps_rxtx, arrival, kiss_port, pocsag_on, pocsag_freq, pocsag_cap, popups, key_beep, beep_vol, alert_tones, vox, vox_level, vox_tail, fm_sleep, brightness, brightness_night, tx_light, wake_on, spare_temp, mic_gain, tx_timeout, menu_timeout, pause_time, spare_lock, busy_default, smeter_dbm, ch_display, scan_down, scan_return_hit, msg_vol, mcu_fixed, sq_chip, aprs_mute, dtmf_rx, aprs_share, local, sat_min_el, decode_log });
+} bits { show_hidden, chan_only, cable_log, aprs_fixed, scan_tx, acars_text } then { pon, pon_text, tone_level, scan_resume, scan_prio, tail_mode, tail_phase, end_tone, dtmf_ms, dtmf_delay, cw_id, gps, gps_rxtx, arrival, kiss_port, pocsag_on, pocsag_freq, pocsag_cap, popups, key_beep, beep_vol, alert_tones, vox, vox_level, vox_tail, fm_sleep, brightness, brightness_night, tx_light, wake_on, spare_temp, mic_gain, tx_timeout, menu_timeout, pause_time, spare_lock, busy_default, smeter_dbm, ch_display, scan_down, scan_return_hit, msg_vol, mcu_fixed, sq_chip_old, aprs_mute, dtmf_rx, aprs_share, local, sat_min_el, decode_log, sq_soft, tracker, kiss_via, mic_v2, pocsag_fast, acars_freq, resume_tool });
 
 /// The format of [`App::save_state`]; a reader of a different one keeps the defaults. 2 (decision 333): a slot's
 /// zone is 2 bytes; version 1's one byte (255 no zone, 254 Local) still reads, so a settings record copied over
@@ -288,6 +288,10 @@ impl Sink for Count {
     }
 }
 
+/// Settings and the slots' state from any bytes (ferrite-fuzzkit).
+#[cfg(test)]
+mod fuzz;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,8 +360,25 @@ mod tests {
     /// decision 243 (menu timeout to scan return), 0 7 5 6's message volume, 0 9 9 4's MCU clock (PWR-26.5), 0 9
     /// 5's squelch (SQL-18.3), 0 5 9 6's APRS mute, 0 4 3's DTMF decode, 0 5 9 7's shared VHF (WATCH-17.3), 0 2
     /// 5's Local zone (CHAN-34), the satellite list's minimum elevation (SAT-22) and 0 5 9 8's decode log
-    /// (APRS-56), a byte each.
-    const AFTER_SPARE: usize = 19;
+    /// (APRS-56), a byte each; then 0 9 5's squelch again at the end (SQL-18.3, SQL-18.7: the old byte is ignored);
+    /// then 0 5 3's Tracker and 0 5 8's KISS port (APRS-29.2, KISS-6.1), 0.9.6's mark (VOX-15.1), 0 4 2 5's speed
+    /// (DEC-23), the ACARS frequency (ACARS-3) and the tool to reopen (BOOT-19), last.
+    const AFTER_SPARE: usize = 26;
+
+    /// APRS-29.2, KISS-6.1: 0 5 3's Tracker and 0 5 8's KISS port are saved; a record from before them (0.9.5) loads
+    /// with Tracker off and the port Bluetooth, so no radio starts beaconing on its own after the update.
+    #[test]
+    fn tracker_and_kiss_port_round_trip() {
+        let a = Settings { tracker: true, kiss_via: 1, ..Settings::DEFAULT };
+        let mut v = Vec2(std::vec::Vec::new());
+        a.save(&mut v);
+        let mut b = Settings::DEFAULT;
+        b.load(&mut SliceSource(&v.0));
+        assert_eq!((b.tracker, b.kiss_via, b.aprs_select()), (true, 1, 1));
+        let mut old = Settings::DEFAULT;
+        old.load(&mut SliceSource(&v.0[..v.0.len() - 6])); // 0.9.5's: no Tracker, KISS port, 0.9.6 mark, 0 4 2 5, ACARS frequency or tool
+        assert_eq!((old.tracker, old.kiss_via, old.aprs_select()), (false, 2, 0));
+    }
 
     /// GPS-1.4: a radio keeps the setting it has. 0 6 1's byte is where the old on/off bool was, with Off and On
     /// its 0 and 1 and Auto 2: an old record set to Off reads Off, one set to On reads On, the record's length is
@@ -389,7 +410,43 @@ mod tests {
         assert_eq!(b.gps, GPS_AUTO, "out of range: Auto");
     }
 
-    /// VOX-15: a record from before 0 8 3 existed (it ends at the spare) loads with Mic gain at its default, 5.
+    /// A scan priority period past 0 1 3's choices (a damaged record) loads as the default (found by fuzzing).
+    #[test]
+    fn scan_priority_out_of_range_loads_as_the_default() {
+        for (v, want) in [(5u8, 5u8), (6, Settings::DEFAULT.scan_prio), (195, Settings::DEFAULT.scan_prio)] {
+            let mut b = Settings { scan_prio: v, ..Settings::DEFAULT };
+            b.sanitize();
+            assert_eq!(b.scan_prio, want, "{v}");
+        }
+    }
+
+    /// VOX-15.1 (decision 436): a record from before 0.9.6 (no `mic_v2`, its last byte then; ACARS-3's byte is after it) with Mic gain at the old
+    /// default 5 loads with the new default 8; another choice stays; a 0.9.6 record keeps a 5 chosen since.
+    #[test]
+    fn an_old_records_default_mic_gain_goes_to_9() {
+        for (stored, want) in [(5, 8), (7, 7), (1, 1)] {
+            let mut a = Settings::DEFAULT;
+            a.mic_gain = stored;
+            let mut v = Vec2(std::vec::Vec::new());
+            a.save(&mut v);
+            let mut b = Settings::DEFAULT;
+            b.mic_v2 = false; // as the store's loader sets it
+            b.load(&mut SliceSource(&v.0[..v.0.len() - 4])); // before `mic_v2`, 0 4 2 5's speed, the ACARS frequency and the resumed tool
+            b.mic_upgrade();
+            assert_eq!((b.mic_gain, b.mic_v2), (want, true), "old record at {stored}");
+        }
+        let mut a = Settings::DEFAULT;
+        a.mic_gain = 5;
+        let mut v = Vec2(std::vec::Vec::new());
+        a.save(&mut v);
+        let mut b = Settings::DEFAULT;
+        b.mic_v2 = false;
+        b.load(&mut SliceSource(&v.0));
+        b.mic_upgrade();
+        assert_eq!(b.mic_gain, 5, "a 0.9.6 record's 5 is a choice");
+    }
+
+    /// VOX-15: a record from before 0 8 3 existed (it ends at the spare) loads with Mic gain at its default, 8.
     #[test]
     fn record_without_mic_gain_loads_the_default() {
         let mut a = Settings::DEFAULT;
@@ -398,7 +455,7 @@ mod tests {
         a.save(&mut v);
         let mut b = Settings::DEFAULT;
         b.load(&mut SliceSource(&v.0[..v.0.len() - AFTER_SPARE]));
-        assert_eq!((b.mic_gain, b.tx_timeout_s()), (5, 120), "TX-30: an older record's timeout is the default");
+        assert_eq!((b.mic_gain, b.tx_timeout_s()), (8, 120), "TX-30: an older record's timeout is the default");
         b.load(&mut SliceSource(&v.0));
         assert_eq!(b.mic_gain, 8);
     }

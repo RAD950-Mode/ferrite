@@ -26,7 +26,7 @@ use ferrite_core::msg::{RadioCmd, SLOTS};
 pub struct SlotChange {
     /// The VFO's frequency (10 Hz).
     pub freq: Option<Freq10>,
-    /// FM, NFM, AM (0-2).
+    /// FM, NFM, AM, WFM, NAM (0, 1, 2, 6, 7: CHAN-23).
     pub mode: Option<u8>,
     /// Low, mid, high (0-2).
     pub power: Option<u8>,
@@ -114,7 +114,15 @@ impl App {
             return Err("no such slot: A, B or C");
         }
         if ch.mode.is_some_and(|m| !crate::slot::slot_mode_ok(m)) {
-            return Err("mode: fm, nfm, am or wfm");
+            return Err("mode: fm, nfm, am, nam or wfm");
+        }
+        if let Some(m) = ch.mode.filter(|_| !ch.vfo && ch.freq.is_none() && self.slots[s as usize].on_channel()) {
+            let mut c = *self.slots[s as usize].cfg();
+            let at = crate::slot::SLOT_MODE_IDS.iter().position(|&x| x == m).unwrap_or(0) as i32;
+            let _ = Item::Mode.set(&mut c, at, 0);
+            if self.channel_ok(s, c).is_err() {
+                return Err("mode: not on this channel's frequency (CHAN-26)");
+            }
         }
         if ch.power.is_some_and(|p| p > 2) {
             return Err("power: low, mid or high");
@@ -172,7 +180,9 @@ impl App {
             entry::tune_vfo(self, s, f);
         }
         if let Some(m) = ch.mode {
-            let d = m as i32 - self.slots[s as usize].cfg().mode as i32;
+            // the knob's steps are positions in SLOT_MODE_IDS, not stored numbers (WFM is 6, NAM 7)
+            let at = |m: u8| crate::slot::SLOT_MODE_IDS.iter().position(|&x| x == m).unwrap_or(0) as i32;
+            let d = at(m) - at(self.slots[s as usize].cfg().mode);
             self.change(Item::Mode, d);
         }
         if let Some(p) = ch.power {
@@ -194,6 +204,7 @@ impl App {
         if ch.active && self.active != s {
             self.active = s; // NAV-5, the SLOT key
             self.out.push(RadioCmd::Active(s));
+            self.monitor_off_leaving(was); // SQL-14.1
         }
         Ok(())
     }
@@ -202,7 +213,7 @@ impl App {
     fn aprs_held(&self) -> &'static str {
         match self.aprs_holder() {
             Some(crate::aprs::Holder::Kiss) => "slot C held by KISS (KISS-9)",
-            Some(crate::aprs::Holder::Beacon) => "slot C held by beacons (APRS-29)",
+            Some(crate::aprs::Holder::Beacon) => "slot C held by Tracker (APRS-29.2)",
             _ => "slot C held by APRS mode (APRS-19)",
         }
     }
@@ -243,7 +254,7 @@ impl App {
         let target = match t {
             Tune::Channel(num) => match store.by_num(num) {
                 None => return Err("no channel by that number"),
-                Some((c, _)) if c.is_hf() => return Err("an HF channel: HF mode recalls it (CHAN-26)"),
+                Some((c, _)) if c.hf_mode_only() => return Err("below 18 MHz: HF mode recalls it (CHAN-26)"),
                 Some(found) => Some(found),
             },
             Tune::Step(_) if sl.on_channel() && self.zlen(store, sl.zone) == 0 => return Err("the slot's zone is empty"),
@@ -299,6 +310,7 @@ impl App {
                 }
                 if was != s {
                     self.out.push(RadioCmd::Active(s)); // NAV-5
+                    self.monitor_off_leaving(was); // SQL-14.1
                 }
                 return Ok(());
             }

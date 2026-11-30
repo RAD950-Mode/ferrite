@@ -14,6 +14,13 @@ const KEPT: [u8; 1] = [reg::AF_OUT];
 #[derive(Default)]
 pub(super) struct Shadow([Option<u16>; KEPT.len()]);
 
+impl Shadow {
+    /// SQL-18.10 (decision 494): REG_47's route as last written is open (not muted): the chip's audio is heard.
+    pub(super) fn route_open(&self) -> bool {
+        self.0[0].is_some_and(|v| v >> 8 & 15 != 0)
+    }
+}
+
 /// Bench builds: the bus's reads and writes, and the writes skipped, since boot (the cable log's `bk bus` line).
 #[cfg(feature = "bench")]
 pub static COUNTS: [core::sync::atomic::AtomicU32; 3] = [const { core::sync::atomic::AtomicU32::new(0) }; 3];

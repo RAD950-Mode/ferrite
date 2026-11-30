@@ -227,6 +227,14 @@ pub const KNOB_REST_MS: u32 = 400;
 impl App {
     /// HOME-13: the knob stepped within [`KNOB_REST_MS`]. Signed, since a step can carry a time just ahead of
     /// the last tick's.
+    /// DISP-31: some regions wait on purpose now, and a fresh repaint may differ until they don't: the knob turning
+    /// (HOME-13), home under a shortcut's popup (HOME-8) and under the quick menu (HOME-17): each waits until it goes.
+    pub fn redraw_deferred(&self) -> bool {
+        self.knob_busy()
+            || matches!(self.screen, crate::Screen::Home) && self.drawn.popup != 0 && self.toast.is_some_and(|t| t.center)
+            || super::qmenu::frozen(self)
+    }
+
     pub(crate) fn knob_busy(&self) -> bool {
         self.knob_at.is_some_and(|t| (self.now.wrapping_sub(t) as i32) < KNOB_REST_MS as i32)
     }
@@ -325,10 +333,13 @@ impl App {
             // watched slot's scan shows on its card.
             scan: !hf && live.slots[self.active as usize].scanning,
             watch: if self.watch == 0 || n < 2 { 0 } else { n },
-            inbox: self.inbox,
+            vox: self.set.vox, // SBAR-25
+            spk: dev.spkmic, // SBAR-26
+            inbox: self.badge(), // INBOX-3.1, DEC-22
             alert: self.alert & crate::ALERT_UNREAD != 0,
             clock: dev.clock_min,
             utc: dev.utc,
+            h12: self.set.clock == 1, // SBAR-2.1: MENU 0 6 6's 12 h
             // SBAR-2: the callsign stands in for a clock with no time source.
             call: if dev.clock_min.is_none() { Buf::from(self.set.callsign.as_bytes()) } else { Buf::new() },
             gps: dev.gps,
@@ -354,7 +365,7 @@ impl App {
 
     /// Low Power Mode's home is up (PWR-24.7): it draws the whole screen, bands included.
     pub(crate) fn lpm_home(&self) -> bool {
-        self.screen == crate::Screen::Home && self.low_power()
+        matches!(self.screen, crate::Screen::Home) && self.low_power()
     }
 
     pub(crate) fn render_hint(&mut self, lcd: &mut impl Panel) {
@@ -435,6 +446,12 @@ impl App {
     /// "VFO · VHF", "012 · Repeaters", "SCAN · Airband" (HOME-4.3): a channel names its zone where a VFO names its
     /// band (decision 178); a channel in no zone keeps the band.
     pub(crate) fn head_text(&self, s: u8, live: &LiveAll, store: &impl ChannelStore, b: &mut Buf<32>) {
+        // TX-39.1 (decision 438): a key-up's slot needn't be A-C (satellite mode keys SAT_SLOT, HF mode 3): named,
+        // not looked up (a refused satellite key-up drew the TX refused screen here and faulted, Nov 22, 2026)
+        if s as usize >= ferrite_core::msg::SLOTS {
+            b.set(if s == crate::sat::SAT_SLOT { b"Satellite".as_slice() } else { b"HF mode" });
+            return;
+        }
         let sl = &self.slots[s as usize];
         let lv = &live.slots[s as usize];
         b.clear();
@@ -444,7 +461,8 @@ impl App {
             b.push(match h {
                 crate::aprs::Holder::Mode => b"APRS Mode".as_slice(),
                 crate::aprs::Holder::Kiss => b"APRS KISS",
-                crate::aprs::Holder::Beacon => b"APRS Beacon",
+                crate::aprs::Holder::Beacon => b"APRS Tracker",
+                crate::aprs::Holder::Pager => b"Pager", // DEC-20.1
             });
         } else if lv.scanning {
             b.push(b"SCAN");
@@ -471,8 +489,11 @@ impl App {
     /// A channel slot's name, the cards' main line in channel mode (HOME-4); empty for a VFO, a scan or a
     /// channel without a name, which show their frequency large instead.
     pub(crate) fn chan_name(&self, s: u8, live: &LiveAll) -> Buf<16> {
-        let sl = &self.slots[s as usize];
         let mut n = Buf::<16>::new();
+        if s as usize >= ferrite_core::msg::SLOTS {
+            return n; // TX-39.1: no channel outside A-C
+        }
+        let sl = &self.slots[s as usize];
         if !live.slots[s as usize].scanning && !self.aprs_slot(s) {
             if let Some(c) = sl.ch.filter(|_| sl.on_channel()) {
                 n.set(c.name());
@@ -514,6 +535,12 @@ impl App {
         self.slot(s).on_channel().then(|| crate::chanscan::at(self, s, p, store)).flatten()
     }
 
+    /// f as slot s draws it: on the airband with the 8.33 kHz step, the channel name ("118.010" for 118.00833,
+    /// VFO-18.2), tagged [`ferrite_core::freq::NAMED`] for the widgets; else f.
+    pub(crate) fn label(&self, s: u8, f: u32) -> u32 {
+        if self.tuned_cfg(s).step == crate::slot::STEP_833 { ferrite_core::freq::shown_833(f) } else { f }
+    }
+
     /// The slot's frequency, or the scan's current step while it scans.
     pub(crate) fn shown_freq(&self, s: u8, live: &LiveAll) -> u32 {
         let lv = &live.slots[s as usize];
@@ -522,7 +549,7 @@ impl App {
 
     /// The slot's state word and colour on a card: TX (a data key-up, HOME-18), Off (turned off with \*, HOME-15.1),
     /// Muted or RX muted (quick mute; drawn as "Muted" with the RX tag, HOME-15.3), RX, relay, off (not watched),
-    /// heard (a tone hint), scanning, idle; on a broadcast slot FM (playing), muted (a slot heard has the speaker) or off, and "FM on B" on
+    /// heard (a tone hint), scanning, idle; on a broadcast slot WFM (playing), muted (a slot heard has the speaker) or off, and "WFM on B" on
     /// another slot in the band (BCR-22, BCR-27); "Watch off: relay" while broadcast plays (BCR-15).
     pub(crate) fn state(&self, s: u8, live: &LiveAll) -> (&'static str, u16) {
         let lv = &live.slots[s as usize];
@@ -546,9 +573,9 @@ impl App {
         let watched = s == self.active || self.watch_mask() & 1 << s != 0;
         if self.in_bcast_band(s) && !lv.scanning {
             return match self.bcast_slot() {
-                Some(b) if b != s => (["FM on A", "FM on B", "FM on C"][b as usize % 3], DIM),
+                Some(b) if b != s => (["WFM on A", "WFM on B", "WFM on C"][b as usize % 3], DIM),
                 Some(_) if !self.radio.fm_on => ("off", DIM),
-                Some(_) if self.bcast_heard(live) => ("FM", GREEN),
+                Some(_) if self.bcast_heard(live) => ("WFM", GREEN),
                 Some(_) => ("muted", AMBER),
                 None => ("off", DIM),
             };

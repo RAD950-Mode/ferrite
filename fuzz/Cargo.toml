@@ -20,6 +20,9 @@ ufx25 = { path = "../digimodes/ufx25" }
 uafsk = { path = "../digimodes/uafsk" }
 ferrite-core = { path = "../crates/ferrite-core" }
 ferrite-app = { path = "../crates/ferrite-app" }
+ferrite-ui = { path = "../crates/ferrite-ui", features = ["std"] }
+ferrite-radio = { path = "../crates/ferrite-radio", features = ["sim"] }
+ferrite-store = { path = "../crates/ferrite-store" }
 
 [profile.release]
 debug = 1
@@ -76,6 +79,41 @@ bench = false
 [[bin]]
 name = "aprs_live"
 path = "fuzz_targets/aprs_live.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acars"
+path = "fuzz_targets/acars.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acars_audio"
+path = "fuzz_targets/acars_audio.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acars_screen"
+path = "fuzz_targets/acars_screen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chip_owner"
+path = "fuzz_targets/chip_owner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aprs_screen"
+path = "fuzz_targets/aprs_screen.rs"
 test = false
 doc = false
 bench = false

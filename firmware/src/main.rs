@@ -73,7 +73,8 @@ static MODEL_TAG: [u8; 16] = *b"RT-950      \0\0\0\0";
 #[no_mangle]
 static MODEL_TAG_BOOT: [u8; 16] = *b"RT-950      \0\0\0\0";
 
-/// Spare interrupt lines for the two interrupt executors: DMA2 channels 1 and 2, never clocked.
+/// Spare interrupt lines for the two interrupt executors: DMA2 channels 1 and 2 (channel 1 runs the screen
+/// light's dither, DISP-23.1, with its interrupts off: the hardware never raises the line).
 const IRQ_RADIO: u16 = 56;
 const IRQ_DSP: u16 = 57;
 const IRQ_INPUT: u16 = 59; // DMA2 channels 4 and 5, never clocked
@@ -269,6 +270,11 @@ fn run_thread_executor(init: impl FnOnce(Spawner)) -> ! {
         unsafe { executor.poll() };
         THREAD_CYCLES.fetch_add(hal::time::cycles().wrapping_sub(c0), Relaxed); // SELF-9.4 (interrupts in it too)
         hal::wdt::feed();
+        // SAFE-8.3 (ferrite#73): the stack reached its floor, over the statics or nearly: a fault, recorded as such,
+        // rather than running on with what it may have overwritten.
+        if hal::sys::stack_at_floor() {
+            board::fault_at(Some(restart::STACK));
+        }
         if !settled && embassy_time::Instant::now().as_millis() >= restart::SETTLED_MS {
             restart::settled();
             settled = true;

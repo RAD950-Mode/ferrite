@@ -28,14 +28,17 @@ on the approved test frequencies; a setting a test changes is put back by the ru
 import re
 import time
 
+# SELF-5.1 (decision 466): About's version row is labelled so on any build but an official release.
+UNOFFICIAL = "Unofficial build"
+
 REGISTRY = []
 
 # Home's readback ids: home, and Low Power Mode's own home (PWR-24.7).
 HOMES = ("Home", "LowPower")
 
-# Settings a test never changes: they could transmit (VOX, beacon, digipeat, CW ID), take the cable away from the
+# Settings a test never changes: they could transmit (APRS mode's Tracker, On and KISS, VOX, beacon, digipeat, CW ID), take the cable away from the
 # link (cable port, KISS, cable log, terminal colour) or the radio off (auto power off), or need the radio's owner.
-UNSAFE = {"0 8 2 1", "0 5 6 1", "0 5 6 2", "0 5 7 1", "0 8 6 2", "0 9 2 3", "0 5 8", "0 9 9 5", "0 9 9 3",
+UNSAFE = {"0 5 3", "0 8 2 1", "0 5 6 1", "0 5 6 2", "0 5 7 1", "0 8 6 2", "0 9 2 3", "0 5 8", "0 9 9 5", "0 9 9 3",
           "0 7 8", "0 9 2 1", "0 9 3 1", "0 9 3 2"}
 
 
@@ -163,6 +166,8 @@ class U:
         for r in self.rows:
             if r["name"] == name:
                 return r
+        if name == "Version":  # SELF-5.1: About's version row on a build that isn't an official release
+            return self.row(UNOFFICIAL)
         return None
 
     def num(self, n):
@@ -172,7 +177,8 @@ class U:
         return None
 
     def names(self):
-        return [r["name"] for r in self.rows]
+        """The rows' names; About's "Unofficial build" (SELF-5.1) as "Version", the row it is."""
+        return [("Version" if r["name"] == UNOFFICIAL else r["name"]) for r in self.rows]
 
     @property
     def active(self):

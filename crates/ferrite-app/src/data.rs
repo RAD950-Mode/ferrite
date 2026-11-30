@@ -22,6 +22,14 @@ pub struct Pos {
     pub lon: i32,
 }
 
+impl Pos {
+    /// GPS-3.2: on the globe: latitude within ±90°, longitude within ±180° (degrees x 1e7). A position from a damaged
+    /// store or over the link can be past either (ferrite#149: the grid square overflowed).
+    pub fn on_globe(self) -> Pos {
+        Pos { lat: self.lat.clamp(-900_000_000, 900_000_000), lon: self.lon.clamp(-1_800_000_000, 1_800_000_000) }
+    }
+}
+
 /// Where an event came from (INBOX-9: the log counts and filters by source).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Src {
@@ -112,13 +120,18 @@ pub struct Station {
     pub alt_m: Option<i32>,
     pub times: u16,
     pub comment: Buf<40>,
-    /// The last message it sent us and the clock minute it came.
+    /// APRS-28: the newest message it was heard sending, to anyone, still in Traffic (APRS-59), and the clock
+    /// minute it came; empty until the station screen fills it ([`crate::screens::aprs::last_message`]).
     pub msg: Buf<32>,
     pub msg_min: Option<u16>,
+    /// APRS-28.1 (ferrite#184): who that message was addressed to.
+    pub msg_to: Buf<10>,
     /// APRS-44: its last frame came as FX.25, with this many bytes corrected.
     pub fx25: Option<u8>,
     /// APRS-5.2: the radio its Mic-E device codes named, an index into `uaprs::parse::MIC_E_DEVICES`.
     pub device: Option<u8>,
+    /// APRS-5.3: its Mic-E status ([`crate::aprs::mic_e_code`]; 0: not a Mic-E report).
+    pub mic_e: u8,
 }
 
 /// A message's state (APRS-6, APRS-13, APRS-34).
@@ -145,6 +158,20 @@ pub struct Message {
     pub text: Buf<67>,
     pub ago_s: u32,
     pub state: MsgState,
+    /// APRS-6.5: the addressee a message to us was sent to, as heard ("VE7GPL" or "VE7GPL-7"); empty when unknown
+    /// (one stored before this was kept) and for ours (`peer` is where it went).
+    pub to: Buf<10>,
+}
+
+/// APRS-6.4: a message to everyone (CQ, QST, ALL) heard lately: shown above the inbox for a while, RAM only.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Notice {
+    pub from: Buf<10>,
+    /// The addressee as sent (CQ, QST or ALL).
+    pub to: Buf<9>,
+    pub text: Buf<67>,
+    pub ago_s: u32,
+    pub unread: bool,
 }
 
 /// The beacon, as the APRS task has it.
@@ -263,7 +290,7 @@ impl RangePreset {
         if self.mode == 0 && self.narrow {
             self.mode = 1;
         }
-        self.narrow = self.mode == 1;
+        self.narrow = crate::slot::mode_narrow(self.mode);
     }
 }
 
@@ -345,6 +372,9 @@ impl Dtmf {
 /// Requests to the record's owner. `request` answers false when refused (no such record, queue full).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Op {
+    /// CAL-20: use the calibration sector as it is now (CAL-7 locked transmit for a changed one): accepted only when
+    /// it passes every CAL-6 check.
+    AcceptCal,
     /// The event log: one event read, all read, everything gone.
     Read(u16),
     ReadAll,
@@ -408,6 +438,8 @@ pub enum Op {
     Dtmf(u8, Option<Dtmf>),
     /// DTMF memory i's name, up to 10 characters (DTMF-12); empty clears it.
     DtmfName(u8, Buf<10>),
+    /// ACARS-3.2: your own ACARS frequencies, the whole list (0 for none; each in [`crate::acars::OWN_RANGE`]).
+    AcarsOwn([Freq10; crate::acars::OWN]),
     /// A waypoint typed as a grid square, at its centre, named with it (GPS-21).
     AddWaypoint(Pos, Buf<16>),
     /// From the link (LINK-58): range preset i's skipped frequencies `at`.. (up to [`SKIP_CHUNK`] of `f`, those
@@ -468,10 +500,27 @@ pub enum DataWrite {
     Stamp,
 }
 
+/// LINK-73 (`SSB_WRITE`, HF-18): one step of the SSB patch's write over the link, for the store's owner. The link
+/// has checked the shape, the length and the hash; the store writes only its SSB region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SsbWrite {
+    /// The region erased; the patch stored until now is gone (HF mode hides USB, LSB and CW meanwhile).
+    Begin,
+    /// `len` bytes of `bytes` at `off` in the patch.
+    Program { off: u16, len: u8, bytes: [u8; ferrite_core::link::ssb::PROGRAM_MAX] },
+    /// The header written, only if what the region holds is this patch (length, records, SHA-256).
+    Finish(ferrite_core::ssb::Patch),
+}
+
 pub trait Data {
     /// Changes whenever anything here changes: lists redraw only when it or their own position moved.
     fn version(&self) -> u32 {
         0
+    }
+
+    /// ACARS (chapter 27b): the messages heard, in RAM (None: not kept here).
+    fn acars(&self) -> Option<&crate::acars::AcarsLive> {
+        None
     }
 
     /// The event log, newest first.
@@ -518,6 +567,10 @@ pub trait Data {
     fn beacon(&self) -> Beacon {
         Beacon::default()
     }
+    /// APRS-59: the packets heard lately, every kind, in RAM (None: not kept here).
+    fn traffic(&self) -> Option<&crate::aprs_traffic::Traffic> {
+        None
+    }
     /// APRS-53: our beacons since power-on (the last [`crate::aprs_live::SENT_MAX`], RAM only), newest first.
     fn beacons_sent(&self) -> u16 {
         0
@@ -530,6 +583,10 @@ pub trait Data {
     fn kiss_counts(&self) -> (u16, u16) {
         (0, 0)
     }
+    /// APRS-59.10: APRS packets dropped as malformed since power-on, and the last one's reason. RAM only.
+    fn aprs_malformed(&self) -> (u16, &'static str) {
+        (0, "")
+    }
 
     /// APRS messages, newest first, inbox and sent together.
     fn messages(&self) -> u16 {
@@ -538,12 +595,27 @@ pub trait Data {
     fn message(&self, _i: u16) -> Option<Message> {
         None
     }
+    /// APRS-6.4: the messages to everyone shown above the inbox, newest first (RAM).
+    fn notices(&self) -> u16 {
+        0
+    }
+    fn notice(&self, _i: u16) -> Option<Notice> {
+        None
+    }
+    /// The `i`th notice read; whether it was unread.
+    fn notice_read(&self, _i: u16) -> bool {
+        false
+    }
     fn draft(&self) -> Draft {
         Draft::default()
     }
     /// APRS-13.3: the APRS task has room for one more of our messages (it tries four at once).
     fn send_room(&self) -> bool {
         true
+    }
+    /// APRS-13.8: the number the APRS task gives our next message, kept with it in the store; None: no APRS task.
+    fn next_msg_id(&self) -> Option<u8> {
+        None
     }
     /// Quick message i as the owner wrote it (TEXT-7), kept with the APRS store; None: the factory text.
     fn quick(&self, _i: usize) -> Option<Buf<67>> {
@@ -612,6 +684,10 @@ pub trait Data {
     fn dtmf_name(&self, _i: u8) -> Buf<10> {
         Buf::new()
     }
+    /// ACARS-3.2: your own ACARS frequencies (0 for none), read from flash when asked: no RAM while unused.
+    fn acars_own(&self) -> [Freq10; crate::acars::OWN] {
+        [0; crate::acars::OWN]
+    }
 
     /// Satellite mode's records (SAT-2): which of the 32 places hold a satellite, a bit each.
     fn sat_places(&self) -> u32 {
@@ -665,6 +741,41 @@ pub trait Data {
     /// LINK-60: a raw write queued for the store's owner (false: no room, or no flash here). The link has checked
     /// the range and the shape.
     fn data_write(&self, _w: DataWrite) -> bool {
+        false
+    }
+
+    /// LINK-60: the flash failed a write the link asked for: the chip failed, or a raw or picture write didn't take
+    /// since this was last asked (it is told once, then cleared, so a write sent again can go).
+    fn write_failed(&self) -> bool {
+        false
+    }
+
+    /// HF-20: the SSB patch the store holds, verified (at boot, or by the write that stored it); None while a link
+    /// write is under way, or with no flash here.
+    fn ssb(&self) -> Option<ferrite_core::ssb::Patch> {
+        None
+    }
+
+    /// LINK-73: an `SSB_WRITE` step queued for the store's owner (false: no room, no flash here, or the chip's data
+    /// waits for an update, UPD-16).
+    fn ssb_write(&self, _w: SsbWrite) -> bool {
+        false
+    }
+
+    /// SSTV-4: an erase or program inside the picture slots, queued as the store's own write (no update, unlike
+    /// [`Data::data_write`]; false: no room, or no flash here).
+    fn picture_write(&self, _w: DataWrite) -> bool {
+        false
+    }
+
+    /// SSTV-4: a received row (`ferrite_core::sstv::ROW_LEN` bytes) to be written at `addr` (false: the rows
+    /// waiting are full, or no flash here).
+    fn picture_row(&self, _addr: u32, _row: &[u8]) -> bool {
+        false
+    }
+
+    /// SSTV-4: a picture slot erased for the next picture (41 sectors, about 2 s).
+    fn picture_erase(&self, _slot: u8) -> bool {
         false
     }
 

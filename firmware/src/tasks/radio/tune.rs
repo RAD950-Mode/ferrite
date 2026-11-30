@@ -20,6 +20,21 @@ impl Radio {
         self.chips & 1 << n != 0
     }
 
+    /// TX-49.2, TX-49.3 (decision 492): `me`'s tick on the owner table (`ferrite_core::chipown::step`): the chips it
+    /// no longer wants let go, those it wants claimed, and what either turns off written here (the receive tasks'
+    /// one place for DTMF detection's and the modem's off). The caller writes its set-up on `Act::SetUp` and reads
+    /// on `Act::Keep`. A chip asleep isn't written (`awake`).
+    pub(super) fn own_step(&mut self, me: Use, want: [bool; 2]) -> [Act; 2] {
+        let awake = [self.tuned[0].is_some(), self.tuned[1].is_some()];
+        let acts = ferrite_core::chipown::step(&mut self.own, me, want, awake);
+        for n in 0..2u8 {
+            if let Some(o) = acts[n as usize].off().filter(|_| self.has(n)) {
+                radio_chip::own_off(&mut self.chip(n), o);
+            }
+        }
+        acts
+    }
+
     /// Carry out a path plan, waits included, before anything else reaches the pins (`ferrite_radio::run`,
     /// host-tested on a recording mock through [`ferrite_radio::Hw`] below).
     pub(super) async fn run(&mut self, steps: &Steps) {
@@ -78,8 +93,20 @@ impl Radio {
     #[inline(never)]
     pub(super) fn tune_start(&mut self, n: u8, want: Option<(u8, Freq10)>) -> Option<u32> {
         let asleep = self.maybe_awake & 1 << n == 0;
-        if !self.has(n) || self.tuned[n as usize] == want && (want.is_some() || asleep) {
+        // BCR-23.1: a chip kept receiving beside the broadcast stays so while the watch doesn't want it
+        let kept = self.rx_kept & 1 << n != 0 && self.rx_set[n as usize].is_some() && self.beside_bcast(n);
+        if !self.has(n) || self.tuned[n as usize] == want && (want.is_some() || asleep || kept) {
             return None;
+        }
+        // TX-49.2: REG_30 is transmit's while it owns the chip; owned with nothing keyed, an unkey path missed its
+        // release: let go now (logged), so the chip receives again
+        #[cfg(feature = "tx")]
+        if self.own.mode(n) == ferrite_core::chipown::Mode::Tx {
+            if self.path.keyed().is_some() {
+                return None;
+            }
+            log(b"tx owner left on chip ", n as u32);
+            self.tx_release();
         }
         // A probe on the slot this chip had, or gets, ends: tuning sets the slot's own detector (TSRCH-12).
         for (s, _) in [self.tuned[n as usize], want].into_iter().flatten() {
@@ -87,12 +114,32 @@ impl Radio {
                 h.retuned();
             }
         }
+        // SQL-18.10: light only from a receive tune this chip is still in (awake, tuned, not since used otherwise)
+        let old = self.tuned[n as usize];
+        let from = old.is_some() || kept; // BCR-23.1: a kept chip returns light too
+        let receiving = !asleep && self.rx_set[n as usize].is_some();
+        self.light[n as usize] = (from && receiving).then(|| old.map(|o| o.0) == want.map(|w| w.0));
+        // SQL-18.10 (decision 494): still receiving its last set-up, whatever reset `tuned` (an unkey, a mode's end)
+        self.receiving = self.receiving & !(1 << n) | (receiving as u8) << n;
         self.tuned[n as usize] = want;
+        self.own.retuned(n); // TX-49.4: its decoder sets up again after the tune
         #[cfg(feature = "bench")]
         self.turns.tuned(now_ms() as u32, n, want); // WATCH-17.1, WATCH-17.4: what the chip actually did
         if want.is_none() {
+            // BCR-23.1: beside a broadcast the chip isn't slept (REG_30 = 0 turns its AF DAC off: a click in the
+            // broadcast) but kept receiving, muted; its set-up stays known for the light retune back
+            if self.rx_set[n as usize].is_some() && self.beside_bcast(n) {
+                self.chip(n).af_out(bk4829::AfOut::Mute);
+                self.rx_kept |= 1 << n;
+                self.ldo_kept |= 1 << n;
+                self.sq_key[n as usize] = None;
+                return Some(0);
+            }
+            self.rx_kept &= !(1 << n);
             self.maybe_awake &= !(1 << n);
             self.sq_regs[n as usize] = None; // written again on waking
+            self.rx_set[n as usize] = None; // SQL-18.10: the full set-up again
+            self.sq_key[n as usize] = None; // SQL-18.6: and its soft squelch starts closed, not as it was before
             self.open_fast[n as usize] = None; // SQL-17: likewise
             self.data_rx[n as usize] = None; // APRS-55: likewise
             radio_chip::sleep_begin(&mut self.chip(n));
@@ -105,6 +152,7 @@ impl Radio {
             return Some(self.settle.sleep_ms as u32);
         }
         self.ldo_kept &= !(1 << n);
+        self.rx_kept &= !(1 << n);
         self.maybe_awake |= 1 << n;
         let (settle, woke) = (self.settle, self.woke[n as usize]);
         let (at, left) = radio_chip::wake_start(&mut self.chip(n), settle, woke, now_ms() as u32);
@@ -130,8 +178,8 @@ impl Radio {
             }
             // Satellite mode's downlink (SAT-8): wide FM, the default squelch.
             sat::SAT_TUNED => SlotRx { freq: f, ..SlotRx::DEFAULT },
-            // VHF ACARS airband AM receive: open AM demodulator on BK4829 chip 0.
-            acars::ACARS_TUNED => SlotRx { freq: f, am: true, ..SlotRx::DEFAULT },
+            // ACARS-11: narrow AM (ACARS's 25 kHz channels; the bench decoded through NAM).
+            acars::ACARS_TUNED => SlotRx { freq: f, am: true, narrow: true, ..SlotRx::DEFAULT },
             // HF mode on chip 1 (18-64 MHz): AM is the mode's own (Param::Mode 2); FM otherwise.
             _ => SlotRx { freq: f, am: self.hf.is_some_and(|h| h.mode == 2), ..SlotRx::DEFAULT },
         };
@@ -140,7 +188,20 @@ impl Radio {
         // APRS-55: the APRS slot's FM receive gets the data set-up; any other tune puts the voice one back.
         let data = (s as usize) < SLOTS && self.aprs_slots & 1 << s != 0 && !slot.am;
         let setup = RxSetup { freq: self.sqcal.rx_word(f), narrow: slot.narrow, am: slot.am, rx_tone: slot.rx_tone, rx_tail: slot.rx_tail, data };
-        radio_chip::tune_rest(&mut self.chip(n), &setup);
+        // SQL-1: stock's thresholds for this frequency and the slot's level (stock writes them at each receive
+        // setup); only when they differ from what the chip has; before receive on (SQL-18.9).
+        let regs = self.sqcal.regs(f, slot.sq);
+        let sq = (self.sq_regs[n as usize] != Some(regs)).then_some(regs);
+        self.sq_regs[n as usize] = Some(regs);
+        // SQL-18.10 (decision 494): a chip still receiving keeps receive on when only the frequency moved, or when its
+        // audio is open (no REG_30 = 0: the AF DAC's click in the shared amplifier); else the full order
+        let light = self.light[n as usize].take();
+        let open = radio_chip::audio_open(self.shadow[n as usize].route_open(), SPEAKER_ON.load(core::sync::atomic::Ordering::Relaxed), self.beside_bcast(n));
+        let was = self.rx_set[n as usize];
+        let receiving = self.receiving & 1 << n != 0;
+        let order = radio_chip::rx_order(light, receiving, was.as_ref(), &setup, open);
+        radio_chip::rx_retune(&mut self.chip(n), order, was.as_ref(), &setup, sq);
+        self.rx_set[n as usize] = Some(setup);
         if self.data_rx[n as usize] != Some(data) {
             radio_chip::rx_data(&mut self.chip(n), data);
             self.data_rx[n as usize] = Some(data);
@@ -163,13 +224,6 @@ impl Radio {
             for (r, v) in holds.into_iter().filter(|h| h.0 != 0) {
                 self.chip(n).write(r, v);
             }
-        }
-        // SQL-1: stock's thresholds for this frequency and the slot's level (stock writes them at each receive
-        // setup); only when they differ from what the chip has.
-        let regs = self.sqcal.regs(f, slot.sq);
-        if self.sq_regs[n as usize] != Some(regs) {
-            radio_chip::squelch(&mut self.chip(n), regs);
-            self.sq_regs[n as usize] = Some(regs);
         }
     }
 
@@ -194,12 +248,24 @@ impl Radio {
     /// (REG_37's supplies off; REG_30 went off when they slept).
     pub(super) fn ldo_release(&mut self) {
         for n in 0..2u8 {
+            // BCR-23.1: a chip kept receiving beside it now sleeps as any other
+            if self.rx_kept & 1 << n != 0 && self.tuned[n as usize].is_none() {
+                radio_chip::sleep_begin(&mut self.chip(n));
+                self.rx_set[n as usize] = None;
+                self.maybe_awake &= !(1 << n);
+            }
             if self.ldo_kept & 1 << n != 0 && self.tuned[n as usize].is_none() {
                 self.chip(n).ldo_sleep();
                 self.woke[n as usize] = None;
             }
         }
         self.ldo_kept = 0;
+        self.rx_kept = 0;
+    }
+
+    /// BCR-23.1: the broadcast plays beside chip `n` (the SI4732 on, not HF mode) and the chip has been awake.
+    pub(super) fn beside_bcast(&self, n: u8) -> bool {
+        BCAST_LDO_ON && self.woke[n as usize].is_some() && self.si.mode().is_some() && self.hf.is_none()
     }
 
     /// Battery Save's phase change: both chips sleep together (WATCH-8), but for one a kept slot has (APRS mode's
@@ -220,7 +286,9 @@ impl Radio {
                 }
                 for (i, s) in self.live.slots.iter_mut().enumerate() {
                     s.squelch_open &= kept & 1 << i != 0;
+                    s.carrier &= kept & 1 << i != 0;
                 }
+                self.carrier &= kept;
                 if self.tuned.iter().all(Option::is_none) {
                     // BCR-19: during a broadcast the band's receive select stays on (switching it clicks in the
                     // shared amp); otherwise off, as stock.
@@ -233,6 +301,11 @@ impl Radio {
             Action::Wake => {}
         }
         self.live.rx_asleep = self.save.asleep();
+    }
+
+    /// SQL-12.4: the slots whose level is read: the active one, the watched ones, and any a chip is tuned to now.
+    pub(super) fn listened_slots(&self) -> u8 {
+        ferrite_core::watch::listened(self.watch_set, self.active, &self.tuned.map(|t| t.map(|(s, _)| s)))
     }
 
     /// The kept slots that are listened to (decision 111): their chip stays awake beside the hop's, and through
@@ -301,9 +374,29 @@ impl Radio {
     pub(super) fn param(&mut self, slot: u8, param: Param, value: i32) {
         let Some(s) = self.slots.get_mut(slot as usize) else { return };
         match param {
-            Param::Mode => (s.narrow, s.am) = (value == 1, value == 2),
+            // NFM and NAM narrow, AM and NAM AM (VFO-4.2: NAM is AM through the narrow filter)
+            Param::Mode => (s.narrow, s.am) = (value == 1 || value == 7, value == 2 || value == 7),
             Param::Bandwidth => s.narrow = value == 1,
-            Param::Squelch => s.sq = value.clamp(0, 9) as u8,
+            Param::Squelch => {
+                // SQL-7.2: the new thresholds straight to the chip holding the slot, without a retune: the audio
+                // carries on, and the soft squelch keeps its state with the new limits from the next tick (a review
+                // of Nov 20, 2026: each knob step retuned the chip and dropped the audio). A chip asleep gets them as
+                // it wakes, from tune_finish.
+                s.sq = value.clamp(0, 9) as u8;
+                let sq = s.sq;
+                for n in 0..2u8 {
+                    if let Some((ts, f)) = self.tuned[n as usize] {
+                        if ts == slot && f != 0 {
+                            let regs = self.sqcal.regs(f, sq);
+                            if self.sq_regs[n as usize] != Some(regs) {
+                                radio_chip::squelch(&mut self.chip(n), regs);
+                                self.sq_regs[n as usize] = Some(regs);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             Param::RxTone => s.rx_tone = value as u16,
             Param::Clarifier => s.clar = value.clamp(-2_500, 2_500) as i16,
             #[cfg(feature = "tx")]
@@ -339,14 +432,43 @@ impl Radio {
         }
     }
 
-    /// A scan on `slot`: its band from where it is, the fast pass (SCAN-21).
+    /// SCAN-27: one part of a range preset for `slot`'s next scan ([`RadioCmd::ScanRangeSet`]).
+    pub(super) fn scan_range_set(&mut self, slot: u8, what: u8, f: Freq10) {
+        use ferrite_core::msg::{RANGE_HI, RANGE_LO, RANGE_SKIP, RANGE_SKIPS, RANGE_STEP};
+        let i = slot as usize % SLOTS;
+        match what {
+            RANGE_LO => {
+                self.ranges[i] = Range { lo: f, hi: f, step: 1, skipped: &[] };
+                self.preset_arm |= 1 << i;
+                (self.preset_slot, self.preset_n) = (i as u8, 0);
+            }
+            RANGE_HI => self.ranges[i].hi = f.max(self.ranges[i].lo),
+            RANGE_STEP => self.ranges[i].step = f.max(1),
+            RANGE_SKIP if self.preset_slot as usize == i && (self.preset_n as usize) < RANGE_SKIPS => {
+                self.preset_skips[self.preset_n as usize] = f;
+                self.preset_n += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// A scan on `slot`: its band from where it is, or the range preset set for it, the fast pass (SCAN-21).
     pub(super) fn scan(&mut self, slot: u8, on: bool) {
         let i = slot as usize % SLOTS;
         let sl = &mut self.live.slots[i];
         sl.scanning = on;
         if on {
             (sl.hits, sl.skips) = (0, 0);
-            let r = scan::band_range(self.slots[i].freq);
+            // SCAN-27: a range preset set for this scan, or the band it's in (a band scan drops a preset's skips)
+            let r = if self.preset_arm & 1 << i != 0 {
+                self.preset_arm &= !(1 << i);
+                self.ranges[i]
+            } else {
+                if self.preset_slot as usize == i {
+                    self.preset_n = 0;
+                }
+                scan::band_range(self.slots[i].freq)
+            };
             self.ranges[i] = r;
             let sc = &mut self.scans[i];
             sc.fast = true; // the resume rule is the last ScanResume's (SCAN-5, SCAN-24)
@@ -355,7 +477,38 @@ impl Radio {
         } else {
             self.scans[i].stop();
         }
-        self.chans.off(i); // a band scan, or none
+        self.chans_off(i); // a band scan, or none
+    }
+
+    /// SCAN-28: a channel scan starts on slot `i`: its own mode, bandwidth and receive tone are kept (a scan started
+    /// again keeps the first).
+    pub(super) fn chans_start(&mut self, i: usize) {
+        let s = &self.slots[i];
+        self.scan_own[i] = self.scan_own[i].or(Some((s.narrow, s.am, s.rx_tone)));
+    }
+
+    /// SCAN-28: the stop slot `i`'s channel scan just tuned receives as its channel does.
+    pub(super) fn scan_look(&mut self, i: usize) {
+        if let Some(l) = self.chans.look(i, &self.scans[i]) {
+            self.slot_rx(i, (l.narrow, l.am(), l.rx_tone));
+        }
+    }
+
+    /// Slot `i`'s channel scan ends: the slot's own mode, bandwidth and receive tone back (SCAN-28).
+    pub(super) fn chans_off(&mut self, i: usize) {
+        self.chans.off(i);
+        if let Some(own) = self.scan_own[i].take() {
+            self.slot_rx(i, own);
+        }
+    }
+
+    /// Sets slot `i`'s (narrow, AM, receive tone); its chip retunes when they changed.
+    fn slot_rx(&mut self, i: usize, (narrow, am, rx_tone): (bool, bool, u16)) {
+        let s = &mut self.slots[i];
+        if (s.narrow, s.am, s.rx_tone) != (narrow, am, rx_tone) {
+            (s.narrow, s.am, s.rx_tone) = (narrow, am, rx_tone);
+            self.retune(i as u8);
+        }
     }
 
     /// A scan's answer to ▲▼ or \*: the step it tuned, the end.
@@ -368,7 +521,9 @@ impl Radio {
         sl.skips = self.scans[i].skips.max(sl.skips);
         if o.ended {
             sl.scanning = false;
-            self.chans.off(i);
+            self.chans_off(i);
+        } else if o.tune.is_some() {
+            self.scan_look(i);
         }
     }
 }

@@ -51,7 +51,7 @@ fn start_up_sends_every_slot_whole() {
         assert!(v.contains(&RadioCmd::SlotParam { slot: s, param: Param::EndTone, value: 0 }), "slot {s} end tone");
         assert!(v.contains(&RadioCmd::SlotParam { slot: s, param: Param::Tail, value: 0 }), "slot {s} tail");
     }
-    assert!(v.contains(&RadioCmd::MicGain(5)), "VOX-15: the default mic gain");
+    assert!(v.contains(&RadioCmd::MicGain(8)), "VOX-15: the default mic gain");
     assert!(v.contains(&RadioCmd::TxTimeout(120)), "TX-30: the default timeout");
     // Ten radio-wide (the SI4732's settings, BCR-32, twice: the region's start-up and the settings'; with the beep volume, the mic gain, the timeout and VOX: SND-3, VOX-15, TX-30.1, VOX-13), the
     // tones' four (TxTones, the callsign's two chunks, DTMF timing); per slot: tune, ten parameters (split
@@ -148,6 +148,28 @@ fn entry_reasons_fit_one_line() {
         let (head, body) = why.split_once(": ").unwrap();
         assert!(ferrite_ui::widgets::toast_fits(head.as_bytes(), body.as_bytes(), false), "{why}: toast cut");
     }
+}
+
+/// VFO-14 (ferrite#84): a home VFO on CB (18-64 MHz, chip 1 through the relay) takes NFM as well as FM and AM,
+/// the narrow filter going to the Radio task with it.
+#[test]
+fn cb_vfo_takes_nfm() {
+    let mut t = T::new();
+    crate::screens::entry::tune_vfo(&mut t.app, 0, mhz(27) + 18_500);
+    t.wait(100);
+    t.cmds();
+    let at = |t: &T| t.app.slot(0).cfg.mode;
+    while at(&t) != 0 {
+        t.app.change(crate::slot::Item::Mode, 1);
+    }
+    t.cmds();
+    t.app.change(crate::slot::Item::Mode, 1);
+    assert_eq!((at(&t), t.app.slot(0).cfg.narrow), (1, true), "NFM");
+    let c = t.cmds();
+    assert!(c.contains(&RadioCmd::SlotParam { slot: 0, param: Param::Mode, value: 1 }), "{c:?}");
+    assert!(c.contains(&RadioCmd::SlotParam { slot: 0, param: Param::Bandwidth, value: 1 }), "{c:?}");
+    t.app.change(crate::slot::Item::Mode, 1);
+    assert_eq!(at(&t), 2, "then AM");
 }
 
 /// NAV-4 in channel mode: a number, its name or "empty".
@@ -900,4 +922,57 @@ fn home_redraws_dont_overdraw() {
         let screens = fb.writes.iter().map(|&w| w as f64).sum::<f64>() / 76_800.0;
         assert!(screens <= most, "{what}: {screens:.2} screens written, at most {most}");
     }
+}
+
+/// VFO-25: choosing a region moves a slot still on its US factory frequency (A 146.520, B 443.475) into that
+/// region's bands, so a UK radio can transmit after setup (users' reports, Nov 17, 2026); the US keeps them, and a
+/// frequency the user tuned is never moved.
+#[test]
+fn region_start_off_us_frequencies() {
+    use ferrite_core::txplan::{check, Region};
+    for (r, a, b) in [
+        (Region::Us, 14_652_000, 44_347_500),
+        (Region::Canada, 14_652_000, 44_347_500),
+        (Region::Australia, 14_652_000, 44_347_500),
+        (Region::Uk, 14_550_000, 43_350_000),
+        (Region::Europe, 14_550_000, 43_350_000),
+        (Region::Japan, 14_550_000, 43_350_000),
+        (Region::NewZealand, 14_652_000, 43_350_000),
+        (Region::Other, 14_550_000, 43_350_000),
+    ] {
+        let mut t = T::new();
+        t.app.settings_mut().set_region(Some(r));
+        t.app.region_start();
+        assert_eq!((t.app.slots[0].vfo, t.app.slots[1].vfo), (a, b), "{r:?}");
+        for f in [a, b] {
+            assert_eq!(check(f, r, false), Ok(()), "{r:?} {f}");
+        }
+    }
+    let mut t = T::new();
+    t.app.slots[0].vfo = 14_700_000; // tuned by the user, out of band in the UK: left alone
+    t.app.settings_mut().set_region(Some(Region::Uk));
+    t.app.region_start();
+    assert_eq!(t.app.slots[0].vfo, 14_700_000);
+}
+
+/// ferrite#97: a VFO changed from NFM to FM stays FM after the active slot moves to another VFO and back, and
+/// after a VFO-memory round trip (V/M twice).
+#[test]
+fn vfo_fm_kept_across_slot_switch() {
+    let mut t = T::new();
+    crate::screens::entry::tune_vfo(&mut t.app, 0, mhz(146) + 52_000);
+    t.wait(100);
+    let mode = |t: &T| (t.app.slot(0).cfg.mode, t.app.slot(0).cfg.narrow);
+    while mode(&t) != (0, false) {
+        t.app.change(crate::slot::Item::Mode, 1);
+    }
+    t.tap(Key::Slot);
+    assert_eq!(t.app.active(), 1);
+    t.tap(Key::Slot);
+    t.tap(Key::Slot);
+    assert_eq!(t.app.active(), 0);
+    assert_eq!(mode(&t), (0, false), "still FM after A -> B -> C -> A");
+    t.tap(Key::VfoMem);
+    t.tap(Key::VfoMem);
+    assert_eq!(mode(&t), (0, false), "still FM after V/M twice");
 }

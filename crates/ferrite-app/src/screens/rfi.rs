@@ -210,6 +210,10 @@ impl View for RfiScr {
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, _cx: &Cx<impl ChannelStore>) {
         let Some(h) = app.rfi_host() else {
+            if app.dirty(R_HDR, 1) {
+                lcd.fill(0, TOP_Y, W, FOOT_Y - TOP_Y, BG);
+                lcd.text4(8, TOP_Y + 24, b"RFI Hunter", &UI_14, CYAN, BG);
+            }
             return;
         };
         let state = h.state;

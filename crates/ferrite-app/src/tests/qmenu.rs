@@ -83,28 +83,60 @@ fn ptt_a_is_reverse() {
     assert!(t.app.qmenu.is_some(), "the box stays up");
 }
 
-/// HOME-17, DISP-18: PTT B toggles night red, and back to the theme in use before it (daylight here); the
-/// brightness row follows night red's own level (DISP-23).
+/// VFO-7: reverse listens on the input: the receiver is retuned to the TX side as reverse goes on, and back
+/// as it goes off (a Discord report, ferrite#102: only the TX side swapped).
 #[test]
-fn ptt_b_is_night_red() {
+fn reverse_retunes_the_receiver_to_the_input() {
     let mut t = ready();
-    t.app.set.theme = 1; // daylight
+    t.app.slots[0].cfg.offset = 60_000; // +600 kHz
+    let rx = t.app.slot(0).freq();
+    open(&mut t);
+    t.cmds();
+    down(&mut t, Key::Ptt(PTT_A));
+    up(&mut t, Key::Ptt(PTT_A));
+    let tunes = |c: &[RadioCmd]| c.iter().filter_map(|c| match c { RadioCmd::TuneSlot { slot: 0, freq } => Some(*freq), _ => None }).collect::<Vec<_>>();
+    let c = t.cmds();
+    assert_eq!(tunes(&c), [rx + 60_000], "reversed: listens on the input {c:?}");
+    down(&mut t, Key::Ptt(PTT_A));
+    up(&mut t, Key::Ptt(PTT_A));
+    assert_eq!(tunes(&t.cmds()), [rx], "back on the output");
+}
+
+/// HOME-17, DISP-18: PTT B steps the theme in use, night red, daylight, then back to the theme in use; daylight
+/// is skipped when it is the theme in use. The brightness row follows night red's own level (DISP-23).
+#[test]
+fn ptt_b_is_night_then_day() {
+    let press = |t: &mut T| {
+        down(t, Key::Ptt(PTT_B));
+        up(t, Key::Ptt(PTT_B));
+    };
+    let mut t = ready();
+    t.app.set.theme = 0; // dark
     t.app.set.brightness_night = 3;
     open(&mut t);
-    down(&mut t, Key::Ptt(PTT_B));
+    press(&mut t);
     assert_eq!(t.app.set.theme, NIGHT_RED);
-    assert_eq!((shown(&t, 1).as_str(), shown(&t, 4).as_str()), ("on", "3"));
-    up(&mut t, Key::Ptt(PTT_B));
-    down(&mut t, Key::Ptt(PTT_B));
-    up(&mut t, Key::Ptt(PTT_B));
-    assert_eq!(t.app.set.theme, 1, "back to daylight");
+    assert_eq!((shown(&t, 1).as_str(), shown(&t, 4).as_str()), ("red", "3"));
+    press(&mut t);
+    assert_eq!(t.app.set.theme, crate::settings::DAYLIGHT);
+    assert_eq!(shown(&t, 1).as_str(), "day");
+    press(&mut t);
+    assert_eq!(t.app.set.theme, 0, "back to dark");
     assert_eq!((shown(&t, 1).as_str(), shown(&t, 4).as_str()), ("off", "7"));
     assert!(!keyed(&t.cmds()));
-    // Night red already on (set at 0 7 1 from dark): PTT B goes back to dark.
+    // Daylight in use: night red, then back to daylight (no second daylight step).
+    t.app.set.theme = crate::settings::DAYLIGHT;
+    press(&mut t);
+    assert_eq!(t.app.set.theme, NIGHT_RED);
+    press(&mut t);
+    assert_eq!((t.app.set.theme, shown(&t, 1).as_str()), (crate::settings::DAYLIGHT, "off"));
+    // Night red already on (set at 0 7 1 from dark): PTT B steps to daylight, then dark.
     t.app.set.theme = 0;
     crate::screens::groups::change(&mut t.app, &[7, 1], 2);
     assert_eq!(t.app.set.theme, NIGHT_RED);
-    down(&mut t, Key::Ptt(PTT_B));
+    press(&mut t);
+    assert_eq!(t.app.set.theme, crate::settings::DAYLIGHT);
+    press(&mut t);
     assert_eq!(t.app.set.theme, 0);
 }
 
@@ -429,7 +461,7 @@ fn box_over_layout(layout: u8) {
     let (x, y, w, h) = crate::screens::qmenu::BOX;
     assert_eq!(fb.at(x + w / 2, y), BLUE, "the frame");
     // Receiving on A while the box is up: nothing under it draws.
-    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, rssi: -85, ..Default::default() };
+    t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, carrier: true, rssi: -85, ..Default::default() };
     t.wait(200);
     assert_eq!(pass(&mut t, &mut fb).changed, 0, "layout {layout}: home waits under the box");
     t.knob(1);
@@ -495,7 +527,7 @@ fn a_shortcut_popup_goes_straight_to_home() {
         t.render(&mut fb);
         assert!(t.app.toast.is_some_and(|x| x.center));
         // HOME-8: receiving on A while the popup is up: home waits under it and the popup isn't drawn again
-        t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, rssi: -85, ..Default::default() };
+        t.live.slots[0] = SlotLive { freq: t.freq(), squelch_open: true, carrier: true, rssi: -85, ..Default::default() };
         t.wait(200);
         fb.begin_pass();
         t.render(&mut fb);
@@ -514,5 +546,27 @@ fn a_shortcut_popup_goes_straight_to_home() {
         t.render(&mut fresh);
         let diff = (0..fb.px.len()).filter(|&i| fb.px[i] != fresh.px[i]).count();
         assert_eq!(diff, 0, "layout {layout}: after the popup, home as drawn from scratch");
+    }
+}
+
+/// VFO-7, ferrite#225: reverse retunes the receiver to the input in every home layout (MENU 0 7 2: Watch, Single +
+/// scope with its strip running, Watch + activity), and the retune is the last word once home again.
+#[test]
+fn reverse_in_each_layout() {
+    for layout in 0..3u8 {
+        let mut t = ready();
+        t.app.set.layout = layout;
+        t.wait(300);
+        t.app.slots[0].cfg.offset = 60_000;
+        let rx = t.app.slot(0).freq();
+        open(&mut t);
+        t.cmds();
+        down(&mut t, Key::Ptt(PTT_A));
+        up(&mut t, Key::Ptt(PTT_A));
+        t.tap(Key::Exit);
+        t.tap(Key::Exit);
+        t.wait(2000);
+        let tunes: std::vec::Vec<_> = t.cmds().iter().filter_map(|c| match c { RadioCmd::TuneSlot { slot: 0, freq } => Some(*freq), _ => None }).collect();
+        assert_eq!(tunes.last(), Some(&(rx + 60_000)), "layout {layout}: listens on the input");
     }
 }

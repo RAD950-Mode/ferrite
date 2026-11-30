@@ -100,10 +100,10 @@ const ROWS: usize = 11;
 const ROW_Y: i32 = 58;
 const ROW_H: i32 = 22;
 
-/// Local "hh:mm" of UTC seconds.
+/// Local time of UTC seconds: "hh:mm", or "2:32p" with the 12 h clock (MENU 0 6 6, SBAR-2.1).
 fn hhmm(app: &App, utc: u32, b: &mut Buf<8>) {
-    let (m, _) = crate::gpsdata::local_clock(utc, app.settings().tz);
-    let _ = uwrite!(b, "{}{}:{}{}", m / 600, m / 60 % 10, m % 60 / 10, m % 10);
+    let (m, z) = crate::gpsdata::local_clock(utc, app.settings().tz);
+    let _ = uwrite!(b, "{}", ferrite_ui::text::Clock(m, app.settings().clock == 1 && !z));
 }
 
 fn name_of(app: &App, sat: u8) -> Buf<16> {
@@ -146,7 +146,13 @@ fn s_level(live: &LiveAll) -> (i16, bool) {
 /// `secs` as m:ss after what `b` holds.
 fn mmss_after<const N: usize>(b: &mut Buf<N>, secs: u32) {
     let mut m = Buf::<8>::new();
-    crate::screens::activity::mmss(secs, &mut m);
+    if secs >= 3600 {
+        // SAT-17.1: an hour or more as hours and minutes ("1h03"): "62:45" was cut off in the pointing page's field
+        let mins = secs / 60;
+        let _ = uwrite!(m, "{}h{}{}", mins / 60, (mins % 60) / 10, mins % 10);
+    } else {
+        crate::screens::activity::mmss(secs, &mut m);
+    }
     b.push(m.as_bytes());
 }
 
@@ -154,7 +160,41 @@ fn tone(t: u16, b: &mut Buf<12>) {
     let _ = uwrite!(b, "{}.{}", t / 10, t % 10);
 }
 
+/// SAT-24: how long before a pass's rise and after its set the satellite screen keeps the display lit (s).
+pub const AWAKE_S: u32 = 300;
+
 impl App {
+    /// SAT-24: the satellite screen is open and a pass it shows is up or within [`AWAKE_S`] of its rise or set:
+    /// the display doesn't sleep. The list: any pass listed (its filter); the other pages: the open satellite's
+    /// passes. The window's end is kept ([`SatUi::awake_until`]): the pass page moves on to the next pass 30 s
+    /// after the set, and a prediction after the set (a clock change, a move) drops the pass.
+    ///
+    /// [`SatUi::awake_until`]: crate::sat::SatUi::awake_until
+    #[inline(never)]
+    pub(crate) fn sat_awake(&mut self) -> bool {
+        let Screen::Sat(s) = self.screen else {
+            self.sat.awake_until = 0;
+            return false;
+        };
+        let Some(now) = self.sat_now() else { return false };
+        let near = |p: &Pass| now.saturating_add(AWAKE_S) >= p.aos && now <= p.los().saturating_add(AWAKE_S);
+        let d = self.sat_data();
+        let p = if s.page() == LIST {
+            shown(self, s.filter).find(near)
+        } else {
+            self.sat.cur.filter(near).or_else(|| (0..d.passes()).filter_map(|i| d.pass(i)).find(|p| p.sat == s.sat && near(p)))
+        };
+        if let Some(p) = p {
+            self.sat.awake_until = p.los() + AWAKE_S;
+        }
+        // none far ahead: a pass is up 20 minutes at most, so a clock set back lets it go
+        let on = now <= self.sat.awake_until && self.sat.awake_until - now <= 3600;
+        if !on {
+            self.sat.awake_until = 0;
+        }
+        on
+    }
+
     /// The satellite screen's pass, kept current: the selected pass from the list, refreshed from the source
     /// (its rise refined), and the same satellite's next pass once it has set.
     fn sat_follow(&mut self, s: SatScr) {
@@ -200,6 +240,18 @@ impl View for SatScr {
     }
 
     fn key(self, app: &mut App, e: KeyEvent, _: &impl ChannelStore) {
+        // SAT-22.1: hold 2 on the pass or pointing page cycles the satellite's uplink power, as hold 2 cycles TX
+        // power on home (KEY-11); the same value as the options page's, used from the next key-up.
+        if e.press == Press::Long && e.key == Key::Digit(2) && self.opt == 0 && self.picker == 0 && self.page() != LIST {
+            let mut pr = app.sat_data().prefs(self.sat);
+            pr.power = (pr.power + 1) % 3;
+            set_prefs(app, self.sat, pr);
+            let name: &[u8] = [&b"Low"[..], b"Mid", b"High"][pr.power as usize];
+            let body: &[u8] = if self.page & TX != 0 { b"from the next key-up" } else { name };
+            let head: &[u8] = if self.page & TX != 0 { [&b"Uplink power: Low"[..], b"Uplink power: Mid", b"Uplink power: High"][pr.power as usize] } else { b"Uplink power" };
+            app.show_popup(head, body);
+            return;
+        }
         if !matches!(e.press, Press::Short | Press::Repeat) {
             return;
         }
@@ -351,7 +403,9 @@ impl View for SatScr {
         let keyed = app.radio.keyed == Some(SAT_SLOT);
         if keyed {
             // the Radio task refused (calibration, read-back, battery under load)
-            if let Some(r) = live.tx.refused.filter(|_| live.tx.slot == SAT_SLOT) {
+            // TX-50: a refusal after this key-up; unkeyed all the same, in case it keyed
+            if let Some(r) = live.tx.refused.filter(|_| live.tx.slot == SAT_SLOT && live.tx.refusals != app.radio.refusals_at_key) {
+                app.out.push(ferrite_core::msg::RadioCmd::Transmit { slot: SAT_SLOT, on: false });
                 app.radio.keyed = None;
                 super::transmit::refuse(app, SAT_SLOT, r);
                 return;
@@ -371,7 +425,12 @@ impl View for SatScr {
     }
 
     fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
-        app.page(lcd, (self.page, self.picker != 0, self.filter, self.opt != 0));
+        let fresh = app.page(lcd, (self.page, self.picker != 0, self.filter, self.opt != 0));
+        // SAT-12.1: while the alarm picker is up the page under it waits (drawn once as it opens, whole again as it
+        // closes): its countdown and live values redrew every second over the box and tore it (Nov 18, 2026)
+        if self.picker != 0 && !fresh {
+            return picker(app, lcd, self.picker - 1);
+        }
         if self.opt != 0 {
             return opts_page(app, lcd, self);
         }
@@ -587,6 +646,12 @@ fn list(app: &mut App, lcd: &mut impl Panel, s: SatScr) {
         }
         let c = [GREEN, AMBER, RED][lvl as usize % 3];
         let rw = w::field(lcd, 120, 112, 22, 40, 34, r.as_bytes(), &w::st(&UI_12, c, BG, Align::Right));
+        // one satellite's name beside the elements' age didn't fit ("LILACSAT-2 · 4 passes", 147 px in 134): the
+        // count alone then, as each row names it
+        if s.filter != ALL && state != State::Busy && text4_width(l.as_bytes(), &UI_12) > 224 - rw - 6 {
+            l.clear();
+            let _ = uwrite!(l, "{} passes", n);
+        }
         w::field(lcd, 8, 224 - rw - 6, 22, 40, 34, l.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Left) });
     }
     let msg: Option<(&[u8], &[u8])> = match state {
@@ -666,7 +731,10 @@ fn list(app: &mut App, lcd: &mut impl Panel, s: SatScr) {
             }
             lcd.text4(124, b, t.as_bytes(), &UI_12B, if up { GREEN } else { fg }, bg);
             lcd.text4(172, b, el.as_bytes(), &UI_12B, fg, bg);
-            w::field(lcd, 208, rw - 208, y, y + ROW_H - 1, b, m.as_bytes(), &w::st(&UI_12B, fg, bg, Align::Left));
+            // while up, the time to set ("10:30") is wider than the length's column: right-aligned from the Max
+            // column's end (its "90°" ends by 193)
+            let (mx, al) = if up { (198, Align::Right) } else { (208, Align::Left) };
+            w::field(lcd, mx, rw - mx, y, y + ROW_H - 1, b, m.as_bytes(), &w::st(&UI_12B, fg, bg, al));
         });
     }
     app.scroll_cue(lcd, (2, ROWS), ROW_Y, ROWS as i32 * ROW_H, n > ROWS, top as u32, ROWS as u32, n as u32);
@@ -895,12 +963,19 @@ fn pass_page(app: &mut App, lcd: &mut impl Panel, s: SatScr, live: &LiveAll) {
     }
     let age = sat.el.age_days(now);
     let lvl = sat.age_level(now);
-    if app.dirty(6, Mix::new().b(info.as_bytes()).n(pr.hd as u32 | (lvl as u32) << 1).n(age).get()) {
+    if app.dirty(6, Mix::new().b(info.as_bytes()).n(pr.hd as u32 | (lvl as u32) << 1 | (pr.power as u32) << 3).n(age).get()) {
         ferrite_ui::canvas::banded(lcd, 0, 219, 240, 18, BG, |lcd| {
             let wd = lcd.text4(8, 232, info.as_bytes(), &UI_12, SUB, BG);
-            let x = lcd.text4(14 + wd, 232, if pr.hd { b"* HD" } else { b"* FD" }, &UI_12B, TEXT, BG) + 14 + wd;
+            let mut x = lcd.text4(14 + wd, 232, if pr.hd { b"* HD" } else { b"* FD" }, &UI_12B, TEXT, BG) + 14 + wd;
             let mut a = Buf::<8>::new();
             let _ = uwrite!(a, "{} d", age);
+            // SAT-22.1: hold 2's hint, the uplink power, when it fits before the age (a long mode line leaves it off)
+            let pw: &[u8] = [&b"Low"[..], b"Mid", b"High"][pr.power as usize % 3];
+            let need = ferrite_ui::gfx::text4_width(b"2", &UI_12B) + 4 + ferrite_ui::gfx::text4_width(pw, &UI_12);
+            if x + 10 + need + 8 + ferrite_ui::gfx::text4_width(a.as_bytes(), &UI_12) <= 232 {
+                let k = lcd.text4(x + 10, 232, b"2", &UI_12B, TEXT, BG);
+                x += 10 + k + 4 + lcd.text4(x + 10 + k + 4, 232, pw, &UI_12, SUB, BG);
+            }
             w::field(lcd, x + 6, 226 - x, 219, 237, 232, a.as_bytes(), &w::st(&UI_12, [DIM, AMBER, RED][lvl as usize % 3], BG, Align::Right));
         });
     }
@@ -1022,7 +1097,7 @@ fn keyed_page(app: &mut App, lcd: &mut impl Panel, p: &Pass, sat: &ferrite_core:
             let wd = lcd.text4(30, 192, df.as_bytes(), &DIG_17, if pr.hd { DIM } else { TEXT }, BG);
             lcd.text4(36 + wd, 191, ds.as_bytes(), &UI_12, SUB, BG);
             if pr.hd {
-                lcd.text4(30, 214, b"Downlink muted while you talk (HD)", &UI_12, SUB, BG);
+                lcd.text4(30, 214, b"Muted while you talk (HD)", &UI_12, SUB, BG);
                 return;
             }
             lcd.text4(30, 212, b"you", &UI_12, GREEN, BG);
@@ -1168,7 +1243,7 @@ fn point(app: &mut App, lcd: &mut impl Panel, s: SatScr, live: &LiveAll) {
             lcd.fill(0, 266, 240, 2, LINE);
             arrow(lcd, 14, 276, false, GREEN);
             lcd.text4(30, 289, f.as_bytes(), &UI_15B, TEXT, BG);
-            w::field(lcd, 140, 88, 272, 296, 289, r.as_bytes(), &w::st(&UI_15B, if p.up(now) { GREEN } else { AMBER }, BG, Align::Right));
+            w::field(lcd, 128, 100, 272, 296, 289, r.as_bytes(), &w::st(&UI_15B, if p.up(now) { GREEN } else { AMBER }, BG, Align::Right));
         });
     }
 }

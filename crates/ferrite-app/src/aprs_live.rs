@@ -9,7 +9,8 @@
 //!
 //! Frames are the AX.25 bytes without the FCS, as `uafsk`'s demodulator gives them and its modulator takes them.
 
-use crate::aprs::{REPLY_HOLD_S, beacon_due, retry_wait, AprsCfg, LastBeacon, HEARD_MAX, INFO_MAX, TRIES};
+use crate::aprs_traffic::{Kind, Traffic};
+use crate::aprs::{REPLY_HOLD_S, beacon_due, retry_wait_of, AprsCfg, LastBeacon, HEARD_MAX, INFO_MAX};
 use crate::data::{Beacon, Fix, MsgState, Pos, Station, Sym, AGO_UNKNOWN};
 use core::cell::Cell;
 use ferrite_core::freq::Freq10;
@@ -24,6 +25,20 @@ use uaprs::parse::{self, MessageKind, Packet};
 /// The largest frame: 10 addresses, control, PID and [`INFO_MAX`] bytes of information (`uafsk`'s HDLC limit
 /// less the FCS).
 pub const FRAME_MAX: usize = 328;
+
+/// KISS-11, KISS-12: what the KISS TNC does with a frame its decoder ends: the AX.25 frame to send (port 0,
+/// command 0, 15 bytes up to [`FRAME_MAX`]), or nothing (a setting applied to `params`, a hardware command
+/// ignored, another port, a length out of range). The firmware's KISS port (cable or Bluetooth) feeds each byte
+/// to the decoder and this.
+pub fn kiss_frame<'a>(r: &uaprs::kiss::Received<'a>, params: &mut uaprs::kiss::Params) -> Option<&'a [u8]> {
+    if !r.for_single_port() {
+        return None; // KISS-11: one port, port 0
+    }
+    match params.apply(r) {
+        uaprs::kiss::Command::Data(d) if (15..=FRAME_MAX).contains(&d.len()) => Some(d),
+        _ => None,
+    }
+}
 
 /// Our messages being tried at once, the acks owed, and the frames remembered for the digipeater's duplicate
 /// check.
@@ -98,6 +113,8 @@ struct Det {
     alt_m: Option<i32>,
     /// APRS-5.2: the radio its Mic-E codes named (with the course: a position report's).
     device: Option<u8>,
+    /// APRS-5.3: its Mic-E status (with the course; 0: none).
+    mic_e: u8,
     comment: Buf<40>,
     /// APRS-44: its last frame came as FX.25: the bytes corrected + 1 (0: plain AX.25).
     fx25: u8,
@@ -204,6 +221,8 @@ pub struct Rx {
     pub inbound: Option<(Buf<10>, Buf<67>)>,
     /// Its message number (empty: none), for the store's check after a power cycle (APRS-32).
     pub inbound_id: Buf<5>,
+    /// The addressee it was sent to, as heard (APRS-6.5: our callsign with or without the SSID).
+    pub inbound_to: Buf<10>,
     /// One of ours moved on: acked or rejected (APRS-34), for the store.
     pub state: Option<(Buf<10>, Buf<67>, MsgState)>,
     /// The heard list changed.
@@ -212,6 +231,8 @@ pub struct Rx {
     pub row: bool,
     /// APRS-36: our own frame, heard back for the first time since we sent it, and the digipeater that sent it.
     pub echo: Option<Buf<10>>,
+    /// APRS-6.4: a new message to everyone (CQ, QST, ALL): who sent it and its text, for a quiet toast and the log.
+    pub notice: Option<(Buf<10>, Buf<9>, Buf<67>)>,
 }
 
 /// What the APRS task may send (APRS-22, APRS-29).
@@ -430,6 +451,54 @@ pub struct AprsLive {
     /// APRS-54: what our position reports' values come from: the battery (mV, 0 not read yet), the MCU's
     /// temperature (whole degrees C) and the APRS frequency (for the beacon power's watts).
     readings: Cell<Readings>,
+    /// APRS-6.4: messages to everyone (CQ, QST, ALL) heard lately, newest first.
+    notices: [Cell<Option<NoticeRec>>; NOTICES],
+    /// APRS-59: the packets heard lately, every kind (a byte ring, [`crate::aprs_traffic::TRAFFIC_BYTES`]).
+    traffic: Traffic,
+    /// APRS-59.10: packets dropped as malformed since power-on, and the last one's reason ([`MALFORMED`]).
+    malformed: Cell<(u16, u8)>,
+}
+
+/// APRS-59.10: why a packet with a good checksum was dropped: its AX.25 frame doesn't read, its information field
+/// is longer than APRS allows, or the APRS packet in it doesn't read ([`parse::Error`], in its order).
+pub const MALFORMED: [&str; 10] = ["not AX.25", "too long", "too short", "bad position", "bad symbol", "bad Mic-E", "bad message", "bad object", "bad NMEA", "bad timestamp"];
+
+fn malformed_why(e: parse::Error) -> u8 {
+    use parse::Error::*;
+    match e {
+        Short => 2,
+        Position => 3,
+        Symbol => 4,
+        MicE => 5,
+        Message => 6,
+        Object => 7,
+        Nmea => 8,
+        Timestamp => 9,
+    }
+}
+
+/// APRS-6.4: how many messages to everyone are kept, and for how long they show.
+pub const NOTICES: usize = 4;
+pub const NOTICE_S: u32 = 30 * 60;
+
+#[derive(Clone, Copy)]
+struct NoticeRec {
+    from: Buf<10>,
+    to: Buf<9>,
+    text: Buf<67>,
+    at_s: u32,
+    unread: bool,
+}
+
+/// APRS-6.4: the addressees that mean everyone listening (APRS 1.0.1 has no such list; these are what radios send).
+pub fn to_everyone(addressee: &[u8]) -> bool {
+    [&b"CQ"[..], b"QST", b"ALL"].iter().any(|g| addressee.eq_ignore_ascii_case(g))
+}
+
+/// APRS-6, APRS-6.3: a message addressed to us: our callsign and SSID, or our callsign without one (a sender who
+/// left the SSID off: Discord, Nov 23, 2026, messages to the plain callsign were lost).
+pub fn to_me(addressee: &[u8], me: &Address) -> bool {
+    Address::from_text(addressee).is_some_and(|a| a.same(me) || (a.ssid == 0 && !addressee.contains(&b'-') && a.call() == me.call()))
 }
 
 impl Default for AprsLive {
@@ -474,7 +543,51 @@ impl AprsLive {
             sent_key: Cell::new(0),
             sending: Cell::new(Sending::Nothing),
             readings: Cell::new((0, None, 0)),
+            notices: [const { Cell::new(None) }; NOTICES],
+            traffic: Traffic::new(),
+            malformed: Cell::new((0, 0)),
         }
+    }
+
+    // ---- messages to everyone (APRS-6.4) ----
+
+    /// A message to everyone heard: kept at the front, unless the same sender's same text is kept already (its
+    /// retries and the digipeaters' copies). Whether it is new.
+    fn notice(&self, from: &Buf<10>, to: &[u8], text: &[u8], now_s: u32) -> bool {
+        let text = Buf::<67>::from(&text[..text.len().min(67)]);
+        if self.notices.iter().any(|n| n.get().is_some_and(|n| n.from == *from && n.text == text && now_s.wrapping_sub(n.at_s) < NOTICE_S)) {
+            return false;
+        }
+        for i in (1..NOTICES).rev() {
+            self.notices[i].set(self.notices[i - 1].get());
+        }
+        self.notices[0].set(Some(NoticeRec { from: *from, to: Buf::from(&to[..to.len().min(9)]), text, at_s: now_s, unread: true }));
+        true
+    }
+
+    fn notice_live(&self) -> impl Iterator<Item = (usize, NoticeRec)> + '_ {
+        let now = self.now_s.get();
+        self.notices.iter().enumerate().filter_map(move |(k, n)| n.get().filter(|n| now.wrapping_sub(n.at_s) < NOTICE_S).map(|n| (k, n)))
+    }
+
+    /// The messages to everyone still shown (heard in the last [`NOTICE_S`]).
+    pub fn notices(&self) -> u16 {
+        self.notice_live().count() as u16
+    }
+
+    /// The `i`th shown, newest first.
+    pub fn notice_at(&self, i: u16) -> Option<crate::data::Notice> {
+        let (_, n) = self.notice_live().nth(i as usize)?;
+        Some(crate::data::Notice { from: n.from, to: n.to, text: n.text, ago_s: self.now_s.get().wrapping_sub(n.at_s), unread: n.unread })
+    }
+
+    /// The `i`th shown read; whether it was unread.
+    pub fn notice_read(&self, i: u16) -> bool {
+        let Some((k, mut n)) = self.notice_live().nth(i as usize) else { return false };
+        let was = n.unread;
+        n.unread = false;
+        self.notices[k].set(Some(n));
+        was
     }
 
     // ---- the heard list (APRS-3, APRS-4) ----
@@ -506,8 +619,10 @@ impl AprsLive {
             comment: d.filter(|_| known & DET_COMMENT != 0).map_or(Buf::new(), |d| d.comment),
             msg: Buf::new(),
             msg_min: None,
+            msg_to: Default::default(),
             fx25: d.filter(|_| known & DET_FX25 != 0).and_then(|d| d.fx25.checked_sub(1)),
             device: d.filter(|_| known & DET_COURSE != 0).and_then(|d| d.device),
+            mic_e: d.filter(|_| known & DET_COURSE != 0).map_or(0, |d| d.mic_e),
         })
     }
 
@@ -538,7 +653,7 @@ impl AprsLive {
         let old = self.det.iter().position(|c| c.get().is_some_and(|o| o.call == d.call));
         if let Some(o) = old.and_then(|i| self.det[i].get()) {
             if d.known & DET_COURSE == 0 && o.known & DET_COURSE != 0 {
-                (d.course, d.alt_m, d.device) = (o.course, o.alt_m, o.device);
+                (d.course, d.alt_m, d.device, d.mic_e) = (o.course, o.alt_m, o.device, o.mic_e);
             }
             if d.known & DET_COMMENT == 0 && o.known & DET_COMMENT != 0 {
                 d.comment = o.comment;
@@ -599,6 +714,48 @@ impl AprsLive {
     pub fn clear_heard(&self) {
         self.heard.iter().for_each(|h| h.set(None));
         self.det.iter().for_each(|d| d.set(None));
+        self.traffic.clear(); // APRS-59.5
+    }
+
+    /// APRS-59.10: a packet dropped as malformed, `why` an index into [`MALFORMED`].
+    fn drop_malformed(&self, why: u8) {
+        self.malformed.set((self.malformed.get().0.saturating_add(1), why));
+    }
+
+    /// APRS-59.10: the packets dropped as malformed since power-on, and the last one's reason ("" with none).
+    pub fn malformed(&self) -> (u16, &'static str) {
+        let (n, why) = self.malformed.get();
+        (n, if n == 0 { "" } else { MALFORMED[why as usize % MALFORMED.len()] })
+    }
+
+    /// APRS-59: the packets heard lately (the Traffic page, the station screen's Message line).
+    pub fn traffic(&self) -> &Traffic {
+        &self.traffic
+    }
+
+    /// APRS-59.1: a packet heard, into Traffic by its kind: a message's addressee and text (an ack's or reject's
+    /// number; a directed query, `?` first, is a query), an object's or item's name, a third-party packet's own
+    /// sender.
+    #[inline(never)]
+    fn traffic_in(&self, p: &Result<Packet, parse::Error>, via: bool, call: &Buf<10>) {
+        let (kind, to, text): (Kind, &[u8], &[u8]) = match *p {
+            Ok(Packet::Position { weather: Some(_), .. } | Packet::Weather { .. }) => (Kind::Weather, b"", b""),
+            Ok(Packet::Position { .. }) => (Kind::Position, b"", b""),
+            Ok(Packet::Message(m)) => match m.kind {
+                MessageKind::Message if m.text.first() == Some(&b'?') => (Kind::Query, m.addressee, m.text),
+                MessageKind::Message => (Kind::Message, m.addressee, m.text),
+                MessageKind::Ack => (Kind::Ack, m.addressee, m.id.unwrap_or(b"")),
+                MessageKind::Rej => (Kind::Rej, m.addressee, m.id.unwrap_or(b"")),
+            },
+            Ok(Packet::Object { name, .. }) => (Kind::Object, b"", name.trim_ascii_end()),
+            Ok(Packet::Item { name, .. }) => (Kind::Item, b"", name.trim_ascii_end()),
+            Ok(Packet::Status { .. }) => (Kind::Status, b"", b""),
+            Ok(Packet::Telemetry(_)) => (Kind::Telemetry, b"", b""),
+            Ok(Packet::Other { kind: b'?', .. }) => (Kind::Query, b"", b""),
+            Ok(Packet::ThirdParty(t)) => (Kind::ThirdParty, t.src, b""),
+            Ok(Packet::Capabilities(_) | Packet::Other { .. }) | Err(_) => (Kind::Other, b"", b""),
+        };
+        self.traffic.push(kind, via, call.as_bytes(), to, text);
     }
 
     /// The reset (BOOT-14): the heard list, our messages being tried, everything waiting to go and the beacon
@@ -660,6 +817,17 @@ impl AprsLive {
         true
     }
 
+    /// APRS-13.8: the number our next message gets (1 to 99), so the store keeps it with the message.
+    pub fn next_id(&self) -> u8 {
+        self.next_id.get()
+    }
+
+    /// APRS-13.8: our numbers go on after `last`, the newest stored with one of our messages (at power-on), so
+    /// they don't start again at 1 and look like a message a station has had already.
+    pub fn after_id(&self, last: u8) {
+        self.next_id.set(if (1..99).contains(&last) { last + 1 } else { 1 });
+    }
+
     /// APRS-13.3: room for one more of our messages.
     pub fn room(&self) -> bool {
         self.out.iter().any(|o| o.get().is_none())
@@ -701,10 +869,15 @@ impl AprsLive {
         Beacon { waiting: self.waiting.get(), next_s: next_s.filter(|_| self.on_since.get().is_some()), digi: self.echo_by.get() }
     }
 
-    /// APRS-53: the beacon framed last went out (the APRS task calls this as it plays it): a Sent entry.
+    /// APRS-53: the beacon framed last went out (the APRS task calls this as it plays it): a Sent entry. APRS-9.2
+    /// (decision 443): the beacon timer counts from here, not from when it was framed: a beacon held back by a long
+    /// transmission (an SSTV picture, TX-24.2) left the next one due at once, and two went out 2 s apart.
     pub fn beacon_sent(&self, now_s: u32) {
         self.now_s.set(now_s);
         self.sent.push(now_s);
+        if let Some(b) = self.beacon_last.get() {
+            self.beacon_last.set(Some(LastBeacon { at_s: now_s, ..b }));
+        }
     }
 
     /// APRS-53: the Sent page's entries, newest first.
@@ -722,10 +895,15 @@ impl AprsLive {
     /// `cfg` has the digipeater's settings (0 5 7, off by default: APRS-12, APRS-26).
     pub fn receive(&self, frame: &[u8], now_s: u32, me: &[u8], cfg: &AprsCfg) -> Rx {
         self.now_s.set(now_s);
+        self.traffic.set_now(now_s);
         let mut rx = Rx::default();
-        let Some(f) = Frame::parse(frame) else { return rx };
+        let Some(f) = Frame::parse(frame) else {
+            self.drop_malformed(0); // APRS-59.10
+            return rx;
+        };
         if f.info.len() > INFO_MAX {
-            return rx; // APRS-25
+            self.drop_malformed(1); // APRS-25, APRS-59.10
+            return rx;
         }
         let my = Address::from_text(me);
         if my.is_some_and(|m| f.src.same(&m)) {
@@ -770,15 +948,20 @@ impl AprsLive {
         }
         let direct = if via.is_empty() { HEARD_DIRECT } else { 0 };
         let mut h = Heard { call, sym: Sym::Ht, pos: None, at_s: now_s, times: 1, row_at: NO_ROW, row_key: 0, seq: NO_SEQ, flags: HEARD_NOW | direct };
-        let mut d = Det { call, known: DET_VIA | DET_FX25, via, course: None, alt_m: None, device: None, comment: Buf::new(), fx25: 0 };
+        let mut d = Det { call, known: DET_VIA | DET_FX25, via, course: None, alt_m: None, device: None, mic_e: 0, comment: Buf::new(), fx25: 0 };
         let mut dest = [0u8; 6];
         let dc = f.dest.call();
         dest[..dc.len()].copy_from_slice(dc);
-        match parse::parse(&dest[..dc.len()], f.info) {
+        let parsed = parse::parse(&dest[..dc.len()], f.info);
+        self.traffic_in(&parsed, !via.is_empty(), &call); // APRS-59
+        if let Err(e) = parsed {
+            self.drop_malformed(malformed_why(e)); // APRS-59.10: the station is heard, its packet isn't read
+        }
+        match parsed {
             Ok(p @ (Packet::Position { pos, comment, .. } | Packet::Object { pos, comment, .. } | Packet::Item { pos, comment, .. })) => {
-                d.device = match p {
-                    Packet::Position { mic_e: Some(m), .. } => m.device,
-                    _ => None,
+                (d.device, d.mic_e) = match p {
+                    Packet::Position { mic_e: Some(m), .. } => (m.device, crate::aprs::mic_e_code(m.bits, m.custom)), // APRS-5.3
+                    _ => (None, 0),
                 };
                 h.pos = Some(Pos { lat: pos.lat.saturating_mul(10), lon: pos.lon.saturating_mul(10) });
                 h.sym = sym(pos.table, pos.code);
@@ -805,11 +988,13 @@ impl AprsLive {
             Ok(Packet::Message(m)) => {
                 rx.row = self.hear(h, d);
                 rx.changed = true;
-                if my.is_some_and(|me| Address::from_text(m.addressee).is_some_and(|a| a.same(&me))) {
+                if my.is_some_and(|me| to_me(m.addressee, &me)) {
                     self.to_us(&call, m, &f, dupe, now_s, &mut rx);
                     if rx.inbound.is_some() {
                         self.auto_reply(&call, me, now_s, cfg); // APRS-57
                     }
+                } else if m.kind == MessageKind::Message && to_everyone(m.addressee) && self.notice(&call, m.addressee, m.text, now_s) {
+                    rx.notice = Some((call, Buf::from(m.addressee), Buf::from(&m.text[..m.text.len().min(67)]))); // APRS-6.4
                 }
             }
             Ok(Packet::Other { kind: b'?', data }) => {
@@ -817,6 +1002,23 @@ impl AprsLive {
                 rx.changed = true;
                 if my.is_some() && !dupe {
                     self.general_query(data, &f, now_s);
+                }
+            }
+            // APRS-58: third-party traffic (an IGate relaying from the internet, `}`): the relaying station is
+            // heard, and a message inside to us (an ack among them) is taken as from its own sender, so messages and
+            // acks from APRS-IS stations and services (SMSGTE, EMAIL-2, WXBOT) aren't lost and a message sent to
+            // one isn't shown as failed when it was delivered (a review of Nov 20, 2026: these were dropped).
+            Ok(Packet::ThirdParty(t)) => {
+                rx.row = self.hear(h, d);
+                rx.changed = true;
+                let inner = third_party_call(t.src);
+                if let (Some(mine), Some(from), Ok(Packet::Message(m))) = (my, inner, parse::parse(t.dest, t.info)) {
+                    if to_me(m.addressee, &mine) {
+                        self.to_us(&from, m, &f, dupe, now_s, &mut rx);
+                        if rx.inbound.is_some() {
+                            self.auto_reply(&from, me, now_s, cfg); // APRS-57
+                        }
+                    }
                 }
             }
             Ok(_) | Err(_) => {
@@ -881,6 +1083,7 @@ impl AprsLive {
                 if !self.seen_before(from, m.id, &text, now_s) {
                     rx.inbound = Some((*from, text));
                     rx.inbound_id = Buf::from(m.id.unwrap_or(b""));
+                    rx.inbound_to = Buf::from(m.addressee);
                 }
             }
             MessageKind::Ack => {
@@ -1003,9 +1206,17 @@ impl AprsLive {
         self.general.set(Some(General { due_s: now_s + GENERAL_WAIT_S + h % GENERAL_SPREAD_S, foot }));
     }
 
+    /// An ack or reject from `from` for our message numbered `id`. APRS-13.7: a message we sent to a callsign without
+    /// an SSID is answered by that station with its own (we sent to VE7GPL, VE7GPL-7 acks), so that counts too
+    /// (black and clear, Nov 23, 2026: the sender kept retrying a message the other radio had acked).
     fn acked(&self, from: &Buf<10>, id: &[u8], state: MsgState, rx: &mut Rx) {
+        let base = |c: &[u8]| -> Buf<10> { Buf::from(c.split(|&b| b == b'-').next().unwrap_or(c)) };
+        let ours = |peer: &Buf<10>| {
+            peer.as_bytes().eq_ignore_ascii_case(from.as_bytes())
+                || (!peer.as_bytes().contains(&b'-') && base(from.as_bytes()).as_bytes().eq_ignore_ascii_case(peer.as_bytes()))
+        };
         for c in &self.out {
-            if let Some(o) = c.get().filter(|o| o.peer.as_bytes().eq_ignore_ascii_case(from.as_bytes()) && num(o.id).as_bytes() == id) {
+            if let Some(o) = c.get().filter(|o| ours(&o.peer) && num(o.id).as_bytes() == id) {
                 c.set(None);
                 rx.state = Some((o.peer, o.text, state));
             }
@@ -1062,12 +1273,21 @@ impl AprsLive {
 
     // ---- transmit ----
 
+    /// TX-51.2: a second while automatic transmissions are paused (HF mode, the scope, the counter, tone search,
+    /// the satellite screen): acks owed and a waiting digipeat are dropped, stale by the time the mode ends;
+    /// beacons and our messages wait (no [`AprsLive::tick`] meanwhile).
+    pub fn paused(&self) {
+        self.acks.iter().for_each(|a| a.set(None));
+        self.digi.set(None);
+    }
+
     /// A second of the APRS task. `send`: what may go (APRS mode: all, APRS-15; beacons alone: beacons, APRS-29;
     /// else nothing, APRS-22); `relay_ok`: slot C can transmit with the band relay
     /// where the active slot holds it (APRS-20); `me` our callsign (APRS-8); `fix` the GPS's (beacons, APRS-24).
     /// A frame to send is written to `out`; the caller keys slot C, plays it, unkeys.
     pub fn tick(&self, now_s: u32, send: Sending, relay_ok: bool, me: &[u8], fix: Option<Fix>, cfg: &AprsCfg, out: &mut [u8; FRAME_MAX]) -> Tick {
         self.now_s.set(now_s);
+        self.traffic.set_now(now_s);
         self.sending.set(send);
         let mut t = Tick::default();
         // 0 5 7 1 turned off while a digipeat waits its turn: it doesn't go (APRS-10.1).
@@ -1108,7 +1328,7 @@ impl AprsLive {
         }
         // Ours that ran out of tries.
         for c in &self.out {
-            if let Some(o) = c.get().filter(|o| o.tries >= TRIES && now_s >= o.next_s) {
+            if let Some(o) = c.get().filter(|o| o.tries >= cfg.tries() && now_s >= o.next_s) {
                 c.set(None);
                 push_state(&mut t, (o.peer, o.text, MsgState::Failed));
                 t.changed = true;
@@ -1158,7 +1378,7 @@ impl AprsLive {
             }
         }
         for c in self.out.iter().filter(|_| all) {
-            let Some(mut o) = c.get().filter(|o| o.tries < TRIES && now_s >= o.next_s && o.from == me_call) else { continue };
+            let Some(mut o) = c.get().filter(|o| o.tries < cfg.tries() && now_s >= o.next_s && o.from == me_call) else { continue };
             if o.tries > 0 && !auto_ok {
                 continue;
             }
@@ -1171,7 +1391,7 @@ impl AprsLive {
                 continue;
             };
             o.tries += 1;
-            o.next_s = now_s + retry_wait(o.tries) as u32;
+            o.next_s = now_s + retry_wait_of(o.tries, cfg.tries()) as u32; // APRS-13.6
             c.set(Some(o));
             if o.tries > 1 {
                 self.last_auto.set(Some(now_s));
@@ -1203,7 +1423,8 @@ impl AprsLive {
                 }
             }
         }
-        let beacon = beacon || self.after_voice.get() && auto_ok;
+        // APRS-27 (ferrite#150): Beacon Off (0 5 6 1) stops the beacon after voice too; Manual, timed and smart keep it
+        let beacon = beacon || self.after_voice.get() && auto_ok && cfg.mode() != 0;
         if beacon && (auto_ok || self.beacon_now.get()) {
             // GPS-33: never a fix older than the beacon interval as current (the fixed position stands in as
             // itself, GPS-3). An automatic beacon waits for a fresh fix, then is skipped (the caller logs it); one
@@ -1519,6 +1740,13 @@ pub fn miss_logged(m: &ferrite_core::audio::uafsk::Miss) -> bool {
     m.addresses
 }
 
+/// APRS-58: a third-party packet's own sender as a callsign for the message list and our acks: 1 to 9 capitals,
+/// digits and `-` (an SSID), as APRS-IS stations and services use; anything else (`TCPIP*`, a lower-case name) none.
+fn third_party_call(src: &[u8]) -> Option<Buf<10>> {
+    let ok = !src.is_empty() && src.len() <= 9 && src.iter().all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'-') && src[0] != b'-';
+    ok.then(|| Buf::from(src))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1626,6 +1854,75 @@ mod tests {
         let (f, n) = frame(b"VE7LSE-9", b"APRS", &[], b">QRT");
         a.receive(&f[..n], 30, b"VE3XYZ", &AprsCfg::DEFAULT);
         assert_eq!(a.station(0).unwrap().device, Some(25));
+    }
+
+    /// APRS-59.10 (ferrite#243): a packet with a good checksum that doesn't read is counted, with its reason: a
+    /// frame that isn't AX.25, an information field longer than APRS allows, an APRS packet that doesn't parse (its
+    /// station still heard); packets that read aren't counted. RAM only, since power-on.
+    #[test]
+    fn aprs_59_10_malformed_counted() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        assert_eq!(a.malformed(), (0, ""));
+        let (f, n) = frame(b"VA3RTX", b"APRS", &[], b"!4525.51N/07541.41W-");
+        a.receive(&f[..n], 1, b"VE3XYZ", &cfg);
+        assert_eq!(a.malformed().0, 0, "a good one");
+        a.receive(&[0x40; 9], 2, b"VE3XYZ", &cfg);
+        assert_eq!(a.malformed(), (1, "not AX.25"));
+        let (f, n) = frame(b"SQ5E-9", b"U2QRZ6", &[], b"`0W5mrj>/"); // a digit after a blank
+        a.receive(&f[..n], 3, b"VE3XYZ", &cfg);
+        assert_eq!(a.malformed(), (2, "bad Mic-E"));
+        assert!(a.stations() == 2, "its station heard all the same");
+        let (f, n) = frame(b"VE3KPW-9", b"APRS", &[], b":VA7FER");
+        a.receive(&f[..n], 4, b"VE3XYZ", &cfg);
+        assert_eq!(a.malformed(), (3, "bad message"));
+        let long = [b'>'; INFO_MAX + 1];
+        let mut f = [0u8; 512];
+        let n = Frame::new(Address::from_text(b"VE3KPW-9").unwrap(), Address::from_text(b"APRS").unwrap(), &[], &long).unwrap().write(&mut f).unwrap();
+        a.receive(&f[..n], 5, b"VE3XYZ", &cfg);
+        assert_eq!(a.malformed(), (4, "too long"));
+    }
+
+    /// APRS-5.3 (ferrite#321): a Mic-E report's status (its three message bits in the destination) is kept with
+    /// the station: the issue's example is In service (101); a later frame without a position keeps it; all eight
+    /// standard codes and the custom ones read as 0 5 5 7 names them, Emergency (000) on its own.
+    #[test]
+    fn mic_e_status_heard() {
+        let a = AprsLive::new();
+        let (f, n) = frame(b"SQ5E-9", b"U2QR63", &[b"WIDE1-1", b"WIDE2-1"], b"`0W5mrj>/\"54}QRG _5");
+        a.receive(&f[..n], 0, b"VE3XYZ", &AprsCfg::DEFAULT);
+        let s = a.station(0).unwrap();
+        assert_eq!(s.mic_e, 3);
+        let mut b = Buf::<12>::new();
+        crate::aprs::mic_e_name(s.mic_e, &mut b);
+        assert_eq!(b.as_bytes(), b"In service");
+        let (f, n) = frame(b"SQ5E-9", b"APRS", &[], b">QRT");
+        a.receive(&f[..n], 30, b"VE3XYZ", &AprsCfg::DEFAULT);
+        assert_eq!(a.station(0).unwrap().mic_e, 3, "a status keeps it");
+        // a plain position report: none
+        let (f, n) = frame(b"VA3RTX", b"APRS", &[], b"!4525.51N/07541.41W-");
+        a.receive(&f[..n], 40, b"VE3XYZ", &AprsCfg::DEFAULT);
+        assert_eq!(a.station(0).unwrap().mic_e, 0);
+        let names: std::vec::Vec<_> = (0..=15)
+            .map(|c| {
+                crate::aprs::mic_e_name(c, &mut b);
+                std::string::String::from_utf8_lossy(b.as_bytes()).into_owned()
+            })
+            .collect();
+        assert_eq!(names[..9], ["", "Off duty", "En route", "In service", "Returning", "Committed", "Special", "Priority", "Emergency"]);
+        assert_eq!((names[9].as_str(), names[15].as_str()), ("Custom 0", "Custom 6"));
+        use crate::aprs::{mic_e_code, MIC_E_EMERGENCY};
+        assert_eq!((mic_e_code(0b111, false), mic_e_code(0b001, false), mic_e_code(0, false), mic_e_code(0, true)), (1, 7, MIC_E_EMERGENCY, MIC_E_EMERGENCY));
+        assert_eq!((mic_e_code(0b111, true), mic_e_code(0b001, true)), (9, 15));
+        // our own Mic-E beacon (0 5 5 7, APRS-52) heard: the same number as the setting
+        for st in 1..=7u8 {
+            let mut d = [0u8; 6];
+            let mut info = [0u8; 64];
+            let r = uaprs::build::Report { lat: 45_425_500, lon: -75_690_000, table: b'/', code: b'>', course_speed: None, altitude: None, messaging: true, timestamp: None, comment: b"", ambiguity: 0 };
+            let n = uaprs::build::mic_e(&r, 8 - st, &mut d, &mut info).unwrap();
+            let Ok(uaprs::parse::Packet::Position { mic_e: Some(m), .. }) = uaprs::parse::parse(&d, &info[..n]) else { panic!() };
+            assert_eq!(mic_e_code(m.bits, m.custom), st);
+        }
     }
 
     /// APRS-44: a frame that came as FX.25 marks its station with the bytes corrected (the station screen's Path
@@ -1869,6 +2166,19 @@ mod tests {
         assert!(m(b"VE3KPW", b"VE3KPW-0") && m(b"VE3KPW-0", b"VE3KPW") && m(b"ve3kpw", b"VE3KPW"));
     }
 
+    /// TX-51.1, TX-51.2: while automatic transmissions are paused (HF mode, the scope, the counter, tone search,
+    /// the satellite screen) an ack owed is dropped, stale by the mode's end, and Beacon now waits for it.
+    #[test]
+    fn paused_drops_acks_and_keeps_the_beacon() {
+        let a = AprsLive::new();
+        let (f, n) = frame(b"VE3KPW-9", b"APRS", &[], b":VE3XYZ   :On my way{12");
+        assert!(a.receive(&f[..n], 100, b"VE3XYZ", &AprsCfg::DEFAULT).inbound.is_some());
+        a.beacon_now();
+        a.paused();
+        let mut out = [0u8; FRAME_MAX];
+        assert_eq!(a.tick(160, Sending::All, true, b"VE3XYZ", Some(fix()), &AprsCfg::DEFAULT, &mut out).what, "Beacon", "no ack first");
+    }
+
     #[test]
     fn message_to_us_is_acked_once() {
         let a = AprsLive::new();
@@ -1888,6 +2198,294 @@ mod tests {
         // Not to us: nothing.
         let (f, n) = frame(b"VE3KPW-9", b"APRS", &[], b":VA3ABC   :Hi{3");
         assert!(a.receive(&f[..n], 140, b"VE3XYZ", &AprsCfg::DEFAULT).inbound.is_none());
+    }
+
+    /// APRS-6.3: a message to our callsign without its SSID is ours (inbox, acked); one to another SSID of ours, or
+    /// another station, isn't (Discord, Nov 23, 2026: the plain callsign's were lost). The addressee stays padded
+    /// to 9 characters, as the spec and Dire Wolf want: an unpadded one isn't read as a message.
+    #[test]
+    fn message_to_our_plain_callsign_is_ours() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let mut out = [0u8; FRAME_MAX];
+        let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], b":VA7IF    :no ssid{5");
+        let rx = a.receive(&f[..n], 100, b"VA7IF-7", &cfg);
+        assert_eq!(rx.inbound.expect("in the inbox").1.as_bytes(), b"no ssid");
+        assert_eq!(rx.inbound_to.as_bytes(), b"VA7IF", "APRS-6.5: the address it was sent to");
+        let t = a.tick(100, Sending::All, true, b"VA7IF-7", None, &cfg, &mut out);
+        assert_eq!(t.what, "Ack");
+        let g = Frame::parse(&out[..t.len]).unwrap();
+        assert_eq!(g.info, b":VE7GPL-7 :ack5");
+        // not padded (`:VA7IF:`): not a message (APRS 1.0.1, as Dire Wolf)
+        let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], b":VA7IF:unpadded{6");
+        assert!(a.receive(&f[..n], 200, b"VA7IF-7", &cfg).inbound.is_none());
+        // another SSID of ours, an explicit -0, a longer call that starts with ours, or another station: not ours
+        for to in [&b":VA7IF-9  :x{7"[..], b":VA7IF-0  :x{8", b":VA7IFX   :x{9", b":VE7ABC   :x{10"] {
+            let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], to);
+            assert!(a.receive(&f[..n], 300, b"VA7IF-7", &cfg).inbound.is_none(), "{:?}", core::str::from_utf8(to));
+        }
+        // with no SSID of our own, the plain callsign is the exact one, as before
+        let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], b":VA7IF    :exact{11");
+        assert!(a.receive(&f[..n], 400, b"VA7IF", &cfg).inbound.is_some());
+    }
+
+    /// APRS-13.7: ours to a callsign without an SSID is acked by that station with its SSID; ours to a callsign with
+    /// one needs that exact one.
+    #[test]
+    fn ack_from_the_plain_callsigns_station() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let mut out = [0u8; FRAME_MAX];
+        let me = b"VA7IF-7";
+        assert!(a.send(b"VE7GPL", b"to the plain call"));
+        let t = a.tick(100, Sending::All, true, me, None, &cfg, &mut out);
+        let g = Frame::parse(&out[..t.len]).unwrap();
+        let id = g.info.rsplit(|&c| c == b'{').next().unwrap().to_vec();
+        // an ack from another station with that base call but for another of our numbers: nothing
+        let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], b":VA7IF-7  :ack99");
+        assert!(a.receive(&f[..n], 105, me, &cfg).state.is_none());
+        let mut ack = b":VA7IF-7  :ack".to_vec();
+        ack.extend_from_slice(&id);
+        let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], &ack);
+        let (peer, _, st) = a.receive(&f[..n], 110, me, &cfg).state.expect("acked");
+        assert_eq!((peer.as_bytes(), st), (&b"VE7GPL"[..], MsgState::Acked));
+        // to a callsign with an SSID: another SSID's ack doesn't count
+        assert!(a.send(b"VE7GPL-9", b"to one SSID"));
+        let t = a.tick(200, Sending::All, true, me, None, &cfg, &mut out);
+        let g = Frame::parse(&out[..t.len]).unwrap();
+        let mut ack = b":VA7IF-7  :ack".to_vec();
+        ack.extend_from_slice(g.info.rsplit(|&c| c == b'{').next().unwrap());
+        let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], &ack);
+        assert!(a.receive(&f[..n], 205, me, &cfg).state.is_none());
+        let (f, n) = frame(b"VE7GPL-9", b"APRS", &[], &ack);
+        assert!(a.receive(&f[..n], 206, me, &cfg).state.is_some());
+    }
+
+    /// APRS-59.1: every packet heard goes into Traffic by its kind, through the receive path: a message (its
+    /// addressee and text), an ack and a reject (their numbers), a directed query, a position (a weather station's
+    /// is weather), status, an object (its name), telemetry, a general query, third party (its sender), anything
+    /// else; heard through a digipeater marked. Our own heard back isn't. APRS-28: the newest message from a
+    /// station, to anyone, is its Message line's. APRS-59.5: clearing the heard list empties it.
+    #[test]
+    fn traffic_takes_every_kind() {
+        use crate::aprs_traffic::Kind as K;
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let me = b"VA7IF-7";
+        let hear = |src: &[u8], path: &[&[u8]], info: &[u8], t: u32| {
+            let (f, n) = frame(src, b"APRS", path, info);
+            a.receive(&f[..n], t, me, &cfg);
+        };
+        hear(b"VE7GPL-1", &[], b":TEST     :6{2", 100);
+        hear(b"VE7GPL-1", &[b"VE7RHS*"], b":VE7XYZ   :ack5", 104);
+        hear(b"VE7GPL-1", &[], b":VE7XYZ   :rej6", 108);
+        hear(b"VE7GPL-1", &[], b":VA7IF-7  :?APRSP", 112);
+        hear(b"VE7GPL-2", &[], b"!4903.50N/07201.75W-Home", 116);
+        hear(b"VE7GPL-3", &[], b"!4903.50N/07201.75W_090/005g010t050", 120);
+        hear(b"VE7GPL-4", &[], b">status", 124);
+        hear(b"VE7GPL-5", &[], b";LEADER   *092345z4903.50N/07201.75W>", 128);
+        hear(b"VE7GPL-6", &[], b"T#005,199,000,255,073,123,01101001", 132);
+        hear(b"VE7GPL-7", &[], b"?APRS?", 136);
+        hear(b"VE7IGT-10", &[], b"}KA9ZZZ-9>APRS,TCPIP,VE7IGT-10*::VA7IF-7  :hi", 140);
+        hear(b"VE7GPL-8", &[], b"<IGATE,MSG_CNT=1", 144);
+        hear(b"VA7IF-7", &[b"VE7RHS*"], b">ours, heard back", 148);
+        let t = a.traffic();
+        let got: std::vec::Vec<_> = (0..t.len()).map(|i| t.get(i).unwrap()).collect();
+        let kinds: std::vec::Vec<_> = got.iter().rev().map(|r| (r.kind, r.src.as_bytes().to_vec(), r.to.as_bytes().to_vec(), r.text.as_bytes().to_vec())).collect();
+        let v = |s: &[u8]| s.to_vec();
+        assert_eq!(kinds, [
+            (K::Message, v(b"VE7GPL-1"), v(b"TEST"), v(b"6")),
+            (K::Ack, v(b"VE7GPL-1"), v(b"VE7XYZ"), v(b"5")),
+            (K::Rej, v(b"VE7GPL-1"), v(b"VE7XYZ"), v(b"6")),
+            (K::Query, v(b"VE7GPL-1"), v(b"VA7IF-7"), v(b"?APRSP")),
+            (K::Position, v(b"VE7GPL-2"), v(b""), v(b"")),
+            (K::Weather, v(b"VE7GPL-3"), v(b""), v(b"")),
+            (K::Status, v(b"VE7GPL-4"), v(b""), v(b"")),
+            (K::Object, v(b"VE7GPL-5"), v(b""), v(b"LEADER")),
+            (K::Telemetry, v(b"VE7GPL-6"), v(b""), v(b"")),
+            (K::Query, v(b"VE7GPL-7"), v(b""), v(b"")),
+            (K::ThirdParty, v(b"VE7IGT-10"), v(b"KA9ZZZ-9"), v(b"")),
+            (K::Other, v(b"VE7GPL-8"), v(b""), v(b"")),
+        ]);
+        assert!(got[got.len() - 2].via && !got[got.len() - 1].via, "the ack came through a digipeater");
+        assert_eq!(got[got.len() - 1].ago_s, 48);
+        let m = t.last_message(b"VE7GPL-1").unwrap();
+        assert_eq!((m.to.as_bytes(), m.text.as_bytes()), (&b"TEST"[..], &b"6"[..]), "the newest message, not the ack or the query");
+        a.clear_heard();
+        assert!(t.is_empty(), "APRS-59.5: cleared with the heard list");
+    }
+
+    /// APRS-6.4: a message to everyone (CQ, QST, ALL; any case) is kept above the inbox: once for its
+    /// copies, newest first, at most NOTICES, for NOTICE_S; never acked, never in the inbox.
+    #[test]
+    fn messages_to_everyone_are_notices() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let mut out = [0u8; FRAME_MAX];
+        let (f, n) = frame(b"VE7GPL-7", b"APRS", &[], b":CQ       :anyone on?{3");
+        let rx = a.receive(&f[..n], 100, b"VA7IF-7", &cfg);
+        assert!(rx.inbound.is_none(), "not in the inbox");
+        let (from, to, text) = rx.notice.expect("a notice");
+        assert_eq!((from.as_bytes(), to.as_bytes(), text.as_bytes()), (&b"VE7GPL-7"[..], &b"CQ"[..], &b"anyone on?"[..]));
+        assert_ne!(a.tick(100, Sending::All, true, b"VA7IF-7", None, &cfg, &mut out).what, "Ack", "never acked");
+        assert_eq!(a.notices(), 1);
+        let n0 = a.notice_at(0).unwrap();
+        assert!(n0.unread && n0.text.as_bytes() == b"anyone on?" && n0.to.as_bytes() == b"CQ");
+        // its retry, or a digipeater's copy: no second notice
+        assert!(a.receive(&f[..n], 130, b"VA7IF-7", &cfg).notice.is_none());
+        assert_eq!(a.notices(), 1);
+        // read
+        assert!(a.notice_read(0));
+        assert!(!a.notice_at(0).unwrap().unread);
+        assert!(!a.notice_read(0));
+        // QST, ALL, lower case: notices too, newest first, the oldest dropped past NOTICES
+        for (k, info) in [&b":QST      :net tonight"[..], b":all      :hello", b":cq       :one", b":CQ       :two"].iter().enumerate() {
+            let (f, n) = frame(b"VE7ABC", b"APRS", &[], info);
+            assert!(a.receive(&f[..n], 200 + k as u32, b"VA7IF-7", &cfg).notice.is_some(), "{:?}", core::str::from_utf8(info));
+        }
+        assert_eq!(a.notices(), NOTICES as u16);
+        assert_eq!(a.notice_at(0).unwrap().text.as_bytes(), b"two");
+        assert_eq!(a.notice_at(NOTICES as u16 - 1).unwrap().text.as_bytes(), b"net tonight");
+        // a message to someone else isn't one
+        let (f, n) = frame(b"VE7ABC", b"APRS", &[], b":VE7XYZ   :private");
+        assert!(a.receive(&f[..n], 300, b"VA7IF-7", &cfg).notice.is_none());
+        // gone after NOTICE_S
+        let (f, n) = frame(b"VE7ABC", b"APRS", &[], b">status");
+        a.receive(&f[..n], 203 + NOTICE_S, b"VA7IF-7", &cfg);
+        assert_eq!(a.notices(), 0);
+        assert!(a.notice_at(0).is_none());
+    }
+
+    /// APRS-58: third-party traffic (an IGate relaying from the internet): a message inside to us is taken as from
+    /// its own sender (inbox, our ack to it by name), and an ack inside acks ours, so a message to SMSGTE shows acked
+    /// when delivered (a review of Nov 20, 2026: these were dropped). Not to us, or an odd sender: nothing.
+    #[test]
+    fn third_party_messages_and_acks_are_read() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let mut out = [0u8; FRAME_MAX];
+        // a message from an internet station, gated by VE3IGT
+        let (f, n) = frame(b"VE3IGT", b"APRS", &[b"WIDE2-1"], b"}VA7NET>APRS,TCPIP,VE3IGT*::VE3XYZ   :Hello from the net{7");
+        let rx = a.receive(&f[..n], 100, b"VE3XYZ", &cfg);
+        let (from, text) = rx.inbound.expect("in the inbox");
+        assert_eq!((from.as_bytes(), text.as_bytes()), (&b"VA7NET"[..], &b"Hello from the net"[..]));
+        let t = a.tick(100, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out);
+        assert_eq!(t.what, "Ack");
+        assert_eq!(Frame::parse(&out[..t.len]).unwrap().info, b":VA7NET   :ack7", "acked to its own sender");
+        // ours to SMSGTE, acked from the internet through the IGate
+        assert!(a.send(b"SMSGTE", b"@5551234567 on my way"));
+        let t = a.tick(200, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out);
+        assert_eq!(t.what, "Message");
+        let (f, n) = frame(b"VE3IGT", b"APRS", &[], b"}SMSGTE>APRS,TCPIP,VE3IGT*::VE3XYZ   :ack1");
+        let rx = a.receive(&f[..n], 210, b"VE3XYZ", &cfg);
+        assert!(matches!(rx.state, Some((_, _, MsgState::Acked))), "acked, not tried on to failed");
+        // not to us, or a sender that isn't a callsign: nothing
+        let (f, n) = frame(b"VE3IGT", b"APRS", &[], b"}VA7NET>APRS,TCPIP,VE3IGT*::VA3ABC   :Hi{3");
+        assert!(a.receive(&f[..n], 300, b"VE3XYZ", &cfg).inbound.is_none());
+        let (f, n) = frame(b"VE3IGT", b"APRS", &[], b"}tcpip>APRS,TCPIP*::VE3XYZ   :Hi{4");
+        assert!(a.receive(&f[..n], 310, b"VE3XYZ", &cfg).inbound.is_none());
+    }
+
+    /// APRS-58: the same message gated by two IGates: one inbox entry, acked for each copy.
+    #[test]
+    fn a_third_party_message_via_two_igates_is_kept_once() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let (f, n) = frame(b"VE3IGT", b"APRS", &[], b"}VA7NET>APRS,TCPIP,VE3IGT*::VE3XYZ   :Once{9");
+        assert!(a.receive(&f[..n], 100, b"VE3XYZ", &cfg).inbound.is_some());
+        let (f, n) = frame(b"VE3IG2", b"APRS", &[], b"}VA7NET>APRS,TCPIP,VE3IG2*::VE3XYZ   :Once{9");
+        assert!(a.receive(&f[..n], 105, b"VE3XYZ", &cfg).inbound.is_none(), "stored once");
+    }
+
+    /// APRS-58: a sender with an SSID is acked by its full callsign.
+    #[test]
+    fn a_third_party_sender_keeps_its_ssid() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let mut out = [0u8; FRAME_MAX];
+        let (f, n) = frame(b"VE3IGT", b"APRS", &[], b"}VA7NET-9>APRS,TCPIP,VE3IGT*::VE3XYZ   :Hi{5");
+        let rx = a.receive(&f[..n], 100, b"VE3XYZ", &cfg);
+        assert_eq!(rx.inbound.unwrap().0.as_bytes(), b"VA7NET-9");
+        let t = a.tick(100, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out);
+        assert_eq!(Frame::parse(&out[..t.len]).unwrap().info, b":VA7NET-9 :ack5");
+    }
+
+    /// APRS-58: a reply-ack inside a third-party message acks ours too (APRS 1.1).
+    #[test]
+    fn a_third_party_reply_ack_acks_ours() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        let mut out = [0u8; FRAME_MAX];
+        assert!(a.send(b"VA7NET", b"Ping"));
+        assert_eq!(a.tick(0, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out).what, "Message");
+        let (f, n) = frame(b"VE3IGT", b"APRS", &[], b"}VA7NET>APRS,TCPIP,VE3IGT*::VE3XYZ   :Pong{2}1");
+        let rx = a.receive(&f[..n], 10, b"VE3XYZ", &cfg);
+        assert!(matches!(rx.state, Some((_, _, MsgState::Acked))));
+        assert!(rx.inbound.is_some(), "and the reply is in the inbox");
+    }
+
+    /// APRS-58 (ferrite#99): a service's answers as IGates sent them on the air (the third-party packets in
+    /// testdata's recordings, aprs/ref and wa8lmf/ref: APRS OTA's `OTA>APZ100,TCPIP,IGATE*`, a three-letter sender,
+    /// four-digit numbers, digipeated up to five times), to their addressee: the ack acks ours, each message is in
+    /// the inbox and acked to OTA by name. A sender that wasn't the addressee's contact changes nothing.
+    #[test]
+    fn a_service_s_answers_through_igates_as_recorded() {
+        let cfg = AprsCfg::DEFAULT;
+        let mut out = [0u8; FRAME_MAX];
+        let a = AprsLive::new();
+        let me = b"W9KPK-7";
+        assert!(a.send(b"OTA", b"PING"));
+        let t = a.tick(0, Sending::All, true, me, None, &cfg, &mut out);
+        assert_eq!(Frame::parse(&out[..t.len]).unwrap().info, b":OTA      :PING{1");
+        let path: [&[u8]; 5] = [b"JAMTWP*", b"CASCTY*", b"VE3KSR*", b"VE3RSB*", b"WIDE2*"];
+        let (f, n) = frame(b"BAYCTY", b"APRS", &path[1..], b"}OTA>APZ100,TCPIP,BAYCTY*::W9KPK-7  :ack1");
+        let rx = a.receive(&f[..n], 2, me, &cfg);
+        assert!(matches!(rx.state, Some((_, _, MsgState::Acked))), "ours is acked");
+        type Heard<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8]); // the IGate, its packet, the text and the number inside
+        let heard: [Heard; 4] = [
+            (b"BAYCTY", b"}OTA>APZ100,TCPIP,BAYCTY*::W9KPK-7  :Op complete: 10 QSOs, 27 pts, 3 unanswered. aprsota.org/W9KPK{3963", b"Op complete: 10 QSOs, 27 pts, 3 unanswered. aprsota.org/W9KPK", b"3963"),
+            (b"BAYCTY", b"}OTA>APZ100,TCPIP,BAYCTY*::W9KPK-7  :Now chasing KD3BNW-13 FM29kw. aprsota.org/KD3BNW/ops/146{5624", b"Now chasing KD3BNW-13 FM29kw. aprsota.org/KD3BNW/ops/146", b"5624"),
+            (b"FLINT", "}OTA>APZ100,TCPIP,FLINT*::W9KPK-7  :DE YO3SP-6 KN24xj greetings from Rom\u{e2}nia. 73 de Sergiu.{5620".as_bytes(), "DE YO3SP-6 KN24xj greetings from Rom\u{e2}nia. 73 de Sergiu.".as_bytes(), b"5620"),
+            (b"FLINT", b"}OTA>APZ100,TCPIP,FLINT*::W9KPK-7  :Now chasing LU2DGE-10 GF11fx. aprsota.org/LU2DGE/ops/151{5572", b"Now chasing LU2DGE-10 GF11fx. aprsota.org/LU2DGE/ops/151", b"5572"),
+        ];
+        for (i, (igate, info, text, id)) in heard.into_iter().enumerate() {
+            let now = 10 + 40 * i as u32;
+            let (f, n) = frame(igate, b"APRS", &path, info);
+            let rx = a.receive(&f[..n], now, me, &cfg);
+            let (from, got) = rx.inbound.expect("in the inbox");
+            assert_eq!((from.as_bytes(), got.as_bytes(), rx.inbound_id.as_bytes()), (&b"OTA"[..], text, id));
+            let t = a.tick(now, Sending::All, true, me, None, &cfg, &mut out);
+            let mut ack = std::vec::Vec::from(&b":OTA      :ack"[..]);
+            ack.extend_from_slice(id);
+            assert_eq!((t.what, Frame::parse(&out[..t.len]).unwrap().info), ("Ack", &ack[..]));
+        }
+        // the others recorded, to other stations (a plain message, one ending in a carriage return, WXBOT's ack):
+        // read as theirs, nothing of ours
+        for (igate, info, to) in [
+            (&b"K2ZRO-1"[..], &b"}YD6HMM-13>APWW11,TCPIP,K2ZRO-1*::KC3NDV   :N:HOTG 73"[..], &b"KC3NDV"[..]),
+            (b"KC6YRU", b"}KG6OWS-7>APK101,TCPIP,KC6YRU*::K6XTY    : o3{P\r", b"K6XTY"),
+            (b"VE3KPG", b"}WXBOT>APRS,TCPIP,VE3KPG*::KC1VMZ-2 :ack8", b"KC1VMZ-2"),
+        ] {
+            let (f, n) = frame(igate, b"APRS", &[], info);
+            let rx = a.receive(&f[..n], 300, me, &cfg);
+            assert!(rx.inbound.is_none() && rx.state.is_none());
+            let b = AprsLive::new();
+            let rx = b.receive(&f[..n], 300, to, &cfg);
+            assert!(rx.inbound.is_some() || info.ends_with(b"ack8"), "to its addressee it is a message");
+        }
+    }
+
+    /// APRS-58: a third-party packet with a broken inner header is only heard (no panic, no message).
+    #[test]
+    fn a_broken_third_party_packet_is_only_heard() {
+        let a = AprsLive::new();
+        let cfg = AprsCfg::DEFAULT;
+        for info in [&b"}"[..], b"}VA7NET", b"}>APRS::VE3XYZ   :x{1", b"}VA7NET>:", b"}VA7NET>APRS:"] {
+            let (f, n) = frame(b"VE3IGT", b"APRS", &[], info);
+            let rx = a.receive(&f[..n], 100, b"VE3XYZ", &cfg);
+            assert!(rx.inbound.is_none());
+            assert!(rx.changed, "the IGate is heard");
+        }
     }
 
     #[test]
@@ -1920,6 +2518,32 @@ mod tests {
         assert!(failed);
     }
 
+    /// APRS-13.6: message retries off sends once, then waits the last try's 240 s for an ack before failing;
+    /// two retries are three tries in all (a Discord request, ferrite#110: a receive-only iGate never acks).
+    #[test]
+    fn retries_setting_limits_the_tries() {
+        for (retries, want) in [(0u8, 1u32), (2, 3), (4, 5)] {
+            let a = AprsLive::new();
+            let mut out = [0u8; FRAME_MAX];
+            let cfg = AprsCfg { retries, ..AprsCfg::DEFAULT };
+            assert_eq!(cfg.tries() as u32, want);
+            a.send(b"VA3ABC", b"Anyone?");
+            let (mut tries, mut failed_at) = (0, None);
+            for s in 0..1_200 {
+                let t = a.tick(s, Sending::All, true, b"VE3XYZ", None, &cfg, &mut out);
+                tries += (t.what == "Message") as u32;
+                if failed_at.is_none() && t.states.iter().flatten().any(|s| s.2 == MsgState::Failed) {
+                    failed_at = Some(s);
+                }
+            }
+            assert_eq!(tries, want, "{retries} retries");
+            if retries == 0 {
+                assert_eq!(failed_at, Some(crate::aprs::LAST_WAIT_S as u32), "sent once, failed after the last wait");
+            }
+            assert!(failed_at.is_some());
+        }
+    }
+
     #[test]
     fn beacons_wait_for_the_relay_and_need_a_position() {
         let a = AprsLive::new();
@@ -1946,6 +2570,20 @@ mod tests {
     /// GPS-33: a timed beacon with a fix older than its interval waits up to 2 minutes for a fresh one and goes on
     /// it; with none it is skipped (once, for the caller to log) and the next comes by the schedule. Beacon now
     /// with an old fix is refused at once.
+    /// APRS-9.2 (decision 443): a timed beacon held back (framed at 100, sent at 200: an SSTV picture under way,
+    /// TX-24.2) puts the next one a whole interval after it went out, not straight after it.
+    #[test]
+    fn the_beacon_timer_counts_from_the_send() {
+        let a = AprsLive::new();
+        let mut out = [0u8; FRAME_MAX];
+        let cfg = AprsCfg { beacon: 2, ..AprsCfg::DEFAULT }; // every minute
+        assert_eq!(a.tick(100, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).what, "Beacon");
+        a.beacon_sent(200);
+        let early = (201..260).filter(|&s| a.tick(s, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).what == "Beacon").count();
+        assert_eq!(early, 0, "not again until a minute after it went out");
+        assert_eq!(a.tick(260, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).what, "Beacon");
+    }
+
     #[test]
     fn beacon_waits_for_a_fresh_fix() {
         let a = AprsLive::new();
@@ -2146,6 +2784,18 @@ mod tests {
         assert_eq!(a.tick(110, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).len, 0, "30 s spacing");
         assert_eq!(a.tick(131, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).what, "Beacon");
         assert_eq!(a.tick(170, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).len, 0, "once per transmission");
+    }
+
+    /// APRS-27 (ferrite#150): with Beacon Off, After voice TX left on sends nothing: if it's off, it's off.
+    #[test]
+    fn no_beacon_after_voice_with_beacon_off() {
+        let a = AprsLive::new();
+        let mut out = [0u8; FRAME_MAX];
+        let cfg = AprsCfg { beacon: 0, after_voice: true, telemetry: true, ..AprsCfg::DEFAULT };
+        a.after_voice();
+        for t in [100, 131, 200] {
+            assert_eq!(a.tick(t, Sending::All, true, b"VE3XYZ", Some(fix()), &cfg, &mut out).len, 0, "nothing at {t}");
+        }
     }
 
     /// The information field of the frame `tick` wrote.
@@ -2627,8 +3277,10 @@ mod tests {
             comment: Buf::from(b"Home".as_slice()),
             msg: Buf::new(),
             msg_min: None,
+            msg_to: Default::default(),
             fx25: None,
             device: None,
+            mic_e: 0,
         };
         a.restore(&old(b"VE3JLH", AGO_UNKNOWN), 17, 50);
         a.restore(&old(b"VA3RTX", AGO_UNKNOWN), 18, 50); // heard since: left as it is
@@ -2649,7 +3301,9 @@ mod tests {
     fn size() {
         let n = core::mem::size_of::<AprsLive>();
         std::println!("AprsLive: {n} B, heard entry {} B, out {} B", core::mem::size_of::<Option<Heard>>(), core::mem::size_of::<Option<Out>>());
-        assert!(n <= 8_500, "{n}"); // 50 stations (decision 246)
+        std::println!("Traffic: {} B (APRS-59)", core::mem::size_of::<Traffic>());
+        // 50 stations (decision 246) and Traffic's ring (decision 463: 6,824 B before it, 7,872 B on the host with it)
+        assert!(n <= 8_000, "{n}");
     }
 
     /// APRS-35: a general query's footprint: decimal degrees and miles; anything malformed is none; the distance

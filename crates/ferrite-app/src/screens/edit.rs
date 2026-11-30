@@ -80,7 +80,7 @@ impl View for Edit {
             w::field(lcd, 27, 160, 25, 42, 38, w::fit(head.as_bytes(), &UI_12, 160), const { &w::st(&UI_12, SUB, BG, Align::Left) }); // HOME-4.3
             w::tag(lcd, 232, 25, b"EDIT", BLUE, BG); // EDIT-1
         }
-        let f = app.shown_freq(a, live);
+        let f = app.label(a, app.shown_freq(a, live)); // VFO-18.2: the 8.33 kHz channel name
         // R_FREQ is grid cell 6's region (R_ROW + 6): the frequency uses R_SUB.
         if app.dirty(R_SUB, Mix::new().h(&f).get()) {
             w::freq(lcd, 7, 232, 76, f, &DIG_46, &DIG_28, TEXT, SUB, BG);
@@ -89,6 +89,10 @@ impl View for Edit {
         for (i, item) in GRID.into_iter().enumerate() {
             let mut v = Buf::<16>::new();
             item.text(&cfg, false, &mut v);
+            if item == crate::slot::Item::Offset && cfg.split {
+                // "TX 145.920" is 70 px in the 62 px cell: "Split" here; hold 7 shows its TX (VFO-26.6)
+                v.set(b"Split");
+            }
             let focused = i as u8 == cell;
             let grey = app.greyed(item).is_some();
             let (x, y) = (7 + (i as i32 % 3) * 77, 85 + (i as i32 / 3) * 36);
@@ -130,7 +134,7 @@ pub(crate) fn other_slots(app: &mut App, lcd: &mut impl Panel, live: &ferrite_co
     // The other two slots, one line each.
     for (k, s) in [(a + 1) % 3, (a + 2) % 3].into_iter().enumerate() {
         let mut t = Buf::<48>::new();
-        t.push(w::freq3(app.shown_freq(s, live)).as_bytes());
+        t.push(w::freq3(app.label(s, app.shown_freq(s, live))).as_bytes());
         let sl = &app.slots[s as usize];
         let lv = &live.slots[s as usize];
         if lv.scanning {
@@ -147,8 +151,12 @@ pub(crate) fn other_slots(app: &mut App, lcd: &mut impl Panel, live: &ferrite_co
         if app.dirty(R_LINE + k, Mix::new().h(&s).h(&t).get()) {
             let y = 268 + k as i32 * 17;
             w::badge(lcd, 7, y, s, false, BG);
-            w::field(lcd, 21, 4, y - 1, y + 16, y + 11, b"", const { &w::st(&UI_12, SUB, BG, Align::Left) });
-            w::field(lcd, 25, 211, y - 1, y + 16, y + 11, t.as_bytes(), const { &w::st(&UI_12, SUB, BG, Align::Left) });
+            // DISP-31: never into the hint bar's line (y 300): the second line's box reached it, and each scan hit
+            // erased it
+            let y1 = (y + 16).min(w::HINT_Y);
+            w::field(lcd, 21, 4, y - 1, y1, y + 11, b"", const { &w::st(&UI_12, SUB, BG, Align::Left) });
+            // a long channel name with its state ("443.475 · Club repeater · paused", 224 px) is cut on purpose, with "…"
+            w::field(lcd, 25, 211, y - 1, y1, y + 11, w::fit(t.as_bytes(), &UI_12, 211), const { &w::st(&UI_12, SUB, BG, Align::Left) });
         }
     }
 }

@@ -79,6 +79,8 @@ pub struct AprsCfg {
     pub reply_to: [u8; REPLY_TO_LEN],
     /// APRS-57: the reply, zero-padded (empty: none is sent).
     pub reply_text: [u8; REPLY_TEXT_LEN],
+    /// APRS-13.6: tries after the first while no ack comes, 0 (off: sent once) to 4 ([`RETRIES_DEFAULT`]).
+    pub retries: u8,
 }
 
 /// APRS-57.1: [`AprsCfg::reply_matches`]'s rule, on the pattern as typed.
@@ -114,6 +116,33 @@ pub const REPLY_HOLD_S: u32 = 30 * 60;
 pub const AMBIGUITY_NAMES: [&str; 5] = ["Exact", "1 digit", "2 digits", "3 digits", "4 digits"];
 /// APRS-52: 0 5 5 7's names; the status's message bits are 8 minus its place (Off duty 111 to Priority 001).
 pub const MIC_E_NAMES: [&str; 8] = ["Off", "Off duty", "En route", "In service", "Returning", "Committed", "Special", "Priority"];
+
+/// APRS-5.3: a received Mic-E status as one number (the heard list's, a nibble of its stored row): 1 to 7 the
+/// standard ones as 0 5 5 7 numbers them (Off duty 111 to Priority 001), 8 Emergency (000, standard or custom
+/// bits), 9 to 15 custom 0 to 6 (111 to 001); 0 is none.
+pub fn mic_e_code(bits: u8, custom: bool) -> u8 {
+    match (bits & 7, custom) {
+        (0, _) => MIC_E_EMERGENCY,
+        (b, false) => 8 - b,
+        (b, true) => 16 - b,
+    }
+}
+
+/// APRS-5.3: [`mic_e_code`]'s Emergency.
+pub const MIC_E_EMERGENCY: u8 = 8;
+
+/// APRS-5.3: a received Mic-E status's name ("En route", "Emergency", "Custom 3"); empty for none.
+pub fn mic_e_name(code: u8, b: &mut Buf<12>) {
+    match code {
+        1..=7 => b.set(MIC_E_NAMES[code as usize].as_bytes()),
+        MIC_E_EMERGENCY => b.set(b"Emergency"),
+        9..=15 => {
+            b.set(b"Custom ");
+            b.push(&[b'0' + code - 9]);
+        }
+        _ => b.clear(),
+    }
+}
 
 /// APRS-47: the symbols 0 5 5 2 offers, as (name, table, code) in the primary table. Person by default, what the
 /// beacons always sent (a handheld's SSID 7).
@@ -181,7 +210,12 @@ impl<'a> core::ops::Deref for PathNames<'a> {
 }
 
 impl AprsCfg {
-    pub const DEFAULT: AprsCfg = AprsCfg { f5k: 0, beacon: 0, power: 0, path: PATH_DEFAULT, digi: 0, after_voice: false, custom: [0; CUSTOM_LEN], ssid: SSID_DEFAULT, fx25: FX25_DEFAULT, sound: ferrite_core::tonegen::CHIME_DEFAULT, symbol: 0, txdelay: TXDELAY_DEFAULT, tx_level: 1, comment: [0; COMMENT_LEN], ambiguity: 0, mic_e: 0, telemetry: false, text_every: 0, reply: 0, reply_to: REPLY_TO_DEFAULT, reply_text: [0; REPLY_TEXT_LEN] };
+    pub const DEFAULT: AprsCfg = AprsCfg { f5k: 0, beacon: 0, power: 0, path: PATH_DEFAULT, digi: 0, after_voice: false, custom: [0; CUSTOM_LEN], ssid: SSID_DEFAULT, fx25: FX25_DEFAULT, sound: ferrite_core::tonegen::CHIME_DEFAULT, symbol: 0, txdelay: TXDELAY_DEFAULT, tx_level: 1, comment: [0; COMMENT_LEN], ambiguity: 0, mic_e: 0, telemetry: false, text_every: 0, reply: 0, reply_to: REPLY_TO_DEFAULT, reply_text: [0; REPLY_TEXT_LEN], retries: RETRIES_DEFAULT };
+
+    /// APRS-13.6: how often a message is tried in all: the first, then the retries (0 5 2's options).
+    pub fn tries(&self) -> u8 {
+        self.retries.min(RETRIES_DEFAULT) + 1
+    }
 
     /// The path's entries: one of [`PATHS`], or the custom path split at its comma.
     pub fn path(&self) -> PathNames<'_> {
@@ -373,9 +407,11 @@ pub const BEACON_MODES: usize = SMART + 1;
 pub const BEACON_STEPS: usize = DROPPED + 1;
 pub const POWERS: [&str; 3] = ["Low", "Mid", "High"];
 
-/// A message is tried this often (APRS-13), the waits between tries, and after the last try how long an ack
-/// may still come before it is marked failed.
+/// A message is tried at most this often (APRS-13; fewer with fewer retries, APRS-13.6), the waits between tries,
+/// and after the last try how long an ack may still come before it is marked failed.
 pub const TRIES: u8 = 5;
+/// APRS-13.6: the retries after the first try, by default (five tries in all, as before the setting).
+pub const RETRIES_DEFAULT: u8 = TRIES - 1;
 pub const RETRY_S: [u16; 4] = [30, 60, 120, 240];
 pub const LAST_WAIT_S: u16 = 240;
 
@@ -386,6 +422,11 @@ pub const LAST_WAIT_S: u16 = 240;
 pub const INFO_MAX: usize = 256;
 
 /// After try `n` (1-5): seconds until the next try, or (after the fifth) until it is marked failed.
+/// APRS-13.6: the wait after try `n` of `tries`: the schedule's, or [`LAST_WAIT_S`] after the last.
+pub fn retry_wait_of(n: u8, tries: u8) -> u16 {
+    if n >= tries { LAST_WAIT_S } else { retry_wait(n) }
+}
+
 pub fn retry_wait(n: u8) -> u16 {
     RETRY_S.get((n as usize).wrapping_sub(1)).copied().unwrap_or(LAST_WAIT_S)
 }
@@ -445,9 +486,12 @@ const LOADED: u8 = 1;
 const DIRTY: u8 = 2;
 /// A voice transmission ended (APRS-27); the next tick asks for the beacon.
 const AFTER_VOICE: u8 = 4;
+/// APRS-29.2: the beacon mode Tracker starts with when 0 5 6 1 is off or manual: every 10 min.
+pub const TRACKER_BEACON: u8 = 5;
+
 /// What held C at the last tick, [`Holder::bits`] (KISS-9, APRS-29: KISS or beacons turning on or off move it, from
 /// any path that sets them).
-const HELD: u8 = 0x30;
+const HELD: u8 = 0x70;
 
 /// What holds slot C as the APRS slot (APRS-19, KISS-9, APRS-29), in this precedence when more than one does:
 /// APRS mode, then KISS, then beacons. Only the first two give C receive priority on its chip (APRS-21.1,
@@ -457,6 +501,8 @@ pub enum Holder {
     Mode,
     Kiss,
     Beacon,
+    /// Pager mode (DEC-20, APRS-29.3): C listens for POCSAG pages on 0 4 2's frequency.
+    Pager,
 }
 
 impl Holder {
@@ -465,7 +511,8 @@ impl Holder {
         match self {
             Holder::Mode => "APRS mode",
             Holder::Kiss => "KISS",
-            Holder::Beacon => "Beacons",
+            Holder::Beacon => "Tracker",
+            Holder::Pager => "Pager",
         }
     }
 
@@ -474,7 +521,8 @@ impl Holder {
         match self {
             Holder::Mode => "mode",
             Holder::Kiss => "kiss",
-            Holder::Beacon => "beacon",
+            Holder::Beacon => "beacon", // Tracker (APRS-29.2); the word Console's Live View reads, kept
+            Holder::Pager => "pager", // DEC-20.2
         }
     }
 
@@ -484,6 +532,7 @@ impl Holder {
             Some(Holder::Mode) => 1,
             Some(Holder::Kiss) => 2,
             Some(Holder::Beacon) => 3,
+            Some(Holder::Pager) => 4,
         }) << 4
     }
 }
@@ -503,10 +552,11 @@ impl App {
         !self.set.aprs_mode && !self.low_power() && !s.vfo_mode && s.ch.is_some_and(|c| c.flags & crate::chan::FLAG_APRS != 0)
     }
 
-    /// Automatic beacons are on (0 5 6 1 timed or smart; APRS-24): with APRS mode off they still hold C
-    /// (APRS-29). Manual ("Beacon now" only) doesn't.
+    /// Automatic beacons are on (0 5 6 1 timed or smart; APRS-24), and only with 0 5 3 on On or Tracker: 0 5 3 is
+    /// the master switch, so beacons never hold C or go out with it Off (APRS-29.1, decision 439; Alex: "if aprs is
+    /// off dont beacon", ferrite#101). Manual ("Beacon now" only) doesn't count.
     pub fn beacons_on(&self) -> bool {
-        self.aprs.beacons_on() && !self.low_power() && !self.set.kiss_on() // KISS-10
+        (self.set.aprs_mode || self.set.tracker) && self.aprs.beacons_on() && !self.low_power() && !self.set.kiss_on() // KISS-10
     }
 
     /// KISS-10: why the radio won't send APRS of its own now (KISS on: the app sends), if so.
@@ -523,11 +573,25 @@ impl App {
             Some(Holder::Kiss) // KISS-10: first, APRS mode and beacons wait while it is on
         } else if self.set.aprs_mode {
             Some(Holder::Mode)
-        } else if self.beacons_on() {
-            Some(Holder::Beacon)
+        } else if self.set.pocsag_on {
+            Some(Holder::Pager) // DEC-20: 0 5 3's Pager
+        } else if self.set.tracker && self.beacons_on() {
+            Some(Holder::Beacon) // APRS-29.2: Tracker
         } else {
             None
         }
+    }
+
+    /// GPS-1.5 (a): APRS wants positions: APRS mode on, or Tracker holding C for its beacons (APRS-29.2; Tracker
+    /// leaves `aprs_mode` off, so `aprs_on` alone missed it and GPS Auto never woke for a Tracker beacon).
+    pub fn aprs_positions(&self) -> bool {
+        self.aprs_on() || matches!(self.aprs_holder(), Some(Holder::Beacon))
+    }
+
+    /// TX-24.2: another transmission is under way (a person's PTT, or a data key-up: an APRS frame, an SSTV
+    /// picture), so the APRS task waits before keying for its own.
+    pub fn tx_busy(&self) -> bool {
+        self.radio.keyed.is_some() || self.radio.data_keyed
     }
 
     /// Slot C is the APRS slot: APRS mode, KISS or beacons hold it (APRS-15, KISS-9, APRS-29).
@@ -551,7 +615,12 @@ impl App {
     /// C has receive priority on its chip (APRS-21.1, decision 181): APRS mode or KISS hold it. Beacons alone
     /// don't: C is then an ordinary watched slot.
     pub fn aprs_prio(&self) -> bool {
-        self.aprs_on() || self.kiss_on()
+        self.aprs_on() || self.kiss_on() || self.pager_on()
+    }
+
+    /// Pager mode holds C (DEC-20): 0 5 3 on Pager, not in Low Power Mode (PWR-24).
+    pub fn pager_on(&self) -> bool {
+        self.aprs_holder() == Some(Holder::Pager)
     }
 
     /// Slot `s` is the APRS slot now.
@@ -562,20 +631,21 @@ impl App {
     /// APRS-21.2: slot `s` (A or B) receives on the APRS frequency while C is the APRS slot, so it defers to C: no
     /// turns of its own (the Radio task's watch), its card "APRS on C" until C receives.
     pub fn defers_to_c(&self, s: u8) -> bool {
-        self.aprs_c() && s < APRS_SLOT && self.tuned_freq(s) == self.aprs_freq()
+        self.aprs_c() && s < APRS_SLOT && self.tuned_freq(s) == self.c_freq()
     }
 
     /// APRS-21.3: slot `s` (A or B) transmits on the APRS frequency while C is the APRS slot: voice there needs a
     /// person's PTT twice; VOX and remote PTT never key it.
     pub fn aprs_voice_gate(&self, s: u8) -> bool {
-        self.aprs_c() && s < APRS_SLOT && crate::screens::transmit::tx_freq(self, s) == self.aprs_freq()
+        self.aprs_c() && !self.pager_on() && s < APRS_SLOT && crate::screens::transmit::tx_freq(self, s) == self.aprs_freq()
     }
 
     /// Why the APRS slot can't change (APRS-19, KISS-9, APRS-29): what holds it, nothing more (decision 181).
     pub(crate) fn aprs_holds(&self) -> &'static str {
         match self.aprs_holder() {
             Some(Holder::Kiss) => "Slot C held by KISS",
-            Some(Holder::Beacon) => "Slot C held by beacons",
+            Some(Holder::Beacon) => "Slot C held by Tracker",
+            Some(Holder::Pager) => "Slot C held by Pager",
             _ => "Slot C held by APRS mode",
         }
     }
@@ -610,8 +680,8 @@ impl App {
         self.send_aprs_slot();
     }
 
-    pub fn aprs_cfg(&self) -> AprsCfg {
-        self.aprs
+    pub fn aprs_cfg(&self) -> &AprsCfg {
+        &self.aprs
     }
 
     /// The APRS frequency: 0 5 4, or the region's.
@@ -634,9 +704,14 @@ impl App {
         }
     }
 
-    /// What the slot is tuned to: its own frequency, or the APRS frequency on the APRS slot.
+    /// What C is held on: 0 4 2's frequency in Pager mode (DEC-20), else the APRS frequency.
+    pub fn c_freq(&self) -> Freq10 {
+        if self.pager_on() { self.set.pocsag_freq } else { self.aprs_freq() }
+    }
+
+    /// What the slot is tuned to: its own frequency, or C's held one on the APRS slot.
     pub fn tuned_freq(&self, s: u8) -> Freq10 {
-        if self.aprs_slot(s) { self.aprs_freq() } else { self.slot(s).freq() }
+        if self.aprs_slot(s) { self.c_freq() } else { self.slot(s).freq() }
     }
 
     /// The slot's settings as the radio has them: on the APRS slot FM, no tones, simplex, busy lockout by
@@ -681,9 +756,89 @@ impl App {
         }
     }
 
+    /// 0 5 3 set (APRS-29.2): Off, Tracker, On (APRS mode) or KISS, one at a time. Tracker with beacons off or manual
+    /// starts every 10 min (a tracker beacons); KISS uses 0 5 8's port. C follows, with a toast saying which.
+    pub(crate) fn set_aprs_select(&mut self, v: u8) {
+        let v = v % crate::settings::APRS_MODES.len() as u8;
+        let was = self.set.aprs_select();
+        if v != 4 {
+            self.pager_was = None;
+        }
+        self.set.pocsag_on = v == 4; // DEC-20: Pager, the same switch as 0 4 2 2
+        // Leaving Tracker: the beacon mode it set itself goes back to what it was (off or manual).
+        if v != 1 {
+            if let Some(was) = self.tracker_was.take() {
+                if self.aprs.beacon == TRACKER_BEACON {
+                    self.edit_aprs(was as i32, |c, v| c.beacon = v as u8);
+                }
+            }
+        }
+        let port = self.set.kiss_port_kept();
+        self.set.kiss_via = port;
+        self.set.tracker = v == 1;
+        self.set.kiss_port = if v == 3 { port } else { 0 };
+        if v == 1 && !self.aprs.beacons_on() {
+            self.tracker_was = Some(self.aprs.beacon);
+            self.edit_aprs(0, |c, _| c.beacon = TRACKER_BEACON);
+        }
+        self.set_aprs_mode(v == 2);
+        match v {
+            1 => {
+                let mut b = Buf::<24>::new();
+                self.beacon_mode_text(&mut b);
+                self.show_toast(b"Tracker on", b.as_bytes(), false);
+            }
+            3 => self.show_toast(b"KISS on", crate::settings::KISS_VIA[(port as usize).saturating_sub(1) % 2].as_bytes(), false),
+            0 if was == 4 => self.show_toast(b"Pager off", b"slot C restored", false),
+            4 => {
+                // DEC-20: what Pager took C from
+                let mut b = Buf::<28>::new();
+                let _ = uwrite!(b, "C on {}", Txt(crate::slot::mhz3(self.set.pocsag_freq).as_bytes()));
+                if was != 0 && was != 4 {
+                    let _ = uwrite!(b, ", {} off", crate::settings::APRS_WAS[was as usize]);
+                }
+                self.show_toast(b"Pager on", b.as_bytes(), false);
+            }
+            _ => {}
+        }
+    }
+
+    /// 0 4 2 2, Decode (DEC-20): Pager on, remembering the APRS mode it replaces; off puts that back.
+    pub(crate) fn set_pager(&mut self, on: bool) {
+        if on == self.set.pocsag_on {
+            return;
+        }
+        if on {
+            let was = self.set.aprs_select();
+            self.set_aprs_select(4);
+            self.pager_was = Some(was);
+        } else {
+            let back = self.pager_was.take().unwrap_or(0);
+            self.set_aprs_select(back);
+        }
+    }
+
+    /// 0 4 2's frequency changed: C retunes when it is the pager slot (DEC-20).
+    pub(crate) fn pager_retune(&mut self) {
+        if self.pager_on() {
+            self.send_slot(APRS_SLOT);
+        }
+    }
+
     /// New APRS settings: kept, written back at the next tick, and C retuned when it is the APRS slot.
     pub(crate) fn set_aprs(&mut self, c: AprsCfg) {
         self.aprs = c;
+        self.aprs_st |= DIRTY;
+        if self.aprs_c() {
+            self.send_slot(APRS_SLOT);
+        }
+    }
+
+    /// One APRS setting changed in place, then kept and sent as [`App::set_aprs`] does: the menu's many arms
+    /// pass a plain `fn` each, so none of them copies the whole block twice (size review, Nov 23, 2026).
+    #[inline(never)]
+    pub(crate) fn edit_aprs(&mut self, d: i32, f: fn(&mut AprsCfg, i32)) {
+        f(&mut self.aprs, d);
         self.aprs_st |= DIRTY;
         if self.aprs_c() {
             self.send_slot(APRS_SLOT);
@@ -744,16 +899,21 @@ impl App {
             return Err("Off the grid: APRS takes 5 kHz steps");
         }
         let f5k = if f == region_freq(self.set.region()) { 0 } else { (f / 500) as u16 };
-        self.set_aprs(AprsCfg { f5k, ..self.aprs });
+        self.edit_aprs(f5k as i32, |c, v| c.f5k = v as u16);
         Ok(())
     }
 
     /// 0 5 6 1 by the knob.
     pub(crate) fn step_beacon(&mut self, d: i32) {
         let at = if self.aprs.smart() { DROPPED } else { self.aprs.mode() as usize };
-        let i = (at as i32 + d).rem_euclid(BEACON_STEPS as i32) as usize;
+        let mut i = (at as i32 + d).rem_euclid(BEACON_STEPS as i32) as usize;
+        // APRS-29.2: a tracker always beacons, so Tracker's steps skip off and manual
+        let dir = if d < 0 { -1 } else { 1 };
+        while self.set.aprs_select() == 1 && i < TIMED {
+            i = (i as i32 + dir).rem_euclid(BEACON_STEPS as i32) as usize;
+        }
         let m = if i == DROPPED { SMART } else { i };
-        self.set_aprs(AprsCfg { beacon: m as u8, ..self.aprs });
+        self.edit_aprs(m as i32, |c, v| c.beacon = v as u8);
     }
 
     /// "Off", "Manual", "Every 10 min", "Smart".

@@ -28,10 +28,10 @@ pub enum Mode {
     Rad950,
     /// RTCW ("Radtel CW") HF CW mode: SI4732 narrow SSB RX + BK4829 DAC2-shaped CW TX.
     Rtcw,
-    /// VHF ACARS flight tracker mode: BK4829 chip 0 AM RX + 2400 bps MSK decoder.
-    Acars,
     /// HF/VHF RFI Hunter mode: SI4732/BK4829 sweep + ranked harmonic foxhunt.
     Rfi,
+    /// ACARS (ACARS-11): the VHF chip on the chosen frequency, for the decoder.
+    Acars,
 }
 
 /// One remembered hit: what (a frequency, or a tone word), when it was last heard and when that stop began
@@ -87,6 +87,12 @@ pub struct RadioUi {
     pub ssb_patch: bool,
     /// The slot keyed (3 = HF), if any.
     pub keyed: Option<u8>,
+    /// TX-24.1: a data key-up (APRS, SSTV) asked for and not yet let go: the broadcast stops for it as for PTT.
+    pub data_keyed: bool,
+    /// TX-50: the Radio task's refusal count ([`ferrite_core::msg::TxLive::refusals`]) last seen, and as it was at
+    /// the last key-up: only a refusal after that ends a transmission.
+    pub refusals_seen: u8,
+    pub refusals_at_key: u8,
     pub mode: Mode,
     /// When the timed screen up now began (transmit, emergency prompt, tone search), or ends.
     pub t0: u32,
@@ -134,6 +140,13 @@ pub struct RadioUi {
     /// MODE-3: when the lease on the running mode was last renewed, and the Radio task's count of modes it
     /// stopped itself as last seen.
     pub lease_at: u32,
+    /// ACARS-11: the frequency last sent to the Radio task (0: none), and ACARS-11.1's bench override (0: none).
+    pub acars_sent: Freq10,
+    pub acars_test: Freq10,
+    /// ACARS-12: the scan SIDE2 started on the ACARS screen.
+    pub acars_scan: Option<crate::acars::Scan>,
+    /// ACARS-3.2: the frequency picked when it is one of your own, as read from the store (0: not read yet).
+    pub acars_own_f: Freq10,
     pub lease_drops: u8,
     /// BCR-22: the slot playing broadcast FM, and the slots in the broadcast band as last seen (one coming in
     /// takes the broadcast).
@@ -159,6 +172,9 @@ impl RadioUi {
             batt_cut: false,
             ssb_patch: false,
             keyed: None,
+            data_keyed: false,
+            refusals_seen: 0,
+            refusals_at_key: 0,
             mode: Mode::Off,
             t0: 0,
             centre: 0,
@@ -171,6 +187,10 @@ impl RadioUi {
             seen_freq: None,
             freq_at: 0,
             lease_at: 0,
+            acars_sent: 0,
+            acars_test: 0,
+            acars_scan: None,
+            acars_own_f: 0,
             lease_drops: 0,
             zones: 0,
             act: [0; SLOTS],
@@ -264,6 +284,53 @@ impl App {
         self.radio.ssb_patch = dev.selftest.ssb_patch;
     }
 
+    /// MODE-1: the nearest mode screen's mode, up or under the screen up, keyed or not (PWR-24.4: none of
+    /// Low Power Mode's).
+    fn screen_mode(&self) -> Option<Mode> {
+        let under = self.back.iter().rev().flatten().copied();
+        for s in core::iter::once(self.screen).chain(under) {
+            return Some(match s {
+                // PWR-24.4: no scope, counter, tone search, broadcast, HF mode or crossband in Low Power Mode
+                Screen::Scope(_) | Screen::Counter(_) | Screen::ToneSearch(_) if self.low_power() => continue,
+                Screen::Scope(_) => Mode::Scope,
+                Screen::ToneSearch(_) => Mode::Tone,
+                Screen::Counter(_) => Mode::Counter,
+                Screen::Hf(_) | Screen::Crossband(_) | Screen::Sat(_) | Screen::Rad950(_) | Screen::Rtcw(_) | Screen::Rfi(_) if self.low_power() => continue, // PWR-24.4 (ferrite#133)
+                Screen::Hf(_) => Mode::Hf,
+                Screen::Sat(_) => Mode::Sat,
+                Screen::Rad950(_) => Mode::Rad950,
+                Screen::Rtcw(_) => Mode::Rtcw,
+                Screen::Rfi(_) => Mode::Rfi,
+                // ACARS-11: receive only; not in Low Power Mode (PWR-24.4: the capture runs throughout)
+                Screen::Acars(_) if self.low_power() => continue,
+                Screen::Acars(_) => Mode::Acars,
+                Screen::Crossband(_) if self.radio.xb_on => Mode::Xb,
+                _ => continue,
+            });
+        }
+        None
+    }
+
+    /// TX-51 (HF-6, SCOPE-13, SAT-14; ferrite#131): automatic transmissions (APRS frames, KISS) wait while HF
+    /// mode, the band scope, the counter, tone search or the satellite screen runs, also through a person's
+    /// key-up (which stops the mode meanwhile). Home's scope strip doesn't hold them (it stops for the key-up).
+    pub fn auto_tx_paused(&self) -> bool {
+        self.auto_tx_pause().is_some()
+    }
+
+    /// [`App::auto_tx_paused`]'s mode, named for a toast (TX-51.3: "KISS not sent: HF mode").
+    pub fn auto_tx_pause(&self) -> Option<&'static str> {
+        let name = |m| match m {
+            Mode::Hf => Some("HF mode"),
+            Mode::Scope => Some("band scope"),
+            Mode::Counter => Some("counter"),
+            Mode::Tone => Some("tone search"),
+            Mode::Sat => Some("satellites"),
+            _ => None,
+        };
+        name(self.radio.mode).or_else(|| self.screen_mode().and_then(name)).or_else(|| self.sat_open().then_some("satellites"))
+    }
+
     /// MODE-1: the exclusive mode the radio should be in now, from the screen, what BACK returns to and the
     /// settings: the nearest mode screen up or under the screen up (a scope's typed centre, HF mode's recent list or
     /// save keep their mode), else home's scope strip (single + scope layout) once the active frequency has
@@ -273,38 +340,28 @@ impl App {
     /// and the crossband repeater (XB-14, held through local PTT) keep running; the others stop before the
     /// key-up (BCR-16, SCOPE-12). Screens never start or stop a mode themselves: [`App::reconcile_mode`] does.
     pub(crate) fn wanted_mode(&self) -> Mode {
-        let keyed = self.radio.keyed.is_some();
-        let under = self.back.iter().rev().flatten().copied();
-        for s in core::iter::once(self.screen).chain(under) {
-            let m = match s {
-                // PWR-24.4: no scope, counter, broadcast, HF mode or crossband in Low Power Mode
-                Screen::Scope(_) | Screen::Counter(_) if self.low_power() => continue,
-                Screen::Scope(_) => Mode::Scope,
-                Screen::ToneSearch(_) => Mode::Tone,
-                Screen::Counter(_) => Mode::Counter,
-                Screen::Hf(_) | Screen::Crossband(_) | Screen::Rad950(_) | Screen::Rtcw(_) | Screen::Acars(_) | Screen::Rfi(_) if self.low_power() => continue,
-                Screen::Hf(_) => Mode::Hf,
-                Screen::Sat(_) => Mode::Sat,
-                Screen::Rad950(_) => Mode::Rad950,
-                Screen::Rtcw(_) => Mode::Rtcw,
-                Screen::Acars(_) => Mode::Acars,
-                Screen::Rfi(_) => Mode::Rfi,
-                Screen::Crossband(_) if self.radio.xb_on => Mode::Xb,
-                _ => continue,
-            };
-            return if keyed && !matches!(m, Mode::Hf | Mode::Xb | Mode::Sat | Mode::Rad950 | Mode::Rtcw | Mode::Acars | Mode::Rfi) { Mode::Off } else { m };
+        let keyed = self.radio.keyed.is_some() || self.radio.data_keyed; // TX-24.1: a data key-up too
+        if let Some(m) = self.screen_mode() {
+            return if keyed && !matches!(m, Mode::Hf | Mode::Xb | Mode::Sat | Mode::Rad950 | Mode::Rtcw | Mode::Rfi) { Mode::Off } else { m };
         }
         if keyed || self.low_power() {
             return Mode::Off; // TX-24: the broadcast stops before the key-up and starts again after; PWR-24.4
         }
         let rested = self.radio.seen_freq.is_some() && self.now.wrapping_sub(self.radio.freq_at) >= STRIP_REST_MS;
-        if self.screen == Screen::Home && self.set.layout == 1 && rested && !self.strip_blocked() {
+        if matches!(self.screen, Screen::Home) && self.set.layout == 1 && rested && !self.strip_blocked() && !self.strip_paused {
             Mode::Strip
         } else if self.radio.bcast.is_some() {
             Mode::Fm
         } else {
             Mode::Off
         }
+    }
+
+    /// MODE-2 settled: the mode running is the one wanted. True after every tick; the simulator's crash hunts
+    /// (`sim/tests/sweep.rs`, `monkey.rs`) check it after every input.
+    #[doc(hidden)]
+    pub fn mode_settled(&self) -> bool {
+        self.wanted_mode() == self.radio.mode
     }
 
     /// MODE-2: bring the radio to [`App::wanted_mode`]: the running mode's stop, then the wanted one's start,
@@ -340,6 +397,15 @@ impl App {
                 self.out.push(RadioCmd::Lease); // a queued command renews it as well (MODE-3)
             }
             self.radio.lease_at = self.now;
+        }
+        // ACARS-3, ACARS-11: ◀▶ picked another frequency: retuned (it renews the lease too)
+        if self.radio.mode == Mode::Acars {
+            let f = self.acars_freq();
+            if f != 0 && f != self.radio.acars_sent {
+                self.radio.acars_sent = f;
+                self.out.push(RadioCmd::AcarsRx(f));
+                self.radio.lease_at = self.now;
+            }
         }
         if fm && !self.radio.fm_on {
             let f = self.fm_freq();
@@ -377,11 +443,27 @@ impl App {
             Mode::Counter => self.out.push(RadioCmd::Counter(true)),
             Mode::Fm => {} // the broadcast's start is the reconciler's (MODE-5)
             Mode::Hf => super::hf::send(self),
-            Mode::Sat => self.sat_start(),
+            Mode::Sat => {
+                self.sat_start();
+                // SAT-25: the downlink starts open (no squelch), as satellites are worked on any radio; SIDE1 puts
+                // the squelch on (the monitor latch, SQL-9.4), and leaving the mode takes it off again.
+                let a = self.active;
+                if self.monitor & 1 << a == 0 {
+                    self.monitor |= 1 << a;
+                    self.out.push(RadioCmd::Monitor { slot: a, on: true });
+                }
+            }
             Mode::Rad950 => self.rad950_start(),
             Mode::Rtcw => self.rtcw_start(),
-            Mode::Acars => self.acars_start(),
             Mode::Rfi => self.rfi_start(),
+            Mode::Acars => {
+                // ACARS-3.2: one of your own isn't known until the store is read (the next turn); it goes then
+                let f = self.acars_freq();
+                self.radio.acars_sent = f;
+                if f != 0 {
+                    self.out.push(RadioCmd::AcarsRx(f));
+                }
+            }
             Mode::Xb => {
                 super::xb::send_start(self);
                 self.radio.xb_log = Some(super::xb::XbLog { on: true, by: self.radio.xb_by, why: 0 }); // XB-20.6
@@ -407,11 +489,23 @@ impl App {
             Mode::Counter => self.out.push(RadioCmd::Counter(false)),
             Mode::Fm => {} // the broadcast's stop is the reconciler's (MODE-5)
             Mode::Hf => self.out.push(RadioCmd::Hf { freq: self.set.hf.freq, mode: self.set.hf.mode, on: false }),
-            Mode::Sat => self.out.push(RadioCmd::SatRx(0)),
+            Mode::Sat => {
+                self.out.push(RadioCmd::SatRx(0));
+                // SAT-25: no monitor left latched on home by the satellite screen's open downlink
+                if self.monitor & 1 << a != 0 {
+                    self.monitor &= !(1 << a);
+                    self.out.push(RadioCmd::Monitor { slot: a, on: false });
+                }
+            }
             Mode::Rad950 => self.rad950_stop(),
             Mode::Rtcw => self.rtcw_stop(),
-            Mode::Acars => self.acars_stop(),
             Mode::Rfi => self.rfi_stop(),
+            Mode::Acars => {
+                self.radio.acars_sent = 0;
+                self.radio.acars_scan = None; // ACARS-12: a scan ends with the screen
+                self.radio.acars_own_f = 0; // ACARS-3.2: read again next time
+                self.out.push(RadioCmd::AcarsRx(0));
+            }
             Mode::Xb => {
                 self.out.push(RadioCmd::Crossband(None));
                 if self.radio.xb_by & super::xb::LISTEN != 0 {
@@ -472,7 +566,8 @@ impl App {
             }
         }
         for (i, s) in live.slots.iter().enumerate() {
-            if s.squelch_open {
+            if s.carrier {
+                // SQL-13.1: heard is a carrier, not level 0's noise
                 self.radio.act[i] |= 1;
             }
         }

@@ -10,12 +10,19 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod acars;
+pub mod acarsrx;
 pub mod acc;
+pub mod airlines;
 pub mod audio;
+pub mod audioout;
 pub mod battery;
+pub mod flashstats;
 pub mod chipid;
+pub mod chipown;
 pub mod clocktree;
 pub mod cmdq;
+pub mod screenpwm;
 pub mod sha256;
 pub mod rad950;
 pub use urtcw;
@@ -45,6 +52,7 @@ pub mod memmap;
 pub mod msg;
 pub mod name;
 pub mod part;
+pub mod pagerrx;
 pub mod path;
 pub mod rawaudio;
 pub mod rxmeter;
@@ -61,6 +69,9 @@ pub mod sat;
 pub mod scan;
 pub mod settle;
 pub mod softsq;
+pub mod sstv;
+/// The SSTV codec, for the App and the firmware.
+pub use usstv;
 pub mod aprssq;
 pub mod sqcal;
 pub mod sweephold;
@@ -88,6 +99,12 @@ pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub const BUILD: &str = env!("FERRITE_BUILD");
 /// The pinned sibling `rad950` (`urad950`) git commit this firmware was built against (build.rs).
 pub const RAD950_BUILD: &str = env!("RAD950_BUILD");
+
+/// SELF-5.1 (decision 466): built by FerriteFW's release workflow, the only build that sets `FERRITE_OFFICIAL=1`
+/// (build.rs). Everything else (a local build, a bench build, a fork's) says "Unofficial" on About, in `ui radio`
+/// and in the link's build byte ([`link::build::UNOFFICIAL`]). A marker, not a lock: the names policy
+/// (TRADEMARKS.md) is what keeps a modified build from passing as Ferrite.
+pub const OFFICIAL: bool = cfg!(ferrite_official);
 
 /// Set by the simulators' screenshot tests, so pictures don't change with every commit: [`build`] then reads
 /// "0000000".

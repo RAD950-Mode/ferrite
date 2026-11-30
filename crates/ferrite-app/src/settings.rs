@@ -97,6 +97,8 @@ const _: () = assert!(TIME_ZONES[TZ_DEFAULT as usize] == 0);
 pub const CLOCKS: [&str; 2] = ["24 h", "12 h"];
 /// 0 2 6 2, FM AGC: 0 is Auto, 1-10 fixed gain (0-36 dB in 4 dB steps).
 pub const AGC_MAX: u8 = 10;
+/// 0 1 3's choices: Off, then every 1 to 5 s (the priority check's period, SCAN).
+pub const SCAN_PRIOS: u8 = 6;
 pub const UNITS: [&str; 3] = ["Metric", "Imperial", "Nautical"];
 pub const LAYOUTS: [&str; 3] = ["Watch", "Single + scope", "Watch + activity"];
 pub const THEMES: [&str; 4] = ["Dark", "Daylight", "Night red", "Cyberpunk"];
@@ -110,6 +112,15 @@ pub const BOOT_SCREENS: [&str; 2] = ["Logo", "Owner card"];
 pub const CABLE_PORTS: [&str; 3] = ["Auto", "Link", "Terminal"]; // KISS on the cable is 0 5 8 alone (decision 386)
 /// 0 5 8's values (KISS-6): which port is the KISS TNC.
 pub const KISS_PORTS: [&str; 3] = ["Off", "Cable", "Bluetooth"];
+/// 0 5 3's values (APRS-29.2): what slot C does for APRS. Off, Tracker (beacons only), On (APRS mode), KISS (a TNC
+/// for an app, on 0 5 8's port).
+/// 0 4 2 5 (DEC-23): the speeds the chip's modem receives.
+pub const PAGER_SPEEDS: [&str; 2] = ["1200", "2400"];
+pub const APRS_MODES: [&str; 5] = ["Off", "Tracker", "On", "KISS", "Pager"];
+/// DEC-20: 0 5 3's values as Pager's toast names what it turned off.
+pub const APRS_WAS: [&str; 5] = ["", "Tracker", "APRS", "KISS", ""];
+/// 0 5 8's values (KISS-6.1): the KISS port, by `kiss_port`'s numbers (1 cable, 2 Bluetooth).
+pub const KISS_VIA: [&str; 2] = ["Cable", "Bluetooth"];
 /// 0 5 9 7 (WATCH-17.3, decision 295): who wins a chip shared with the APRS slot. 0, the default, APRS first.
 pub const APRS_SHARE: [&str; 2] = ["APRS first", "A\u{b7}B first"];
 
@@ -150,7 +161,11 @@ pub struct Settings {
     pub pin_mode: u8,
     pub pin: u32,
     pub pin_len: u8,
-    /// Not settings: wrong PINs so far, and the wait's end in seconds of app time (0 none: PIN-3).
+    /// Not settings, but kept with them so a power cycle doesn't undo them (PIN-3, decision 498): wrong PINs so
+    /// far, and the wait owed in seconds (0 none; at most the rule's 30 s, so an older record's end time in
+    /// seconds of uptime reads as a full wait, never more). Set at the third miss and cleared once the wait has
+    /// run with the radio on: never written while it counts down (flash wear), so a power cycle meanwhile owes
+    /// the whole wait again.
     pub pin_misses: u8,
     pub pin_wait: u16,
     /// 0 9 2 1.
@@ -166,6 +181,8 @@ pub struct Settings {
     pub pocsag_on: bool,
     pub pocsag_freq: Freq10,
     pub pocsag_cap: u32,
+    /// 0 4 2 5 (DEC-23): the pager speed, an index into [`PAGER_SPEEDS`] (1200, DAPNET's, or 2400).
+    pub pocsag_fast: u8,
     /// 0 4 4 (DEC-7): a toast for each decoder hit (pages and the other decoders); off, they only go to the
     /// event log and the inbox count.
     pub popups: bool,
@@ -179,7 +196,8 @@ pub struct Settings {
     pub vox: bool,
     pub vox_level: u8,
     pub vox_tail: u8,
-    /// 0 8 3 (VOX-15): Mic gain 1-9, 5 stock's default REG_7D.
+    /// 0 8 3 (VOX-15): Mic gain 1-12 (10 to 12 the pre-emphasis gain, VOX-15.3), 8 (0x3A) the default: 9 (REG_7D's top) left loud talkers on a hot mic
+    /// within 2 dB of NFM's limit (clear, Nov 22, 2026; decision 436).
     pub mic_gain: u8,
     /// 0 8 1 (TX-30): the transmit timeout in 30 s steps, 1-20 (30-600 s; stock's TOT counts 30 s too).
     pub tx_timeout: u8,
@@ -317,9 +335,24 @@ pub struct Settings {
     /// 0 9 9 4: the MCU clock (PWR-26.5): false Dynamic (24 MHz at rest, the build's speed while something needs
     /// it), true Fixed (always the build's speed, as before the governor).
     pub mcu_fixed: bool,
-    /// 0 9 5: who decides the squelch (SQL-18, decision 269): false the software squelch (the default), true the
-    /// chip's own, stock's way.
-    pub sq_chip: bool,
+    /// 0 9 5: who decides the squelch: false the chip's own with stock's debounce (the default since SQL-18.7),
+    /// true the software squelch (SQL-18, decision 269). Stored at the record's end (SQL-18.3): every radio coming
+    /// from 0.9.4, whatever it had, reads the default, Chip.
+    pub sq_soft: bool,
+    /// VOX-15.1 (decision 436): the record was written by 0.9.6 or later. False after loading an older one, whose
+    /// Mic gain at the old default (5) then goes to the new one (8): those radios were the quiet ones.
+    pub mic_v2: bool,
+    /// ACARS-3 (on trial): the ACARS frequency, an index into [`crate::acars::FREQS`] (◀▶ on the ACARS screen), or
+    /// [`crate::acars::SLOT`] for the active slot's frequency (ACARS-3.1), or one of your own (ACARS-3.2: from
+    /// [`crate::acars::OWN_BASE`], the store's list). Stored at the record's end: an older record reads the default,
+    /// 131.550.
+    pub acars_freq: u8,
+    /// ACARS-4.2 (on trial): the ACARS list shows only messages with text (* on the list). A bit of its own after
+    /// scan_tx's: an older record reads all shown.
+    pub acars_text: bool,
+    /// 0.9.4's 0 9 5 (`sq_chip`, true = the chip), kept in its stored place so the fields after it stay put; read
+    /// and ignored.
+    pub sq_chip_old: bool,
     /// 0 5 9 6: C starts muted in APRS mode (APRS-2, APRS-15.2); \* on C in APRS mode flips it.
     pub aprs_mute: bool,
     /// 0 4 3 DTMF decode (DEC-6): the digits heard on a slot's card.
@@ -333,6 +366,14 @@ pub struct Settings {
     pub sat_min_el: u8,
     /// 0 5 9 8 Decode log (APRS-56): each packet heard but not decoded goes to the event log. Off by default.
     pub decode_log: bool,
+    /// 0 5 3 (APRS-29.2): Tracker, timed or smart beacons only on slot C, with APRS mode and KISS off.
+    pub tracker: bool,
+    /// 0 5 8 (KISS-6.1): the KISS port 0 5 3's KISS uses, 1 cable or 2 Bluetooth ([`KISS_VIA`]); kept while KISS is off.
+    pub kiss_via: u8,
+    /// BOOT-19 (decision 469): the tool open at the last power off, 1 + its index in [`crate::TOOLS`], 0 none
+    /// (home). Set only as the radio turns off, so it costs no write of its own. Stored at the record's end: an
+    /// older record reads 0, home.
+    pub resume_tool: u8,
 }
 
 /// 0 7 9's choices, seconds (0 never; MENU-28) and names. 30 s by default.
@@ -369,6 +410,8 @@ pub const TONE_LEVELS: [&str; 3] = ["Low", "Normal", "High"];
 pub const BACKLIGHT_TIMES: [u16; 9] = [0, 5, 10, 15, 30, 60, 120, 300, 600];
 /// 0 7 4 4's values (DISP-15).
 pub const WAKE_ON: [&str; 3] = ["Keys", "Keys and RX", "Keys, RX and TX"];
+/// The daylight theme's index in [`THEMES`] (HOME-17: the quick menu's PTT B steps to it after night red).
+pub const DAYLIGHT: u8 = 1;
 /// The night red theme's index in [`THEMES`] (DISP-23: its own brightness).
 pub const NIGHT_RED: u8 = 2;
 /// 0 7 4 5's values.
@@ -441,6 +484,31 @@ impl Settings {
         self.kiss_on_cable() || self.kiss_on_bt() && self.bt
     }
 
+    /// KISS-6.1: the port 0 5 3's KISS uses: the one in use, else the one kept (Bluetooth by default).
+    pub fn kiss_port_kept(&self) -> u8 {
+        match (self.kiss_port, self.kiss_via) {
+            (1 | 2, _) => self.kiss_port,
+            (_, 1 | 2) => self.kiss_via,
+            _ => 2,
+        }
+    }
+
+    /// 0 5 3 (APRS-29.2): an index into [`APRS_MODES`]: KISS, then APRS mode, then Tracker (a record from before the
+    /// selector with both KISS and APRS mode on shows KISS, which was the one running).
+    pub fn aprs_select(&self) -> u8 {
+        if self.kiss_port != 0 {
+            3
+        } else if self.aprs_mode {
+            2
+        } else if self.pocsag_on {
+            4 // DEC-20
+        } else if self.tracker {
+            1
+        } else {
+            0
+        }
+    }
+
     pub const DEFAULT: Settings = Settings {
         callsign: Text::EMPTY,
         owner: [Text::EMPTY; 3],
@@ -468,6 +536,7 @@ impl Settings {
         pocsag_on: false,
         pocsag_freq: 43_998_750,
         pocsag_cap: 0,
+        pocsag_fast: 0,
         popups: true,
         key_beep: true,
         beep_vol: 2,
@@ -475,7 +544,7 @@ impl Settings {
         vox: false,
         vox_level: 5,
         vox_tail: 3,
-        mic_gain: 5,
+        mic_gain: 8,
         tx_timeout: 4,
         fm_sleep: 0,
         brightness: 7,
@@ -540,23 +609,42 @@ impl Settings {
         smeter_dbm: false,
         ch_display: 0,
         scan_down: false,
-        scan_return_hit: false,
+        scan_return_hit: true, // SCAN-6: stopping stays on what the scan found (decision 434)
         msg_vol: 3,
         mcu_fixed: false,
-        sq_chip: false,
+        sq_soft: false,
+        mic_v2: true,
+        acars_freq: 0,
+        acars_text: false,
+        sq_chip_old: false,
         aprs_mute: true,
         dtmf_rx: true,
         aprs_share: 0,
         local: crate::local::DEFAULT_RANGE,
         sat_min_el: SAT_MIN_EL_START,
         decode_log: false,
+        tracker: false,
+        kiss_via: 2,
+        resume_tool: 0,
     };
 
     /// Values a stored or linked record may hold out of range, brought back in (load_settings, the link's
     /// settings write). FM AGC (0 2 6 2) is 0-10 and the clock (0 6 6) 0-1; the menu multiplies both in a u8,
     /// which overflowed on a bad record (found in the settings table refactor). Most other list
     /// settings are read modulo their list and need nothing here.
+    /// VOX-15.1 (decision 436): after loading a record from before 0.9.6 (`mic_v2` still false, as the loader set it),
+    /// a Mic gain left at the old default 5 becomes the new default 8; any other choice stays.
+    pub fn mic_upgrade(&mut self) {
+        if !self.mic_v2 {
+            if self.mic_gain == 5 {
+                self.mic_gain = Self::DEFAULT.mic_gain;
+            }
+            self.mic_v2 = true;
+        }
+    }
+
     pub fn sanitize(&mut self) {
+        self.fixed = self.fixed.on_globe(); // GPS-3.2: a damaged or remote record's position kept on the globe
         // Decision 386: 0 9 2 3's KISS (3) did what 0 5 8 on Cable does: a radio saved with it keeps KISS on the cable
         if self.cable_port == 3 {
             (self.cable_port, self.kiss_port) = (0, 1);
@@ -564,13 +652,21 @@ impl Settings {
         if self.cable_port as usize >= CABLE_PORTS.len() {
             self.cable_port = Self::DEFAULT.cable_port;
         }
+        // a damaged record's scan priority period: shown as "Every 195 s" and sent to the scan as it was (found by
+        // fuzzing the settings record)
+        if self.scan_prio >= SCAN_PRIOS {
+            self.scan_prio = Self::DEFAULT.scan_prio;
+        }
+        if self.acars_freq > crate::acars::OWN_END {
+            self.acars_freq = Self::DEFAULT.acars_freq;
+        }
         if self.fm_agc > AGC_MAX {
             self.fm_agc = Self::DEFAULT.fm_agc;
         }
         if self.clock as usize >= CLOCKS.len() {
             self.clock = Self::DEFAULT.clock;
         }
-        if !(1..=9).contains(&self.mic_gain) {
+        if !(1..=ferrite_core::vox::MIC_MAX).contains(&self.mic_gain) {
             self.mic_gain = Self::DEFAULT.mic_gain;
         }
         if !(1..=20).contains(&self.tx_timeout) {
@@ -608,6 +704,11 @@ impl Settings {
     /// WATCH-6: how long # pauses watch, seconds (0 1 6 1).
     pub fn pause_s(&self) -> u16 {
         PAUSE_TIMES_S[(self.pause_time as usize).min(PAUSE_TIMES_S.len() - 1)]
+    }
+
+    /// WATCH-6: the pause as 0 1 6 1 shows it ("30 s", "1 min", "5 min"), for the toast.
+    pub fn pause_name(&self) -> &'static str {
+        PAUSE_TIME_NAMES[(self.pause_time as usize).min(PAUSE_TIME_NAMES.len() - 1)]
     }
 
     /// APRS-6.2: the message sound's DAC level.

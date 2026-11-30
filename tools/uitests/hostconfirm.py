@@ -17,7 +17,7 @@ from .chips import AWAKE, QUIET_UHF, QUIET_VHF, cal_sector, quiet, samples, set_
 from .core import test
 from .restart import clear_pin_lock, pin_lock, set_pin_lock, the_pin  # noqa: F401 (clear_pin_lock: pin_lock's)
 
-ASLEEP_37, AWAKE_37 = 0x1D00, 0x9D1F  # PWR-5
+ASLEEP_37, AWAKE_37 = 0x1D00, 0x9F1F  # PWR-5: awake and receiving, the receive set-up's (SQL-18.9)
 TARGET = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target")
 
 
@@ -122,7 +122,7 @@ def installed_image_matches_its_btf(t):
 BUILT = {fl.HELLO, fl.INFO, fl.AUTH, fl.READ, fl.WRITE, fl.DELETE, fl.BEGIN, fl.END, fl.SLOT, fl.BAUD, fl.REBOOT,
          fl.KEY, fl.CMD, fl.MORE, fl.UI, fl.USED, fl.READ_MANY, fl.WRITE_MANY, fl.LOG_READ,
          fl.SUBSCRIBE, fl.HEARD, fl.MSGS, fl.MSG_SEND, fl.MSG_STOP, fl.MSG_DELETE, fl.AUDIO, fl.STREAM, fl.Z,
-         0x60, fl.DATA_READ, fl.DATA_WRITE, fl.CLOCK, fl.STATE, fl.TUNE, fl.BEACON, fl.PHONE_POS}
+         0x60, fl.DATA_READ, fl.DATA_WRITE, fl.CLOCK, fl.STATE, fl.TUNE, fl.BEACON, fl.PHONE_POS, fl.SSB_WRITE}
 # EVENT (0x51): radio to PC only. 0x60 STOCK_RESTORE (decision 261): calibration and the update area are refused by
 # ferrite_core::restore::allowed (host-tested), and it is cable only (refused here). DATA_READ and DATA_WRITE (LINK-59,
 # LINK-60, decision 333): calibration and the update area refused by ferrite_core::link::data::allowed, checked below.
@@ -130,6 +130,8 @@ BUILT = {fl.HELLO, fl.INFO, fl.AUTH, fl.READ, fl.WRITE, fl.DELETE, fl.BEGIN, fl.
 # BEACON (LINK-69): the APRS task's beacon now, as the radio's own; it writes nothing.
 # PHONE_POS (LINK-72): the phone's position, kept in RAM for GPS-3.1; it writes nothing.
 # CLOCK (LINK-65, decision 340): the clock only, never a store write.
+# SSB_WRITE (LINK-73, decision 457): the SI4732's SSB patch into its own region (HF-18) only, and only the known stock
+# patch's hash; never calibration or the update area.
 
 
 @test("LINK-3", "SAFE-5", "TERM-8", pages=("Home",))
@@ -200,7 +202,7 @@ def battery_save_off_keeps_the_receiver_on(t):
 @test("PWR-3", "PWR-5", needs=("bench",), where="radio", pages=("Home",))
 def key_wakes_then_the_sleep_registers(t):
     """Battery Save Level 1, watch off, A on 2 m: a key press holds the VHF chip receiving for 10 s, then it cycles
-    about 300 ms on, 300 ms off (PWR-3); REG_37 reads 0x1D00 and 0x9D1F in turn, nothing else (PWR-5)."""
+    about 300 ms on, 300 ms off (PWR-3); REG_37 reads 0x1D00 and 0x9F1F in turn, nothing else (PWR-5)."""
     t.bench()
     stopped = quiet(t, bsave="Level 1")
     try:
@@ -230,7 +232,7 @@ def key_wakes_then_the_sleep_registers(t):
         s37 = samples(lambda: t.bk(0, 0x37), 6)
         seen = sorted({v for _, v in s37})
         t.note(f"REG_37 read {len(s37)} times: {[f'0x{v:04X}' for v in seen]}")
-        t.eq(seen, sorted([ASLEEP_37, AWAKE_37]), "REG_37: 0x1D00 asleep and 0x9D1F awake in turn, nothing else")
+        t.eq(seen, sorted([ASLEEP_37, AWAKE_37]), "REG_37: 0x1D00 asleep and 0x9F1F awake in turn, nothing else")
     finally:
         t.put_back(stopped)
 
@@ -238,7 +240,7 @@ def key_wakes_then_the_sleep_registers(t):
 @test("BCR-20", needs=("bench",), where="radio", pages=("Home", "Fm", "Hf"))
 def si_inputs_on_each_receiver(t):
     """PA7/PC5: 1/0 while the BK4829 radio has the antenna once the SI4732 has been used (0/0 from boot until then,
-    as stock), 0/0 for FM broadcast, 1/1 for HF mode's AM (the LNA path)."""
+    as stock), 0/0 for FM broadcast (slot A tuned into the band), 1/1 for HF mode's AM (the LNA path)."""
     t.bench()
     from .modes import HfVfo, hf_mode, hf_type
     stopped = quiet(t)
@@ -251,9 +253,12 @@ def si_inputs_on_each_receiver(t):
         # only on leaving broadcast): 0/0 before any broadcast since power-on, 1/0 after.
         first = (t.pin("PA7"), t.pin("PC5"))
         t.check(first in ((1, 0), (0, 0)), "home on 2 m: PA7/PC5 1/0 (0/0 before the SI4732's first use)", first)
-        t.keys("MENU 0 2 6")
+        # BCR-1 (decision 352): no FM screen; a slot tuned into the band is the broadcast receiver
+        t.cmd("slot A vfo 101.1")
+        t.home()
         time.sleep(1.0)
         t.eq((t.pin("PA7"), t.pin("PC5")), (0, 0), "FM broadcast: PA7/PC5 0/0")
+        t.cmd(f"slot A vfo {QUIET_VHF}")
         t.home()
         time.sleep(0.5)
         t.eq((t.pin("PA7"), t.pin("PC5")), (1, 0), "home after FM: PA7/PC5 1/0")
@@ -321,7 +326,7 @@ def channel_squelch_override(t):
 
 @test("TSRCH-8", "DEC-1", "SAFE-16", pages=("Counter", "Home"))
 def counter_and_decoders_never_key(t):
-    """The frequency counter (hold SIDE2) and a decoder running (the pager, 0 4 2 1) only receive: the radio's own
+    """The frequency counter (hold SIDE2) and a decoder running (the pager, 0 4 2 2 Decode) only receive: the radio's own
     keyed state stays idle throughout (`status`)."""
     t.home()
     u = t.press("SIDE2", long=True)
@@ -332,11 +337,12 @@ def counter_and_decoders_never_key(t):
         keyed.add(fl.parse_status(t.r.status_text())["keyed"])
     t.eq(keyed, {None}, "the counter: never keyed")
     t.home()
-    t.set("0 4 2 1", "On")
+    t.set("0 4 2 2", "On")
     end = time.time() + 3
     keyed = set()
     while time.time() < end:
         keyed.add(fl.parse_status(t.r.status_text())["keyed"])
+    t.set("0 4 2 2", "Off")
     t.eq(keyed, {None}, "the pager decoding: never keyed")
 
 

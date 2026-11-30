@@ -102,22 +102,33 @@ impl Radio {
     pub(super) fn scope_tick(&mut self, now: u32) {
         let Some(mut sc) = self.scope.take() else { return };
         let chip = sc.chip;
+        // SQL-9.4: a latched or held monitor on the strip's slot holds it there, open, as on home without the strip
+        // (it was ignored: monitor worked only once a menu stopped the strip). Not while the slot is muted or off.
+        // SQL-13.2: level 0 likewise (always open: the strip stays on the slot, as on home without it).
+        let silenced = |s: u8| (self.user_mute | self.user_off) & 1 << s != 0;
+        let monitored = sc.home.is_some_and(|s| self.monitor & 1 << s != 0 && !silenced(s));
+        let held = sc.home.is_some_and(|s| ferrite_core::softsq::strip_held(self.monitor & 1 << s != 0, self.slots[s as usize % SLOTS].sq, silenced(s)));
         if sc.listen != 0 {
             let mut bk = self.chip(chip);
             let (st, rssi) = (bk.status(), bk.rssi_dbm());
-            let open = st.squelch_open;
+            let open = st.squelch_open || held;
             let mut heard = open;
             if let Some(s) = sc.home {
                 // MODE-5: the strip held on its slot's frequency: that slot's tone and quick mute (HOME-15) decide
                 // the audio, its card shows it; HOLD_CLOSED closed polls and the sweep goes on where it was.
                 let i = s as usize % SLOTS;
-                heard = self.slots[i].toned(open, &st) && self.user_mute & 1 << s == 0;
+                // SQL-13.2: level 0 holds the strip here (in `held`), open, its tone still deciding the audio
+                heard = monitored || self.slots[i].toned(open, &st) && self.user_mute & 1 << s == 0;
                 sc.closed = if open { 0 } else { sc.closed + 1 };
                 if sc.closed >= HOLD_CLOSED {
                     sc.listen = 0;
                 }
                 let l = &mut self.live.slots[i];
-                (l.squelch_open, l.rssi) = (open, if open { rssi } else { rssi.min(-121) });
+                // SQL-12.4: home's meter shows the level while open or monitored, else empty; the squelch screen
+                // reads `rssi_raw`, the level as read (SQL-12.1). Level 0 is in `open`.
+                let shown = if open || monitored { rssi } else { rssi.min(-121) };
+                (l.squelch_open, l.rssi, l.rssi_raw) = (open, shown, rssi);
+                l.carrier = st.squelch_open; // SQL-13.1: the chip's own decision
             }
             self.chip(chip).af_out(if heard { AfOut::Normal } else { AfOut::Mute });
             self.bcast_audio(now, heard); // BCR-24: a call heard mutes the broadcast, which returns 2 s after
@@ -139,7 +150,7 @@ impl Radio {
         if sc.look > 0 {
             // MODE-5: the strip on its slot's own frequency: a carrier there holds the sweep.
             sc.look -= 1;
-            let back = if self.chip(chip).status().squelch_open {
+            let back = if held || self.chip(chip).status().squelch_open {
                 (sc.listen, sc.closed, sc.look) = (self.slots[sc.home.unwrap_or(0) as usize % SLOTS].rx_freq(), 0, 0);
                 self.open_delay(chip, false); // SQL-17: held on the call, ordinary receive
                 false
@@ -177,7 +188,7 @@ impl Radio {
         }
         if let Some(s) = sc.home {
             sc.since += 1;
-            if sc.since >= LOOK_EVERY {
+            if sc.since >= LOOK_EVERY || held {
                 // MODE-5: back to the slot's own frequency for a look, then on from the next point.
                 (sc.since, sc.look) = (0, LOOK_WAITS);
                 let f = self.slots[s as usize % SLOTS].rx_freq();

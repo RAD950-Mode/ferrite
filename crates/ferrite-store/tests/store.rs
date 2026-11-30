@@ -12,7 +12,7 @@ use ferrite_app::slot::DEFAULT_CFG;
 use ferrite_app::App;
 use ferrite_store::sim::SimFlash;
 use ferrite_store::store::Mounted;
-use ferrite_store::FlashStore;
+use ferrite_store::{block, FlashStore};
 use ferrite_ui::text::Buf;
 
 type Store = FlashStore<SimFlash, NoData>;
@@ -733,6 +733,63 @@ fn ssb_patch_install_and_check() {
     assert_eq!(s.ssb_check(), Ok(Some(p)), "a format keeps the patch");
 }
 
+/// The link's steps for `patch` (LINK-73): begin, 64-byte pieces, finish.
+fn ssb_send(s: &Store, p: ferrite_core::ssb::Patch, patch: &[u8]) -> bool {
+    use ferrite_app::data::SsbWrite;
+    let mut ok = s.ssb_write(SsbWrite::Begin);
+    for (k, c) in patch.chunks(64).enumerate() {
+        let mut bytes = [0xFF; 64];
+        bytes[..c.len()].copy_from_slice(c);
+        ok &= s.ssb_write(SsbWrite::Program { off: (k * 64) as u16, len: c.len() as u8, bytes });
+    }
+    ok && s.ssb_write(SsbWrite::Finish(p))
+}
+
+/// HF-18, LINK-73: the link's `SSB_WRITE` steps store the patch as the boot install does (the same header, bar its
+/// source byte, and bytes), and the store holds it at once (HF mode needs no restart); a piece spoiled on the way
+/// leaves no header, so nothing checks, and nothing outside SSB_PATCH changes. Erases: the region's 4 sectors.
+#[test]
+fn ssb_patch_over_the_link() {
+    use ferrite_core::layout::SSB_PATCH;
+    let (p, patch) = fake_patch();
+    let s = mount(SimFlash::new());
+    assert_eq!(s.ssb(), None);
+    let before = s.nor().mem.clone();
+    let erases = || s.nor().erases.iter().sum::<u32>();
+    let e0 = erases();
+    assert!(ssb_send(&s, p, &patch));
+    assert_eq!(erases() - e0, 0, "a blank region needs no erase");
+    assert_eq!(s.ssb(), Some(p), "held at once");
+    assert_eq!(s.ssb_check(), Ok(Some(p)));
+    for (a, (&x, &y)) in before.iter().zip(&s.nor().mem).enumerate() {
+        if !SSB_PATCH.contains(&(a as u32)) {
+            assert_eq!(x, y, "byte {a:#x} outside SSB_PATCH changed");
+        }
+    }
+    let r = SSB_PATCH.start as usize;
+    assert_eq!(s.nor().mem[r + 12], ferrite_core::ssb::SOURCE_LINK);
+    // The boot install's copy is the same bar the source byte.
+    let b = mount(SimFlash::new());
+    ferrite_store::block(b.ssb_install(p, &patch, ferrite_core::ssb::SOURCE_FLASHER)).unwrap();
+    let (x, y) = (s.nor().mem[r..SSB_PATCH.end as usize].to_vec(), b.nor().mem[r..SSB_PATCH.end as usize].to_vec());
+    assert_eq!(x.iter().zip(&y).filter(|(a, b)| a != b).count(), 1);
+    // Sent again over a held patch: 4 sectors erased, then the same patch.
+    let e0 = erases();
+    assert!(ssb_send(&s, p, &patch));
+    assert_eq!(erases() - e0, 4);
+    assert_eq!(s.ssb_check(), Ok(Some(p)));
+    // A spoiled piece: the finish refuses, no header, nothing held, and a restart finds none.
+    let mut bad = patch.clone();
+    bad[1000] ^= 0x40;
+    assert!(!ssb_send(&s, p, &bad));
+    assert_eq!(s.ssb(), None);
+    assert_eq!(s.nor().mem[r..r + 64], [0xFF; 64], "no header");
+    let s = mount(unmount(s));
+    assert_eq!(s.ssb_check(), Ok(None));
+    assert!(ssb_send(&s, p, &patch), "sent again, it stores");
+    assert_eq!(s.ssb(), Some(p));
+}
+
 /// HF-18: the power cut at any point of an install never leaves a patch that checks unless it's the whole one,
 /// and the next install completes.
 #[test]
@@ -1159,4 +1216,102 @@ fn lists_hashes_follow_the_contents() {
     assert!(l3[0] == lists[0] && l3[1] != lists[1] && l3[2] == lists[2], "a zone renamed: the zones' hash alone");
     let s = mount(unmount(s));
     assert_eq!(s.lists_versions(), l3, "and the same after a restart");
+}
+
+/// CAL-20.3: the power cut at every step of accepting the calibration: the store mounts with its records, and the
+/// check is either still Changed (accept again) or Same; never a format.
+#[test]
+fn accepting_the_calibration_through_a_power_cut() {
+    use ferrite_core::layout::CALIBRATION;
+    use ferrite_core::txcal::{testing::sector, CalCrc};
+    let mut f = seeded();
+    let at = SimFlash::at(CALIBRATION.start);
+    let good = sector([0x81, 0x87, 0x8E, 0x93, 0x98, 0xA0, 0xBB]);
+    f.mem[at..at + good.len()].copy_from_slice(&good);
+    let s = mount(f);
+    assert_eq!(block(s.check_cal()), CalCrc::Recorded);
+    let mut f = unmount(s);
+    f.mem[at + 0x10] ^= 1;
+    let s = mount(f.clone());
+    let (count, n0) = (s.count(), s.nor().ops);
+    assert!(block(s.accept_cal()));
+    let ops = s.nor().ops - n0;
+    assert!(ops > 0);
+    for k in 0..=ops {
+        let s = mount(f.clone());
+        let at = s.nor().ops + k;
+        s.nor().cut_at = Some(at);
+        let _ = block(s.accept_cal());
+        let mut g = unmount(s);
+        (g.cut_at, g.dead) = (None, false);
+        let s = mount(g);
+        assert_eq!((s.mounted(), s.count()), (Mounted::Ok, count), "cut at op {k}");
+        let c = block(s.check_cal());
+        assert!(matches!(c, CalCrc::Changed | CalCrc::Same), "cut at op {k}: {c:?}");
+        if c == CalCrc::Changed {
+            assert!(block(s.accept_cal()), "accepted again after the cut at op {k}");
+            assert_eq!(block(s.check_cal()), CalCrc::Same);
+        }
+    }
+}
+
+/// PWR-17.1: a flush that a save already under way refused (the settings changed in the last seconds before the
+/// switch went off) is made again once that save is done, and the newer settings are what the next start finds.
+/// Before, power-off made one attempt and waited only for the store to go idle (a review of Nov 20, 2026).
+#[test]
+fn a_flush_refused_by_a_save_under_way_is_made_again() {
+    let s = mount(SimFlash::new());
+    s.set_deferred(true); // as on the radio: the Storage task runs the save later
+    let mut a = app();
+    a.set_watch(1);
+    assert!(s.save(&a), "a save under way");
+    a.set_watch(2); // changed just before power-off
+    assert!(!s.flush(&a), "refused: a save is under way");
+    assert!(s.unsaved(&a));
+    drain(&s); // the earlier save done
+    assert!(s.unsaved(&a), "it held the older state");
+    assert!(s.flush(&a), "made again");
+    drain(&s);
+    assert!(!s.unsaved(&a));
+    s.set_deferred(false);
+    let s = mount(unmount(s));
+    let mut b = app();
+    assert!(s.restore(&mut b));
+    assert_eq!(b.watch(), 2, "the newer settings kept");
+}
+
+/// PWR-17.1: nothing changed since the last save: the power-off wait has nothing to wait for.
+#[test]
+fn nothing_unsaved_after_a_save() {
+    let s = mount(SimFlash::new());
+    let mut a = app();
+    a.set_watch(1);
+    assert!(s.save(&a));
+    assert!(!s.unsaved(&a));
+    assert!(!s.flush(&a), "nothing to save");
+}
+
+/// PWR-17.1: a change is unsaved until its save is done, then not.
+#[test]
+fn unsaved_until_the_save_is_done() {
+    let s = mount(SimFlash::new());
+    s.set_deferred(true);
+    let mut a = app();
+    a.set_watch(2);
+    assert!(s.unsaved(&a));
+    assert!(s.flush(&a));
+    assert!(s.unsaved(&a), "queued, not written yet");
+    drain(&s);
+    assert!(!s.unsaved(&a));
+}
+
+/// PWR-17.1: a store whose chip failed never holds the power-off wait (nothing can be saved).
+#[test]
+fn a_failed_chip_has_nothing_unsaved() {
+    let mut f = SimFlash::new();
+    f.dead = true;
+    let s = mount(f);
+    let mut a = app();
+    a.set_watch(2);
+    assert!(!s.unsaved(&a));
 }

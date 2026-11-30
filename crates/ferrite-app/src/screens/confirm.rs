@@ -37,6 +37,12 @@ pub enum Ask {
     ToneTx(u16),
     /// Hold 9 on a channel (KEY-23): the active slot's channel to its VFO (VFO-23).
     CopyToVfo,
+    /// CAL-20: OK on About while the calibration reads "Changed": use the sector as it is now.
+    AcceptCal,
+    /// SCAN-17.1: # on the skip list clears it all (one at a time is OK there).
+    ClearSkips,
+    /// HF-28.1: # on HF mode's recent list clears it all.
+    ClearRecent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,7 +76,15 @@ pub(crate) fn words(ask: Ask) -> (&'static str, Option<Txt>, Txt, &'static str) 
         Ask::DeleteChannel(_) => ("Delete this channel?", None, txt!("Every other channel, and the zone it was in."), "Delete"),
         Ask::DeleteZone(_) => ("Delete this zone?", None, txt!("Its channels: they move to no zone and stay in All."), "Delete"),
         Ask::DeletePreset(_) => ("Delete this range?", Some(txt!("Its skipped frequencies too.")), txt!("Every other range preset, and the channels."), "Delete"),
+        Ask::ClearSkips => ("Clear the skip list?", None, txt!("The channels and frequencies themselves, and the range presets."), "Clear"),
+        Ask::ClearRecent => ("Clear the recent list?", None, txt!("The HF VFOs and your channels."), "Clear"),
         Ask::ToneTx(_) => ("Set the TX tone too?", None, txt!("The RX tone is already set. BACK leaves TX as it is."), "Set"),
+        Ask::AcceptCal => (
+            "Use the calibration as it is?",
+            Some(txt!("Ferrite's record of it. It changed since Ferrite first read it: another firmware may have written it.")),
+            txt!("The calibration, read only. Each value is checked first: it is used only if all of them pass."),
+            "Use it",
+        ),
         Ask::CopyToVfo => (
             "Copy to VFO?",
             Some(txt!("The VFO's frequency and settings: the channel's take their place.")),
@@ -112,7 +126,7 @@ impl View for Confirm {
                     app.show_toast(l.as_bytes(), b"deleted", false);
                     app.back();
                     if let Screen::Browse(b) = app.screen {
-                        app.screen = Screen::Browse(super::browse::after_delete(b, store, app.set.show_hidden));
+                        app.screen = Screen::Browse(super::browse::after_delete(b, store, app));
                     }
                 }
                 Ask::DeleteZone(z) => {
@@ -138,6 +152,22 @@ impl View for Confirm {
                         app.screen = Screen::ScanLists(super::scanlists::ScanLists { cur: Default::default(), ..s });
                     }
                 }
+                Ask::ClearSkips => {
+                    store.data().request(Op::ClearSkips);
+                    app.show_toast(b"Skip list", b"cleared", false);
+                    app.back();
+                    if let Screen::ScanLists(s) = app.screen {
+                        app.screen = Screen::ScanLists(super::scanlists::ScanLists { cur: Default::default(), ..s });
+                    }
+                }
+                Ask::ClearRecent => {
+                    app.set.hf.recent = [0; super::hf::RECENT];
+                    app.show_toast(b"Recent list", b"cleared", false);
+                    app.back();
+                    if let Screen::Recall(_) = app.screen {
+                        app.screen = Screen::Recall(super::recall::Recall { cur: Default::default() });
+                    }
+                }
                 // TSRCH-16 (the tone hint), as tone search asks (TSRCH-4): TX too, loaded on a channel.
                 Ask::ToneTx(t) => {
                     let a = app.active;
@@ -148,6 +178,13 @@ impl View for Confirm {
                 Ask::CopyToVfo => {
                     app.back();
                     super::home::copy_to_vfo(app);
+                }
+                // CAL-20: the store checks the sector and records it; About shows the outcome (Valid or Invalid).
+                Ask::AcceptCal => {
+                    app.back();
+                    if store.data().request(Op::AcceptCal) {
+                        app.show_toast(b"Calibration", b"checking", false);
+                    }
                 }
             },
             (Key::Exit, Press::Short) if matches!(self.ask, Ask::ToneTx(_)) => {
@@ -222,7 +259,7 @@ impl View for Confirm {
                 tone_text(t, &mut b);
                 what.set(b.as_bytes());
             }
-            Ask::Reset { .. } => {}
+            Ask::Reset { .. } | Ask::AcceptCal | Ask::ClearSkips | Ask::ClearRecent => {}
         }
         if app.dirty(R_TOP, Mix::new().any(&self.ask).h(&what).h(&title).get()) {
             lcd.fill(0, 21, 240, 279, BG);
@@ -276,7 +313,7 @@ pub(crate) fn reset_all(app: &mut App, store: &impl ChannelStore) {
     for s in 0..SLOTS as u8 {
         app.send_slot(s);
     }
-    (app.inbox, app.log_unread, app.alert) = (0, 0, 0);
+    (app.inbox, app.log_unread, app.alert, app.pages_unread) = (0, 0, 0, 0);
     app.reset_aprs();
     app.first_boot();
     app.show_toast(b"Reset done", b"", false);

@@ -133,6 +133,56 @@ async fn send_shutdown(app: &mut App, held: &mut Option<RadioCmd>) {
 /// 35): the squelch tables (SQL-1, every build), the PA curves, TX windows and battery gauge (the `tx` build; the
 /// cable log says why transmit is locked, if it is), and the gauge for the percentage (PWR-22). Its own frame
 /// (never inlined), so the sector's copy isn't held in the UI task's frame for the whole power-on (SBAR-23).
+/// CAL-20 (issue #40): the transmit calibration's verdict for About and the refusal, as [`cal_code`] encodes a
+/// [`ferrite_core::msg::CalState`]. About said "Valid" whenever the sector wasn't blank, while the gate below had
+/// locked transmit (a sector changed since install): the owner saw "Ready" and couldn't transmit.
+static CAL_VERDICT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// CAL-20.4: the check that failed ([`ferrite_core::msg::CalFault`] as a byte) and where, bytes 1-3.
+static CAL_FAULT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// CAL-20.4: the failed check and where, from [`CAL_FAULT`].
+fn cal_fault() -> (ferrite_core::msg::CalFault, [u8; 3]) {
+    use ferrite_core::msg::CalFault::*;
+    let v = CAL_FAULT.load(Relaxed).to_le_bytes();
+    let f = match v[0] {
+        1 => PaCurve,
+        2 => LevelOrder,
+        3 => Windows,
+        4 => Trim,
+        5 => ToneGain,
+        6 => Unchecked,
+        _ => None,
+    };
+    (f, [v[1], v[2], v[3]])
+}
+
+#[cfg(feature = "tx")]
+fn cal_code(c: ferrite_core::msg::CalState) -> u8 {
+    use ferrite_core::msg::CalState::*;
+    match c {
+        Unknown => 0,
+        Ok => 1,
+        Blank => 2,
+        Invalid => 3,
+        CrcMismatch => 4,
+    }
+}
+
+/// The calibration's state for About: the gate's verdict in a transmit build, the boot check's otherwise.
+fn cal_state() -> ferrite_core::msg::CalState {
+    use ferrite_core::msg::CalState::*;
+    if cfg!(feature = "tx") {
+        return match CAL_VERDICT.load(Relaxed) {
+            1 => Ok,
+            2 => Blank,
+            3 => Invalid,
+            4 => CrcMismatch,
+            _ => Unknown,
+        };
+    }
+    if CHECK_STATE[CHECK_CAL as usize].load(Relaxed) == PASSED { Ok } else { Blank }
+}
+
 #[inline(never)]
 fn read_calibration(store: &store::Store, flash: bool, cal_ok: bool, mcu_ok: bool, cal_crc: ferrite_core::txcal::CalCrc) -> ferrite_core::txcal::Gauge {
     use ferrite_core::sqcal::{self, SqCal};
@@ -159,6 +209,30 @@ fn read_calibration(store: &store::Store, flash: bool, cal_ok: bool, mcu_ok: boo
                 Fault::Changed => b"tx calibration: locked, the sector changed since recorded (or unchecked)",
             });
         }
+        // CAL-20.4: what About shows, the sector's own checks first (a sector failing one and changed too reads
+        // Invalid, with which check and where); the MCU shows on its own row.
+        use ferrite_core::msg::CalState;
+        use ferrite_core::txcal::CalCrc;
+        let sector = if read && cal_ok { TxCal::read(&b) } else { Err(Fault::Blank) };
+        let (state, mut fault) = match (&sector, cal_crc) {
+            (Err(Fault::Blank), _) => (CalState::Blank, 0),
+            (Err(Fault::Windows), _) => (CalState::Invalid, 3),
+            (Err(Fault::Trim), _) => (CalState::Invalid, 4),
+            (Err(Fault::ToneGain), _) => (CalState::Invalid, 5),
+            (Err(_), _) => (CalState::Invalid, 0),
+            (Ok(_), CalCrc::Changed) => (CalState::CrcMismatch, 0),
+            (Ok(_), CalCrc::Unknown) => (CalState::CrcMismatch, 6),
+            (Ok(_), CalCrc::Same | CalCrc::Recorded) => (CalState::Ok, 0),
+        };
+        // CAL-6.1: a curve fault locks its band only: the sector stands (Valid), the fault and where for About
+        let mut at = [0; 3];
+        if fault == 0 && sector.is_ok() {
+            if let Some((f, w)) = TxCal::curve_fault_at(&b) {
+                (fault, at) = (if f == Fault::PaCurve { 1 } else { 2 }, w);
+            }
+        }
+        CAL_FAULT.store(u32::from_le_bytes([fault, at[0], at[1], at[2]]), Relaxed);
+        CAL_VERDICT.store(cal_code(state), Relaxed);
         crate::chan::TX_CAL.signal((tx.ok(), Gauge::parse(&b)));
     }
     #[cfg(not(feature = "tx"))]
@@ -185,6 +259,8 @@ pub(crate) fn own_frame<F: core::future::Future>(f: F) -> OwnFrame<F> {
 
 /// DISP-27: the ST7789's wait after sleep out before drawing, and between sleep in and sleep out.
 const PANEL_SLEEP_MS: u32 = 120;
+/// DISP-32: how often an awake panel's mode registers (colour format, orientation, inversion) are sent again.
+const PANEL_MODES_MS: u32 = 10_000;
 
 /// PWR-24.5: the shortest gap between redraws for live changes in Low Power Mode.
 const LPM_FRAME_MS: u32 = 1000;
@@ -222,6 +298,9 @@ struct BootOut {
     set: &'static mut ferrite_app::settings::Settings,
     gauge: ferrite_core::txcal::Gauge,
     ssb_ok: bool,
+    cal_ok: bool,
+    mcu_ok: bool,
+    checks_failed: bool,
     menu_held: bool,
     key_seen: bool,
 }
@@ -268,6 +347,10 @@ async fn boot_sequence(lcd: &mut Screen) -> BootOut {
         // APRS-4: the heard list from its stored rows (their times unknown until GPS time: the GPS task gives
         // them again then).
         store.heard_rows(ferrite_app::aprs::HEARD_MAX as usize, &mut |s, seq| store.extra.aprs.restore(&s, seq, now_ms() / 1000));
+        // APRS-13.8: our message numbers go on from the last one stored, not from 1 again.
+        if let Some(n) = store.last_sent_id() {
+            store.extra.aprs.after_id(n);
+        }
     }
     // The SPI parts (decision 335: the text pack, the logo, the terminal's templates): each checked once here (its
     // build ID and CRC, about 30 KB read), before the boot screen draws the logo.
@@ -405,6 +488,22 @@ async fn boot_sequence(lcd: &mut Screen) -> BootOut {
         log_input(&i);
         menu_state(&i, &mut menu_held);
     }
+    // BOOT-14.6: MENU still down here may be a tap that skipped the owner card (OK is MENU), its release not in yet:
+    // the boot screen ends as soon as its checks are done (ferrite#62: the tap opened the reset prompt). A hold from
+    // power on is the reset's: it is still down after a long press's time, so wait that long for a release.
+    if menu_held {
+        let until = Instant::now() + Duration::from_millis(ferrite_app::keys::LONG_MS as u64);
+        while menu_held {
+            match select(INPUT.receive(), Timer::at(until)).await {
+                Either::First(i) => {
+                    key_seen |= front_key(&i);
+                    log_input(&i);
+                    menu_state(&i, &mut menu_held);
+                }
+                Either::Second(()) => break,
+            }
+        }
+    }
     boot_report(flash, &checks, key_seen);
     // HF-18: a patch the flasher bundled goes into SPI flash (normal build; once: the same patch again writes
     // nothing). The bring-up build stores nothing and only says whether one is there.
@@ -445,7 +544,8 @@ async fn boot_sequence(lcd: &mut Screen) -> BootOut {
         // UPD-16: another layout's data, left alone for Console (the App shows D25 from its first tick)
         (false, ferrite_store::store::Mounted::Update(_)) => b"store: another layout's data: finish the update in Ferrite Console",
     });
-    BootOut { flash, store, set, gauge, ssb_ok, menu_held, key_seen }
+    let checks_failed = checks.iter().any(|c| c.state == State::Fail);
+    BootOut { flash, store, set, gauge, ssb_ok, cal_ok, mcu_ok, checks_failed, menu_held, key_seen }
 }
 
 #[embassy_executor::task]
@@ -453,7 +553,7 @@ pub async fn task() {
     ferrite_ui::prof::set_clock(crate::hal::time::cycles); // bench builds: the drawing profile
     ferrite_ui::canvas::set_band_hook(crate::hal::clock::raise_for_audio); // decision 360
     let mut lcd = Screen::new();
-    let BootOut { flash, store, set, gauge, ssb_ok, menu_held, key_seen } = own_frame(boot_sequence(&mut lcd)).await;
+    let BootOut { flash, store, set, gauge, ssb_ok, cal_ok, mcu_ok, checks_failed, menu_held, key_seen } = own_frame(boot_sequence(&mut lcd)).await;
     // TERM-28: after the boot report the normal build logs only with Cable log on (0 9 9 5); the bring-up build
     // always. Either way the first byte from the PC ends it.
     let mut cable_log = cfg!(feature = "bringup") || set.cable_log;
@@ -466,16 +566,15 @@ pub async fn task() {
     let mut app = init_app(set);
     app.sat_attach(crate::sat::data(store)); // chapter 28a: the satellites (the store's, SAT-2) and their passes
     app.rad950_attach(rad950_host()); // RAD950 10 m weak-signal mode host
-    app.acars_attach(acars_host()); // VHF ACARS static host (0 B stack)
     app.rfi_attach(rfi_host()); // HF/VHF RFI Hunter static host (0 B stack)
     let mut rad950_journal = rad950_mount_flash(store, app);
     let mut rad950_dec_on = false;
     let mut rtcw_dec_on = false;
-    let mut acars_dec_on = false;
     // The slots as they were saved (frequencies, VFO settings, the channel each is on, watch, Battery Save).
     store.restore(app);
     // After the self-test: setup on first boot (BOOT-12); MENU held: the settings reset (PIN-6, BOOT-14), which
-    // asks before the PIN; else the PIN if one is set (BOOT-13).
+    // asks before the PIN; else the PIN if one is set (BOOT-13), then the tool open at power off, unless a check
+    // failed or this start follows a fault or a hang (BOOT-19: a tool that faults doesn't reopen in a loop).
     if cfg!(feature = "bringup") {
         // No setup, reset or PIN: nothing is stored. A key at boot: straight to the key test (hold BACK leaves).
         if key_seen {
@@ -487,7 +586,7 @@ pub async fn task() {
     } else if menu_held {
         app.power_on_reset();
     } else {
-        app.ask_pin();
+        app.power_on(!checks_failed && crate::restart::RESTARTED.load(Relaxed) == 0);
     }
     app.redraw_all();
     if cfg!(all(feature = "tx", feature = "bench")) {
@@ -519,7 +618,8 @@ pub async fn task() {
     let mut bat_logged = 0u32;
     let mut battery = ferrite_core::battery::Battery::default();
     // About and Self-test (SELF-5 to SELF-7): what the boot checks found. The BK4829s from the Radio task's
-    // snapshot below; the SI4732 isn't tested at boot; the SSB patch store comes with the link's SSB_WRITE.
+    // snapshot below; the SI4732 isn't tested at boot; the SSB patch's state is the store's (kept up below:
+    // the link's SSB_WRITE changes it).
     {
         let t = &mut dev.selftest;
         t.idcode = crate::hal::sys::idcode();
@@ -531,7 +631,16 @@ pub async fn task() {
         t.si4732 = CHECK_STATE[crate::tasks::CHECK_SI as usize].load(Relaxed) == PASSED;
         t.si_rev = core::array::from_fn(|i| crate::tasks::SI_REV[i].load(Relaxed)); // SELF-5
         t.ssb_patch = ssb_ok;
-        t.cal = if CHECK_STATE[CHECK_CAL as usize].load(Relaxed) == PASSED { ferrite_core::msg::CalState::Ok } else { ferrite_core::msg::CalState::Blank };
+        // LINK-19.6: the store's mount, for Console's debug info
+        t.store = match store.mounted() {
+            _ if cfg!(feature = "bringup") => 0,
+            ferrite_store::store::Mounted::Ok => 1,
+            ferrite_store::store::Mounted::FirstBoot => 2,
+            ferrite_store::store::Mounted::Failed => 3,
+            ferrite_store::store::Mounted::Update(_) => 4,
+        };
+        t.cal = cal_state(); // CAL-20: the gate's verdict, not only "not blank"
+        (t.cal_fault, t.cal_at) = cal_fault(); // CAL-20.4
     }
     let mut live_rx = LIVE.receiver().unwrap();
     if let Some(l) = live_rx.try_get() {
@@ -543,6 +652,8 @@ pub async fn task() {
     let mut bt_q: Option<BtQuery> = None;
     // DISP-27: the panel asleep while the screen is dark, and when it last changed.
     let (mut panel_asleep, mut panel_at) = (false, now_ms());
+    // DISP-32: when the panel's mode registers were last sent.
+    let mut modes_at = panel_at;
     // TERM-40: the display's bench state (the power bench); default is normal.
     #[cfg(feature = "bench")]
     let mut lcdb = ferrite_core::msg::LcdBench::default();
@@ -557,6 +668,8 @@ pub async fn task() {
     let aprs = init_aprs();
     // SAME and the pager decoder (roadmap 6b).
     let decode = init_decode();
+    let mut sstv = super::sstv::Sstv::new();
+    let mut acars = super::acars::Acars::new();
     // MODE-6: the command taken from the App that the Radio task's channel had no room for; it goes first.
     let mut held: Option<RadioCmd> = None;
     // LINK-38: when the screen was last drawn, and whether input since wants it drawn now.
@@ -584,6 +697,19 @@ pub async fn task() {
         macro_rules! sec { ($i:expr) => {{ let c = crate::hal::time::cycles(); PASS[$i].fetch_add(c.wrapping_sub(sec_c), Relaxed); sec_c = c; }} }
         #[cfg(not(feature = "bench"))]
         macro_rules! sec { ($i:expr) => {} }
+        // CAL-20: the owner accepted the calibration as it is now: checked again, the Radio task given it, About told.
+        match store.take_cal_accepted() {
+            Some(true) => {
+                let crc = own_frame(store.check_cal()).await;
+                read_calibration(store, flash.is_some(), cal_ok, mcu_ok, crc);
+                dev.selftest.cal = cal_state();
+                (dev.selftest.cal_fault, dev.selftest.cal_at) = cal_fault();
+                bringup::line(b"calibration accepted by the owner");
+            }
+            // it fails a CAL-6 check: invalid, not only changed, and transmit stays locked
+            Some(false) => dev.selftest.cal = ferrite_core::msg::CalState::Invalid,
+            None => {}
+        }
         // Bring-up: the first byte from the PC ends the log; the terminal has the cable from then on.
         if bringup::ON.load(Relaxed) && TERM_IN.count() > 0 {
             bringup::line(b"log off: the terminal has the cable");
@@ -740,6 +866,8 @@ pub async fn task() {
         }
         sec!(0); // ports in, battery
         dev.selftest.chips = live.chips;
+        // HF-20, LINK-73: the patch held now: one written over the link shows USB, LSB and CW without a restart
+        dev.selftest.ssb_patch = ferrite_app::data::Data::ssb(store).is_some();
         // SBAR-20: the Radio task's MCU temperature reading, in whole degrees.
         let t = crate::chan::MCU_TEMP.load(Relaxed);
         dev.mcu_temp = (t != i16::MIN).then(|| ferrite_core::mcutemp::whole(t));
@@ -813,7 +941,11 @@ pub async fn task() {
                 store::wake(store);
                 let t = Instant::now();
                 let most = Duration::from_secs(if store.raw() { 15 } else { 3 });
-                while !store.idle() && t.elapsed() < most {
+                // PWR-17.1: a save already under way made the flush wait: flushed again once it is done
+                while (!store.idle() || store.unsaved(&app)) && t.elapsed() < most {
+                    if store.unsaved(&app) && store.flush(&app) {
+                        store::wake(store);
+                    }
                     Timer::after_millis(10).await;
                 }
                 Timer::after_millis(50).await; // the answer's bytes leave the UART
@@ -908,6 +1040,13 @@ pub async fn task() {
                         if new.partial != lcdb.partial {
                             lcd.0.partial(new.partial.then_some(ferrite_core::msg::LCD_PARTIAL));
                         }
+                        if (new.hz, new.dither) != (lcdb.hz, lcdb.dither) {
+                            // DISP-23.1 on the fly: the screen light's PWM frequency and dither.
+                            use ferrite_core::screenpwm::{DITHER_TENTHS, SCREEN_HZ};
+                            backlight::tune(new.hz.map_or(SCREEN_HZ, u32::from), new.dither.unwrap_or(DITHER_TENTHS));
+                        }
+                        (new.dithering, new.dither_hw) = backlight::dithering();
+                        new.light = backlight::level();
                         lcdb = new;
                         ports.debug_answer(ferrite_core::msg::DebugAns::Lcd(lcdb));
                     }
@@ -933,6 +1072,14 @@ pub async fn task() {
             }
             if house || !super::dsp::PAGES.is_empty() {
                 decode.poll(&mut app, store, &live);
+            }
+            // SSTV (chapter 27a): every turn while its screen is open or a picture goes out
+            if house || sstv.due(&app) {
+                sstv.poll(&mut app, store, &live, now_ms());
+            }
+            // ACARS-11: every turn while it decodes, or a frame waits
+            if house || acars.due(&app, &live) {
+                acars.poll(&app, store, &live);
             }
         }
         app.rfi_tick(&live);
@@ -991,10 +1138,15 @@ pub async fn task() {
                 store::wake(store);
                 power_log("saving");
                 let t = Instant::now();
-                while !store.idle() && t.elapsed() < Duration::from_secs(3) {
+                // PWR-17.1: a save already under way refused the flush (the settings changed since, in the last
+                // seconds before the switch went off): flushed again once it is done, within the same 3 s
+                while (!store.idle() || store.unsaved(&app)) && t.elapsed() < Duration::from_secs(3) {
+                    if store.unsaved(&app) && store.flush(&app) {
+                        store::wake(store);
+                    }
                     Timer::after_millis(10).await;
                 }
-                power_log(if store.idle() { "saved" } else { "save cut at 3 s" });
+                power_log(if store.idle() && !store.unsaved(&app) { "saved" } else { "save cut at 3 s" });
                 power_log("off");
                 if bringup::ON.load(Relaxed) {
                     Timer::after_millis(20).await; // the last lines out on the cable before the power goes
@@ -1019,7 +1171,6 @@ pub async fn task() {
         }
         own_frame(rad950_step(&mut app, store, &mut rad950_dec_on, &mut rad950_journal)).await;
         rtcw_step(&mut app, &mut rtcw_dec_on);
-        acars_step(&mut app, &mut acars_dec_on, &live);
         sec!(4); // gps
         // LINK-38: a redraw for live changes alone at most every FRAME_MIN_MS. During a scan the Radio task reports
         // every step and each scan page redraw is ~14 KB (12-17 ms): back to back they left the Link task (same
@@ -1044,12 +1195,19 @@ pub async fn task() {
             } else {
                 lcd.0.sleep(false);
                 Timer::after_millis(PANEL_SLEEP_MS as u64).await;
+                lcd.0.modes(); // DISP-32: lost while dark (#182), set again before anything shows
                 lcd.0.on(true);
                 app.redraw_all();
                 urgent = true;
             }
             (panel_asleep, panel_at) = (want_sleep, now_ms());
+            modes_at = panel_at;
             crate::chan::SCREEN_DARK.store(want_sleep, Relaxed); // PWR-26.17
+        } else if !panel_asleep && now_ms().wrapping_sub(modes_at) >= PANEL_MODES_MS {
+            // DISP-32 (#182: every colour inverted after hours with the APRS tracker on, until a restart): the
+            // panel's mode registers again now and then while it is awake. Six bytes, a few microseconds.
+            lcd.0.modes();
+            modes_at = now_ms();
         }
         // PWR-24.9, PWR-26: the MCU clock. In Low Power Mode 24 MHz after LPM_CLOCK_MS (and the boost after
         // input, PWR-24.10; transmit stays at 24 MHz); otherwise the governor: 24 MHz at rest, the build's speed
@@ -1149,7 +1307,7 @@ pub async fn task() {
         }
         sec!(5); // clock, draw
         // SQL-18.3: who decides the squelch (0 9 5), for the Radio task's tick.
-        ferrite_core::softsq::set_chip_decides(app.settings().sq_chip);
+        ferrite_core::softsq::set_chip_decides(!app.settings().sq_soft);
         ferrite_core::watch::set_aprs_first(app.settings().aprs_share == 0); // WATCH-17.3
         // Cable log turned on or off in the menu (0 9 9 5; the bring-up build ignores it: always on).
         if !cfg!(feature = "bringup") && app.settings().cable_log != cable_log {
@@ -1409,6 +1567,9 @@ fn boot_report(flash: Option<(u32, u32)>, checks: &[Check], key_seen: bool) {
             let _ = ufmt::uwrite!(b, "Ferrite {} bring-up build: nothing is written to the SPI flash", VERSION);
         } else {
             let _ = ufmt::uwrite!(b, "Ferrite {} {}", VERSION, ferrite_core::build());
+            if !ferrite_core::OFFICIAL {
+                b.push(b" (unofficial build)"); // SELF-5.1
+            }
         }
     });
     if cfg!(all(feature = "tx", feature = "bench")) {
@@ -1577,16 +1738,6 @@ fn rad950_host() -> &'static mut ferrite_app::rad950::Rad950Host {
     use core::sync::atomic::AtomicBool;
     static TAKEN: AtomicBool = AtomicBool::new(false);
     static mut HOST: ferrite_app::rad950::Rad950Host = ferrite_app::rad950::Rad950Host::new();
-    assert!(!TAKEN.swap(true, Relaxed));
-    unsafe { &mut *core::ptr::addr_of_mut!(HOST) }
-}
-
-/// Static storage for the VHF ACARS host (const-initialized in static RAM, 0 B stack frame).
-#[inline(never)]
-fn acars_host() -> &'static mut ferrite_app::acars::AcarsHost {
-    use core::sync::atomic::AtomicBool;
-    static TAKEN: AtomicBool = AtomicBool::new(false);
-    static mut HOST: ferrite_app::acars::AcarsHost = ferrite_app::acars::AcarsHost::new();
     assert!(!TAKEN.swap(true, Relaxed));
     unsafe { &mut *core::ptr::addr_of_mut!(HOST) }
 }
@@ -2221,50 +2372,5 @@ fn rtcw_bt_byte(app: &mut App, b: u8, now: u32) -> bool {
             true
         }
         _ => false,
-    }
-}
-
-/// Drive VHF ACARS DSP decoder switching, drain decoded ARINC 618 messages from DSP, and tick auto-scan.
-fn acars_step(app: &mut App, dec_on: &mut bool, live: &ferrite_core::msg::LiveAll) {
-    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    use ferrite_core::msg::{DecoderKind, DspCmd, ModeLive};
-
-    static LAST_SEC: AtomicU32 = AtomicU32::new(0);
-
-    let open = app.acars_open();
-    if open != *dec_on {
-        if open {
-            crate::hal::clock::AUDIO_RAISES.store(!app.settings().mcu_fixed, Relaxed);
-            if crate::hal::clock::is_low() && !crate::hal::audio::busy() {
-                crate::hal::clock::set_tree(crate::hal::clock::NORMAL);
-            }
-        }
-        let cmd = if open {
-            DspCmd::Decoder(DecoderKind::Acars)
-        } else if app.aprs_on() {
-            DspCmd::Decoder(DecoderKind::Afsk)
-        } else {
-            DspCmd::Decoder(DecoderKind::Off)
-        };
-        if crate::chan::DSP.try_send(cmd).is_ok() {
-            *dec_on = open;
-        }
-    }
-    if !open {
-        return;
-    }
-
-    let rssi = match live.mode {
-        ModeLive::Acars { rssi, .. } => rssi,
-        _ => -127,
-    };
-    while let Ok(msg) = crate::chan::ACARS_RX.try_receive() {
-        app.acars_on_msg(msg, rssi);
-    }
-
-    let now_s = (Instant::now().as_millis() / 1000) as u32;
-    if now_s != LAST_SEC.load(Relaxed) {
-        LAST_SEC.store(now_s, Relaxed);
-        app.acars_tick(now_s);
     }
 }

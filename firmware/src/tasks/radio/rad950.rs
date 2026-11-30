@@ -235,7 +235,6 @@ impl Radio {
         self.ldo_on(n);
         self.tuned[n as usize] = Some((RAD950_SLOT, f));
         self.chip(n).dtmf_rx(false);
-        self.dtmf_key[n as usize] = None;
         let setup = self.tx_chip_setup(f, false, 0, true);
         radio_chip::tx_setup(&mut self.chip(n), &setup);
         self.tx.pa = pa;
@@ -246,9 +245,7 @@ impl Radio {
             slot: RAD950_SLOT,
             mic: 0,
             refused: None,
-            dtmf_sent: self.live.tx.dtmf_sent,
-            voice: self.live.tx.voice,
-            ptt_stuck: self.live.tx.ptt_stuck,
+            ..self.live.tx
         };
         let mut st = Steps::default();
         if let Err(why) = self.tx.seq.key(&req, &mut self.path, now_ms() as u32, &mut st) {

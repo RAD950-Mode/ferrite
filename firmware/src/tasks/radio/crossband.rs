@@ -144,9 +144,7 @@ impl Radio {
             }
             let sl = &mut self.live.slots[s as usize];
             sl.squelch_open = open;
-            if !open {
-                sl.rssi = sl.rssi.min(-121);
-            }
+            sl.carrier = open; // the chip's own decision (SQL-13.1)
         }
         let spk = heard_slot.is_some_and(|s| spk_set || self.monitor & 1 << s != 0);
         if self.path.keyed().is_some() {
@@ -214,7 +212,8 @@ impl Radio {
             return log(b"xb refused ", r as u32);
         }
         // TX-11 (TX audit F16): the PA lookup refuses outside its rows.
-        let Some(pa) = self.tx.cal.and_then(|c| c.dac(f, power)) else {
+        // CAL-6.1: a band whose curves failed a check refuses as one without a curve does
+        let Some(pa) = self.tx.cal.and_then(|c| c.pa(f, power).ok()) else {
             x.rep.refused(now);
             return log(b"xb refused: no PA curve there", 0);
         };
@@ -230,7 +229,9 @@ impl Radio {
         // Decision 95: the TX side's own bandwidth (stock takes the receiving channel's).
         let narrow = self.slots[to as usize].narrow;
         let setup = self.tx_chip_setup(f, narrow, tone, false); // the user's mic gain, as stock's repeater
+        self.tx_take(n); // TX-49, TX-49.2: no decoder's tone under the relayed audio, and each set up again after
         radio_chip::tx_setup(&mut self.chip(n), &setup);
+        self.rx_set[n as usize] = None; // SQL-18.10: the next receive tune is the full one
         self.tuned[n as usize] = Some((to, f));
         self.maybe_awake |= 1 << n;
         self.tx.pa = pa;
@@ -241,6 +242,7 @@ impl Radio {
         let mut st = Steps::default();
         if let Err(r) = self.tx.seq.key_xb(&req, &mut self.path, now, &mut st) {
             x.rep.refused(now);
+            self.tx_release(); // TX-49.2: the chip back to the receive side's decoders
             return log(b"xb refused ", r as u32);
         }
         self.run(&st).await;
@@ -253,7 +255,7 @@ impl Radio {
             return log(b"xb read-back failed", 0);
         }
         self.tx.chip = Some(n);
-        self.live.tx = TxLive { keyed: true, slot: to, mic: 0, refused: None, dtmf_sent: self.live.tx.dtmf_sent, voice: self.live.tx.voice, ptt_stuck: self.live.tx.ptt_stuck };
+        self.live.tx = TxLive { keyed: true, slot: to, mic: 0, refused: None, refusals: self.live.tx.refusals, dtmf_sent: self.live.tx.dtmf_sent, voice: self.live.tx.voice, ptt_stuck: self.live.tx.ptt_stuck, mic_src: 0 };
         log(b"xb pass to khz ", f / 100);
     }
 
@@ -270,6 +272,7 @@ impl Radio {
 
     /// After any unkey of a pass: the transmitting chip back to its side's receive settings on the next tick.
     fn xb_after_unkey(&mut self, _x: &XbRun) {
+        self.tx_release();
         if let Some(n) = self.tx.chip.take() {
             self.tuned[n as usize] = None;
         }

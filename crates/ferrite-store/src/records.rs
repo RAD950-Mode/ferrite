@@ -392,6 +392,30 @@ pub fn dtmf_name_encode(name: &[u8]) -> [u8; DTMF_NAME_LEN] {
     b
 }
 
+// ---- your own ACARS frequencies ----
+
+/// ACARS-3.2 (decision 490): your own ACARS frequencies, one record of 8 × u32 (10 Hz units, little-endian; erased,
+/// 0xFFFFFFFF, for none) after the DTMF memories' names, in the same sector (0x4FC0-0x4FDF), clear of its last 32
+/// bytes (the scratch footer's room).
+pub const ACARS_OWN_LEN: usize = 4 * ferrite_app::acars::OWN;
+
+pub fn acars_own_addr() -> u32 {
+    dtmf_name_addr(0) + DTMF_MEMS as u32 * DTMF_NAME_LEN as u32
+}
+
+/// The list as stored: one outside the airband (or erased, or half written by a power cut) reads as none.
+pub fn acars_own_decode(b: &[u8]) -> [u32; ferrite_app::acars::OWN] {
+    core::array::from_fn(|i| Some(u32_at(b, 4 * i)).filter(|f| ferrite_app::acars::OWN_RANGE.contains(f)).unwrap_or(0))
+}
+
+pub fn acars_own_encode(own: &[u32; ferrite_app::acars::OWN]) -> [u8; ACARS_OWN_LEN] {
+    let mut b = [0xFFu8; ACARS_OWN_LEN];
+    for (i, &f) in own.iter().enumerate().filter(|(_, f)| **f != 0) {
+        b[4 * i..4 * i + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    b
+}
+
 pub fn dtmf_encode(m: &Dtmf) -> [u8; DTMF_LEN] {
     let mut b = [0xFFu8; DTMF_LEN];
     b[0] = m.len;
@@ -554,6 +578,15 @@ mod tests {
         assert!(dtmf_name_addr(DTMF_MEMS - 1) + DTMF_NAME_LEN as u32 <= PRESETS.end - 32);
         assert_eq!(dtmf_name_decode(&dtmf_name_encode(b"Link on")).unwrap().as_bytes(), b"Link on");
         assert!(dtmf_name_decode(&[0xFF; DTMF_NAME_LEN]).is_none());
+        // ACARS-3.2: your own ACARS frequencies after the names, clear of the sector's last 32 bytes too
+        assert_eq!(acars_own_addr(), dtmf_name_addr(DTMF_MEMS - 1) + DTMF_NAME_LEN as u32);
+        assert!(acars_own_addr() + ACARS_OWN_LEN as u32 <= PRESETS.end - 32);
+        let own = [12_935_000, 0, 13_112_500, 0, 0, 0, 0, 13_690_000];
+        assert_eq!(acars_own_decode(&acars_own_encode(&own)), own);
+        assert_eq!(acars_own_decode(&[0xFF; ACARS_OWN_LEN]), [0; 8]);
+        let mut b = acars_own_encode(&own);
+        b[0..4].copy_from_slice(&14_652_000u32.to_le_bytes());
+        assert_eq!(acars_own_decode(&b)[0], 0, "outside the airband: none");
     }
 
     /// Decision 86, TONE-17: end tone and tail in byte 31 round trip; an older record (0 there) and a value out

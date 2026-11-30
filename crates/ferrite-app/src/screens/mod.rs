@@ -101,6 +101,7 @@ pub mod squelch;
 pub mod status;
 pub(crate) mod table;
 pub mod text;
+pub mod sstv;
 pub mod tones;
 pub mod transmit;
 pub mod value;
@@ -168,6 +169,7 @@ pub enum Screen {
     Options(opts::Options),
     Aprs(aprs::Aprs),
     AprsSent(aprs::Sent),
+    AprsTraffic(aprs::Traffic),
     Msgs(msgs::Msgs),
     Compose(msgs::Compose),
     QuickMsgs(msgs::QuickMsgs),
@@ -183,13 +185,15 @@ pub enum Screen {
     Dtmf(dtmf::DtmfPad),
     /// Satellite mode (chapter 28a): the pass list, pass page and pointing page.
     Sat(sat::SatScr),
-    /// RAD950 10 m weak-signal mode (MENU 0 3 7).
+    /// SSTV pictures (chapter 27a).
+    Sstv(sstv::Sstv),
+    /// ACARS messages (chapter 27b, on trial).
+    Acars(acars::Acars),
+    /// RAD950 HF weak-signal mode (MENU 0 3 9).
     Rad950(rad950::Rad950Scr),
-    /// RTCW ("Radtel CW") HF CW transceiver mode (MENU 0 3 8).
+    /// RTCW ("Radtel CW") HF CW transceiver mode (MENU 0 3 10).
     Rtcw(rtcw::RtcwScr),
-    /// VHF ACARS flight tracker mode (MENU 0 3 9).
-    Acars(acars::AcarsScr),
-    /// HF/VHF RFI Hunter mode (MENU 0 3 10).
+    /// HF/VHF RFI Hunter mode (MENU 0 3 11).
     Rfi(rfi::RfiScr),
 }
 
@@ -237,6 +241,7 @@ macro_rules! each {
             Screen::Options($s) => $e,
             Screen::Aprs($s) => $e,
             Screen::AprsSent($s) => $e,
+            Screen::AprsTraffic($s) => $e,
             Screen::Msgs($s) => $e,
             Screen::Compose($s) => $e,
             Screen::QuickMsgs($s) => $e,
@@ -251,9 +256,10 @@ macro_rules! each {
             Screen::AutoReply($s) => $e,
             Screen::Dtmf($s) => $e,
             Screen::Sat($s) => $e,
+            Screen::Sstv($s) => $e,
+            Screen::Acars($s) => $e,
             Screen::Rad950($s) => $e,
             Screen::Rtcw($s) => $e,
-            Screen::Acars($s) => $e,
             Screen::Rfi($s) => $e,
         }
     };
@@ -314,6 +320,12 @@ pub trait View: Copy {
         false
     }
 
+    /// SIDE1 has a job of its own here (home's squelch and clarifier shortcuts, HF mode, the squelch screen, the
+    /// crossband repeater, the key test); otherwise it is the monitor key (SQL-9.3: [`App::monitor_key`]).
+    fn own_side1(self) -> bool {
+        false
+    }
+
     /// A short, long or repeat press (after the App's own: hold BACK, hold #, the lock, hold MENU).
     fn key(self, app: &mut App, e: KeyEvent, store: &impl ChannelStore);
 
@@ -368,6 +380,10 @@ impl Screen {
 
     pub(crate) fn own_arrows(self) -> bool {
         each!(self, s => s.own_arrows())
+    }
+
+    pub(crate) fn own_side1(self) -> bool {
+        each!(self, s => s.own_side1())
     }
 
     pub(crate) fn bar(self) -> bool {
@@ -471,10 +487,10 @@ impl App {
         // frame draws home first, so what the shortcut changed shows at once.
         let popup_frozen = !cleared
             && !popup_gone
-            && self.screen == Screen::Home
+            && matches!(self.screen, Screen::Home)
             && self.drawn.popup != 0
             && self.toast.is_some_and(|t| t.center && t.head.as_bytes() != STUCK_HEAD);
-        if popup_gone && !cleared && self.screen == Screen::Home && home::uncover(self, lcd, w::POPUP_BOX) {
+        if popup_gone && !cleared && matches!(self.screen, Screen::Home) && home::uncover(self, lcd, w::POPUP_BOX) {
             // HOME-8: the popup went from home's cards: only the cards under it are drawn again (DISP-25)
             self.drawn.popup_gone = false;
         } else if popup_gone && !cleared {
@@ -519,10 +535,10 @@ impl App {
             let h = shared::Mix::new().b(t.head.as_bytes()).b(t.body.as_bytes()).get() | 1;
             // on home: once, then only when its text changes (home waits under it); elsewhere every time, as the
             // screen may have drawn under it
-            if self.screen != Screen::Home || self.drawn.popup != h || !popup_frozen {
+            if !matches!(self.screen, Screen::Home) || self.drawn.popup != h || !popup_frozen {
                 w::popup(lcd, t.head.as_bytes(), t.body.as_bytes());
             }
-            self.drawn.popup = if self.screen == Screen::Home { h } else { 0 };
+            self.drawn.popup = if matches!(self.screen, Screen::Home) { h } else { 0 };
         } else {
             self.drawn.popup = 0;
         }

@@ -95,7 +95,7 @@ fn bar_inbox() {
     let mut r = Radio::new();
     let count = |r: &mut Radio| bar(r).into_iter().find(|t| t.s.chars().all(|c| c.is_ascii_digit()) && t.x0 < 100);
     let c = count(&mut r).expect("the sample has unread messages");
-    assert_eq!(c.s, "1", "the sample's one unread message, not its log entries");
+    assert_eq!(c.s, "2", "the sample's one unread message and its one unread page (DEC-22), not its other log entries");
     let red = |r: &mut Radio, t: &TextItem| {
         let px = r.sim.screen_rgb();
         (t.y0..=t.y1).any(|y| (t.x0..=t.x1).any(|x| px[(y * 240 + x) as usize] == rgb565_to_rgb(RED)))
@@ -105,7 +105,7 @@ fn bar_inbox() {
     r.press(Key::Menu).wait(300); // OK acknowledges the alert screen
     r.home();
     let c = count(&mut r).expect("count after the alert");
-    assert_eq!(c.s, "1", "an alert is the log's: the count stays the messages'");
+    assert_eq!(c.s, "2", "an alert is the log's: the count stays the messages' and pages'");
     assert!(red(&mut r, &c), "red while the alert is unread");
 }
 
@@ -159,7 +159,7 @@ fn quick_menu_on_hold_star() {
     r.home();
     let keyed = |r: &mut Radio| r.take_cmds().iter().any(|c| matches!(c, RadioCmd::Transmit { on: true, .. }));
     r.hold(Key::Star);
-    for t in ["PTT A", "Reverse", "PTT B", "Night red", "PF1", "GPS", "PF2", "Bluetooth", "Knob", "Brightness"] {
+    for t in ["PTT A", "Reverse", "PTT B", "Night/day", "PF1", "GPS", "PF2", "Bluetooth", "Knob", "Brightness"] {
         r.expect_text(t);
     }
     let rows = |r: &mut Radio| {
@@ -175,10 +175,12 @@ fn quick_menu_on_hold_star() {
     r.up(Key::Ptt(ferrite_core::keys::PTT_A)).wait(100);
     r.press(Key::Side(1)).press(Key::Side(2)).knob(2).wait(300);
     assert_eq!(rows(&mut r), ["9", "on", "off", "off", "on"]);
-    // PTT B: night red, and back.
+    // PTT B: night red, then daylight, then back (HOME-17).
     r.down(Key::Ptt(ferrite_core::keys::PTT_B)).wait(300);
     assert_eq!(r.sim.app().settings().theme, 2, "night red");
     r.up(Key::Ptt(ferrite_core::keys::PTT_B)).press(Key::Ptt(ferrite_core::keys::PTT_B)).wait(300);
+    assert_eq!(r.sim.app().settings().theme, 1, "daylight");
+    r.press(Key::Ptt(ferrite_core::keys::PTT_B)).wait(300);
     assert_eq!(r.sim.app().settings().theme, 0);
     assert!(!keyed(&mut r));
     // BACK closes it and does nothing else; the card shows the reverse.
@@ -253,7 +255,8 @@ fn idle_screen_is_still() {
 }
 
 /// A key's meaning doesn't depend on a setting, the theme or the layout: hold 1 opens the band scope and #
-/// the quick help whatever the look (DISP-14, NAV-6, KEY-1).
+/// the quick help whatever the look (DISP-14, NAV-6, KEY-1), but for single + scope, where # pauses and resumes
+/// the strip, as its hint says (MODE-5.1, decision 441).
 #[test]
 fn keys_mean_the_same_whatever_the_look() {
     let mut r = Radio::new();
@@ -262,7 +265,11 @@ fn keys_mean_the_same_whatever_the_look() {
         for theme in 0..3 {
             r.sim.app_mut().settings_mut().theme = theme;
             r.wait(200);
-            r.run("hold 1; expect screen \"Scope\"; home; press HASH; expect screen \"Holds\"; home");
+            if layout == 1 {
+                r.run("hold 1; expect screen \"Scope\"; home; press HASH; expect screen \"Home\"; expect text \"Scope paused\"; press HASH; home");
+            } else {
+                r.run("hold 1; expect screen \"Scope\"; home; press HASH; expect screen \"Holds\"; home");
+            }
         }
         let _ = layout;
         r.event(Event::Layout);
@@ -320,4 +327,44 @@ fn compose_lists_repaint_by_row() {
     r.run("press OK; wait 300ms; expect text \"Quick messages\"");
     let quick = per_step(&mut r);
     assert!(book <= channels * 5 / 4 && quick <= channels * 5 / 4, "book {book}, quick {quick}, channels {channels} px a step");
+}
+
+/// SAT-12.1, SAT-17.1: the alarm picker stays whole while the page under it ticks (the countdown before the rise, the live
+/// values while up), and closing it leaves the page exactly as a radio that never opened it; with the pass up the
+/// list's time to set and, over an hour away, the pointing page's rise fit their fields (the drop checks the cuts).
+#[test]
+fn sat_alarm_picker_stays_whole() {
+    use ferrite_core::keys::Key;
+    let box_px = |r: &Radio| -> Vec<u32> {
+        let px = r.sim.screen_rgb();
+        (84..234).flat_map(|y| (40..200).map(move |x| (x, y))).map(|(x, y)| px[y * 240 + x]).collect()
+    };
+    let (mut a, mut b) = (Radio::new(), Radio::new());
+    for r in [&mut a, &mut b] {
+        r.sim.jump(68);
+        r.wait(1000);
+        r.press(Key::Menu).wait(800); // the pass page, ISS an hour away
+        r.press(Key::Digit(0)).wait(800); // the pointing page: "rises 1h02"
+        r.press(Key::Digit(0)).wait(800); // the plot again
+    }
+    for up in [false, true] {
+        if up {
+            for r in [&mut a, &mut b] {
+                r.press(Key::Exit).wait(500);
+                r.wait(64 * 60_000); // ISS up
+                r.press(Key::Menu).wait(800);
+            }
+        }
+        a.press(Key::Hash).wait(300); // a press is 200 ms: the twin waits the same 500
+        b.wait(500);
+        let open = box_px(&a);
+        for _ in 0..5 {
+            a.wait(1000);
+            b.wait(1000);
+            assert!(box_px(&a) == open, "up={up}: the picker changed while the page ticked");
+        }
+        a.press(Key::Exit).wait(300);
+        b.wait(500);
+        assert!(a.sim.screen_rgb() == b.sim.screen_rgb(), "up={up}: closing it left something behind");
+    }
 }

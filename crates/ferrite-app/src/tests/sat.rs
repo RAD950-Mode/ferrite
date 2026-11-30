@@ -458,3 +458,210 @@ fn every_satellite_page_draws() {
     t.hold(Key::Exit);
     assert_eq!(t.app.screen(), Screen::Home);
 }
+
+/// SAT-8.2 (ferrite#79): through the minute around a pass's highest point, where Doppler moves fastest, the downlink
+/// is retuned only once it has drifted 1 kHz from what the chip has (each retune is the chip's receive off and on,
+/// a click with monitor on), never every second; and still within 1 kHz of the true Doppler.
+#[test]
+fn downlink_retunes_only_past_a_kilohertz() {
+    let p = a_pass(1);
+    let mut t = sat_app(p.aos + p.tmax as u32 - 30);
+    t.open(crate::screens::nav::Dest::Satellites);
+    t.wait(3000); // predicted
+    t.app.sat.cur = Some(p);
+    t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+    t.wait(1100);
+    let first = sat_cmds(&mut t).iter().rev().find_map(|c| if let RadioCmd::SatRx(f) = c { Some(*f) } else { None }).expect("tuned");
+    let (mut sent, mut last) = (std::vec![first], first);
+    for _ in 0..60 {
+        t.wait(1000);
+        for c in sat_cmds(&mut t) {
+            if let RadioCmd::SatRx(f) = c {
+                assert!(f.abs_diff(last) >= crate::sat::DOWN_STEP, "a retune under 1 kHz: {last} -> {f}");
+                sent.push(f);
+                last = f;
+            }
+        }
+        let (_, _, tp, pr) = t.app.sat_cur().expect("the pass");
+        let now = t.app.sat_now().unwrap();
+        let (want, _) = crate::sat::corrected(&tp, &t.app.sat_data().look(p.sat, now).unwrap_or_default(), &pr);
+        assert!(want.abs_diff(last) < crate::sat::DOWN_STEP, "the chip within 1 kHz of Doppler: {want} vs {last}");
+    }
+    let moved = sent.last().unwrap().abs_diff(first);
+    assert!(moved > 3 * crate::sat::DOWN_STEP, "Doppler at the pass's peak moves the downlink: {moved}");
+    assert!(sent.len() < 20, "retunes in a minute at the peak: {} ({sent:?})", sent.len());
+}
+
+/// SAT-22.1: hold 2 on the pass page cycles the satellite's uplink power, Low, Mid, High and round, as hold 2 cycles
+/// TX power on home (KEY-11): a popup names it, the options page shows the same value, the radio gets it for the
+/// next key-up; a tap of 2 still picks the second transponder.
+#[test]
+fn hold_2_cycles_the_uplink_power() {
+    let p = a_pass(1);
+    let mut t = sat_app(p.aos + 120);
+    t.open(crate::screens::nav::Dest::Satellites);
+    t.wait(3000);
+    t.app.sat.cur = Some(p);
+    t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+    t.wait(1100);
+    let _ = t.cmds();
+    assert_eq!(t.app.sat_data().prefs(1).power, 0, "Low to start");
+    for want in [1u8, 2, 0] {
+        t.hold(Key::Digit(2));
+        let pop = t.app.toast.filter(|x| x.center).map(|x| (std::string::String::from_utf8_lossy(x.head.as_bytes()).into_owned(), std::string::String::from_utf8_lossy(x.body.as_bytes()).into_owned()));
+        assert_eq!(pop.as_ref().map(|p| p.0.as_str()), Some("Uplink power"), "{pop:?}");
+        assert_eq!(pop.map(|p| p.1).as_deref(), Some(["Low", "Mid", "High"][want as usize]));
+        assert_eq!(t.app.sat_data().prefs(1).power, want);
+        t.wait(1100);
+        assert!(sat_cmds(&mut t).iter().any(|c| matches!(c, RadioCmd::SatTone { power, .. } if *power == want)), "the next key-up's power: {want}");
+    }
+    assert!(matches!(t.app.screen(), Screen::Sat(s) if s.page == 1 && s.opt == 0), "still on the pass page");
+}
+
+/// SAT-24: the satellite screen keeps the display lit from 5 minutes before a pass's rise to 5 minutes after its
+/// set: dark before the window (the 5 s backlight time), woken as it opens, lit through the pass and the 5 minutes
+/// after, dark again past them; on the list for any pass listed, and dark when nothing listed is near; never with
+/// the screen closed.
+#[test]
+fn display_stays_lit_around_a_pass() {
+    let p = a_pass(1);
+    let mut t = sat_app(p.aos - 900);
+    t.app.set.backlight = 1; // 5 s
+    t.open(crate::screens::nav::Dest::Satellites);
+    while t.app.sat_data().state() == ferrite_core::sat::data::State::Busy || t.app.sat_data().passes() == 0 {
+        t.wait(100);
+    }
+    t.app.screen = Screen::Sat(SatScr::pass_of(&p));
+    // the clock set: a jump predicts the list again (SAT-6), waited for
+    let at = |t: &mut T, utc: u32| {
+        t.app.sat_clock(Some(utc), true, Some(HERE));
+        t.wait(100);
+        while t.app.sat_data().state() == ferrite_core::sat::data::State::Busy {
+            t.wait(100);
+        }
+    };
+    // the pass page
+    at(&mut t, p.aos - 600);
+    t.wait(6000);
+    assert!(t.app.dark(), "10 min before the rise: the usual timer");
+    at(&mut t, p.aos - 290);
+    t.wait(200);
+    assert!(!t.app.dark(), "5 min before: woken");
+    t.wait(10_000);
+    assert!(!t.app.dark(), "and kept lit");
+    at(&mut t, p.aos + 60);
+    t.wait(10_000);
+    assert!(!t.app.dark(), "during the pass");
+    at(&mut t, p.los() + 280);
+    t.wait(10_000);
+    assert!(!t.app.dark(), "up to 5 min after the set (the page has moved on to the next pass)");
+    at(&mut t, p.los() + 310);
+    t.wait(6000);
+    assert!(t.app.dark(), "past the 5 min: the usual timer");
+    // the list: any pass listed
+    t.app.screen = Screen::Sat(SatScr::LIST);
+    at(&mut t, p.aos + 60);
+    t.wait(200);
+    assert!(!t.app.dark(), "the list with a pass up");
+    let d = t.app.sat_data();
+    let min = t.app.min_el();
+    let list: Vec<Pass> = (0..d.passes()).filter_map(|i| d.pass(i)).filter(|q| q.max_el >= min).collect();
+    let quiet = (p.los() + 600..p.aos + 43_200)
+        .step_by(60)
+        .find(|&u| list.iter().all(|q| u + 400 < q.aos || u > q.los() + 400))
+        .expect("a quiet time");
+    at(&mut t, quiet);
+    t.wait(6000);
+    assert!(t.app.dark(), "nothing listed near: the usual timer");
+    at(&mut t, p.aos + 60);
+    t.wait(200);
+    assert!(!t.app.dark(), "the pass near again: woken");
+    // closed
+    t.hold(Key::Exit);
+    assert!(!matches!(t.app.screen(), Screen::Sat(_)));
+    t.wait(6000);
+    assert!(t.app.dark(), "the screen closed: the usual timer, pass or not");
+    assert_eq!(t.app.sat.awake_until, 0, "the window's end let go with the screen");
+}
+
+/// SAT-12: the alarm set with the picker's keys as on the radio (# on the list, OK), then home with EXIT: the toast
+/// comes at the lead (Discord, Nov 26-27: no tone or toast on the radio; the host gets it, the radio still to explain).
+#[test]
+fn alarm_by_keys_then_home() {
+    let t0 = crate::sat::SIM_T0;
+    let mut t = sat_app(t0);
+    t.open(crate::screens::nav::Dest::Satellites);
+    t.wait(3000); // predicted
+    t.tap(Key::Hash);
+    t.tap(Key::Menu);
+    let p = t.app.sat_data().alarm().expect("an alarm set");
+    std::println!("alarm on sat {} aos {} (+{} s) lead {} fired {}", p.sat, p.aos, p.aos - t0, t.app.sat.alarm_lead, t.app.sat.fired);
+    t.tap(Key::Exit);
+    t.tap(Key::Exit);
+    std::println!("screen {:?}", t.app.screen());
+    let mut toast_at = None;
+    let mut s = 0;
+    while t0 + s < p.aos + 60 {
+        t.app.sat_clock(Some(t0 + s), true, Some(HERE));
+        t.wait(1000);
+        if toast_at.is_none() && t.app.toast.is_some_and(|x| x.icon) {
+            toast_at = Some(p.aos as i64 - (t0 + s) as i64);
+        }
+        s += 1;
+    }
+    std::println!("toast {:?} s before the rise; lead now {}, alarm {:?}", toast_at, t.app.sat.alarm_lead, t.app.sat_data().alarm().map(|a| a.aos));
+    assert!(toast_at.is_some(), "the alarm's toast came");
+}
+
+/// SAT-12: a clock that reads past the rise for a moment (a GPS searching indoors) doesn't spend the alarm: back on
+/// time, the toast comes at its lead, the alert tone with it, and it lights a dark screen.
+#[test]
+fn alarm_survives_a_clock_jump_and_lights_the_screen() {
+    let p = a_pass(0);
+    let mut t = sat_app(p.aos - 900);
+    t.app.set.alert_tones = true;
+    t.app.sat_set_alarm(p, 2); // 5 min
+    t.wait(200);
+    t.app.sat_clock(Some(p.aos + 30), true, Some(HERE)); // ahead for a moment
+    t.wait(1000);
+    assert!(t.app.toast.is_none_or(|x| !x.icon), "no toast for a pass the clock says has risen");
+    t.app.sat_clock(Some(p.aos - 600), true, Some(HERE)); // back on time
+    t.wait(1000);
+    t.app.set.backlight = 1;
+    t.wait(120_000); // the screen goes dark meanwhile
+    t.cmds();
+    let mut s = 0;
+    while t.app.toast.is_none_or(|x| !x.icon) && s < 600 {
+        t.app.sat_clock(Some(p.aos - 480 + s), true, Some(HERE));
+        t.wait(1000);
+        s += 1;
+    }
+    assert!(t.app.toast.is_some_and(|x| x.icon), "the toast at the lead");
+    assert!(!t.app.dark(), "the screen lit");
+    assert!(t.cmds().iter().any(|c| matches!(c, RadioCmd::Beep { .. })), "the alert tone");
+}
+
+/// SAT-25: the downlink starts open (the monitor latch on the active slot); SIDE1 puts the squelch on and off with
+/// the satellite screen's own toast, even with the active slot turned off (HOME-15.4 isn't asked); leaving the
+/// satellite screen takes the latch off, so home isn't left open.
+#[test]
+fn downlink_starts_open_side1_squelches() {
+    let p = a_pass(1);
+    let mut t = sat_app(p.aos + 120);
+    t.open(crate::screens::nav::Dest::Satellites);
+    t.wait(200);
+    assert!(t.cmds().contains(&RadioCmd::Monitor { slot: 0, on: true }), "open to start");
+    assert_eq!(t.app.monitor & 1, 1);
+    t.app.off |= 1; // the active slot turned off: the downlink's squelch still answers SIDE1
+    t.tap(Key::Side(1));
+    assert!(t.cmds().contains(&RadioCmd::Monitor { slot: 0, on: false }), "SIDE1: the squelch on");
+    assert!(t.app.toast.is_some_and(|x| x.head.as_bytes() == b"Squelch" && x.body.as_bytes().starts_with(b"on")));
+    t.tap(Key::Side(1));
+    assert!(t.cmds().contains(&RadioCmd::Monitor { slot: 0, on: true }), "SIDE1 again: open");
+    assert!(t.app.toast.is_some_and(|x| x.body.as_bytes().starts_with(b"off")));
+    t.app.off &= !1;
+    t.hold(Key::Exit);
+    let c = t.cmds();
+    assert!(c.contains(&RadioCmd::SatRx(0)) && c.contains(&RadioCmd::Monitor { slot: 0, on: false }), "home: the latch off: {c:?}");
+    assert_eq!(t.app.monitor & 1, 0);
+}

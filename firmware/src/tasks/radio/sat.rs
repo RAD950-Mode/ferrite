@@ -111,11 +111,16 @@ impl Radio {
         }
         let mut bk = self.chip(n);
         let (rssi, st) = (bk.rssi_dbm(), bk.status());
-        let open = st.squelch_open;
+        // SQL-9.4: a monitor on the active slot (SIDE1 on the pass page) opens the downlink whatever it hears.
+        // SAT-25: the downlink is no slot, so a slot's own mute or off doesn't squelch it
+        let monitored = self.monitor & 1 << self.active != 0;
+        let open = st.squelch_open || monitored;
         let hear = open && !(keyed && r.hd) && !self.muted;
         self.chip(n).af_out(if hear { AfOut::Normal } else { AfOut::Mute });
         if keyed {
-            AMP_EN[0].write(true);
+            // SAT-11.1 (decision 433): PB8 on silences the radio's own mic (decision 431), so full duplex keeps it as
+            // any key-up has it (off, or held for a speaker mic, SND-12) and hears the downlink on PE4 alone.
+            super::pb8(false);
             AMP_EN[1].write(hear);
         } else {
             speaker(hear);
@@ -124,18 +129,34 @@ impl Radio {
     }
 
     /// SAT-8: the uplink for the next key-up; keyed, the transmitting chip retuned there (to confirm on the bench:
-    /// a retune while keyed must not click or unlock, SAT-8's open point).
-    pub(super) fn sat_up(&mut self, f: Freq10) {
+    /// a retune while keyed must not click or unlock, SAT-8's open point). SAT-8.1: a retune while keyed passes the
+    /// key-up's frequency checks first, or the transmission ends there (a review of Nov 20, 2026: the uplink was
+    /// retuned keyed with no band-plan, emergency or power-table check).
+    pub(super) async fn sat_up(&mut self, f: Freq10) {
         let Some(r) = self.sat.as_mut() else { return };
         r.up = f;
         #[cfg(feature = "tx")]
         if let (Some(n), true) = (self.tx.chip, self.tx.slot == SAT_SLOT && self.path.keyed().is_some()) {
-            if self.tuned[n as usize].is_some_and(|(_, was)| was != f) && Sel::tx(f).chip() == n {
+            if self.tuned[n as usize].is_some_and(|(_, was)| was != f) {
+                if let Err(why) = self.retune_ok(f).and(if Sel::tx(f).chip() == n { Ok(()) } else { Err(Refusal::OutOfBand) }) {
+                    log(b"sat: uplink retune refused ", why as u32);
+                    self.transmit_cut().await;
+                    return self.refuse(SAT_SLOT, why);
+                }
                 let w = self.tx.cal.map_or(f, |c| c.tx_word(f));
                 self.chip(n).set_freq(w * 10);
                 self.tuned[n as usize] = Some((SAT_SLOT, f));
             }
         }
+    }
+
+    /// SAT-8.1: may the keyed uplink move to `f`: the key-up's frequency checks (`TxCal::keyed_retune`) with the
+    /// region and Extend TX of the last plan and the key-up's power level.
+    #[cfg(feature = "tx")]
+    fn retune_ok(&self, f: Freq10) -> Result<(), Refusal> {
+        let (region, extend) = self.tx.region.ok_or(Refusal::Locked)?;
+        let power = self.tx.data.unwrap_or(self.tx.power[self.tx.slot as usize % 4]).min(2);
+        self.tx.cal.ok_or(Refusal::NotCalibrated)?.keyed_retune(f, region, extend, power)
     }
 
     /// SAT-10, SAT-11: the uplink's tone (keyed: on the transmitting chip now, the arming tone giving way to the
@@ -192,8 +213,11 @@ impl Radio {
         if let Err(why) = self.tx.seq.check(&req, &self.path, now) {
             return self.refuse(SAT_SLOT, why);
         }
-        let Some(pa) = self.tx.cal.and_then(|c| c.dac(f, r.power)) else {
-            return self.refuse(SAT_SLOT, Refusal::NotCalibrated);
+        // CAL-6.1: a band whose curves failed a check is locked; outside every row, not calibrated
+        let pa = match self.tx.cal.map(|c| c.pa(f, r.power)) {
+            Some(Ok(pa)) => pa,
+            Some(Err(why)) => return self.refuse(SAT_SLOT, why),
+            None => return self.refuse(SAT_SLOT, Refusal::NotCalibrated),
         };
         if !self.has(n) {
             return self.refuse(SAT_SLOT, Refusal::Locked);
@@ -205,14 +229,15 @@ impl Radio {
         }
         self.ldo_on(n);
         self.tuned[n as usize] = Some((SAT_SLOT, f));
-        self.chip(n).dtmf_rx(false);
-        self.dtmf_key[n as usize] = None;
+        self.tx_take(n); // TX-49.2: DTMF detection, SAME or the pager on the uplink's chip off
         let setup = self.tx_chip_setup(f, false, r.tone, false);
         radio_chip::tx_setup(&mut self.chip(n), &setup);
+        self.rx_set[n as usize] = None; // SQL-18.10: the next receive tune is the full one
         self.tx.pa = pa;
         self.tx.fault = false;
         (self.tx.data, self.tx.slot, self.tx.dialled) = (Some(r.power), SAT_SLOT, false);
-        self.live.tx = TxLive { keyed: false, slot: SAT_SLOT, mic: 0, refused: None, dtmf_sent: self.live.tx.dtmf_sent, voice: self.live.tx.voice, ptt_stuck: self.live.tx.ptt_stuck };
+        let mic_src = self.mic_route(); // SND-12.7
+        self.live.tx = TxLive { keyed: false, slot: SAT_SLOT, mic: 0, refused: None, refusals: self.live.tx.refusals, dtmf_sent: self.live.tx.dtmf_sent, voice: self.live.tx.voice, ptt_stuck: self.live.tx.ptt_stuck, mic_src };
         let mut st = Steps::default();
         let k = if fd { self.tx.seq.key_fd(&req, &mut self.path, now, &mut st) } else { self.tx.seq.key(&req, &mut self.path, now, &mut st) };
         if let Err(why) = k {

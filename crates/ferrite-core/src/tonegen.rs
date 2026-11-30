@@ -250,14 +250,70 @@ pub fn counter_chip(f: Freq10) -> Option<u8> {
     }
 }
 
-/// The mic meter (TX-12) from PA0, the mic-level tap stock's VOX reads (decision 76): stock uses the reading's top
-/// 8 bits; this many counts is shown as full deviation (to confirm on the bench, with the VOX thresholds' scale:
-/// level 1 opens at 101).
-pub const MIC_FULL: u16 = 160;
+/// How long a counter reading stays on screen after its chip's last agreeing pair (TSRCH-10.3).
+pub const COUNTER_SHOW_MS: u32 = 2_000;
 
-/// PA0's 12-bit reading as % of full deviation, 0-100.
-pub fn mic_percent(adc: u16) -> u8 {
-    ((adc >> 4).min(MIC_FULL) as u32 * 100 / MIC_FULL as u32) as u8
+/// The counter's two chips measuring at once (TSRCH-10.3: both band receive selects on, SAFE-24): each chip's last
+/// raw reading and its last kept one. A reading counts only on the chip whose band it is in and when it agrees with
+/// that chip's reading before (`counter_agree`), so the junk a strong UHF carrier puts into the VHF chip (overload,
+/// images) never shows or hides the UHF chip's reading. On screen: the strongest kept reading of the last
+/// [`COUNTER_SHOW_MS`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CounterPair {
+    last: [Option<Freq10>; 2],
+    kept: [Option<(Freq10, i16, u32)>; 2],
+}
+
+impl CounterPair {
+    /// Chip `chip`'s reading `got` (10 Hz) at `rssi` dBm, at `now` ms: the frequency when it is kept.
+    pub fn reading(&mut self, chip: u8, got: Freq10, rssi: i16, now: u32) -> Option<Freq10> {
+        let c = (chip & 1) as usize;
+        let prev = self.last[c].replace(got);
+        if counter_chip(got) != Some(chip & 1) {
+            return None;
+        }
+        let f = prev.and_then(|p| counter_agree(p, got))?;
+        self.kept[c] = Some((f, rssi, now));
+        Some(f)
+    }
+
+    /// What the screen shows at `now`: the strongest reading kept in the last [`COUNTER_SHOW_MS`] (frequency, dBm).
+    pub fn shown(&self, now: u32) -> Option<(Freq10, i16)> {
+        self.kept
+            .iter()
+            .flatten()
+            .filter(|&&(_, _, at)| now.wrapping_sub(at) < COUNTER_SHOW_MS)
+            .max_by_key(|&&(_, rssi, _)| rssi)
+            .map(|&(f, rssi, _)| (f, rssi))
+    }
+}
+
+/// The BK4829's voice amplitude (REG_64<15:0>, read only): the TX audio's level after the mic stage, whichever mic
+/// feeds it (TX-12, decision 430).
+pub const REG_VOICE_AMP: u8 = 0x64;
+/// The mic meter's steps (TX-12): REG_64 at 1 dB to 20 dB over its floor with the mic quiet, 110 on black
+/// (Nov 22, 2026: Dry TX, gain 9, 110-114 silent; speech at a normal distance read a median of 263 and peaks of
+/// 700-1050). 110 x 10^(d/20), rounded.
+pub static MIC_AMP_STEPS: [u16; 20] =
+    [123, 138, 155, 174, 196, 219, 246, 276, 310, 348, 390, 438, 491, 551, 619, 694, 779, 874, 981, 1100];
+
+/// REG_64's reading as the mic meter's 0-100: 5 a dB over the floor, full at 20 dB.
+pub fn mic_amp_percent(amp: u16) -> u8 {
+    MIC_AMP_STEPS.iter().take_while(|&&t| amp >= t).count() as u8 * 5
+}
+
+/// TX-12.5 (ferrite#180): the mic meter with the gain applied. REG_64 reads the mic before the gain stages (black
+/// with a speaker mic, Nov 24, 2026: 108-112 silent at Mic gain 1, 8 and 12 while the noise on air rose 22 dB), so
+/// the meter adds the key-up's gain against the scale's own (decision 431's calibration, Mic gain 9: REG_7D 0x3F,
+/// REG_2C [`crate::vox::PRE_STOCK`]): half a dB a REG_7D count, about 1 dB a REG_2C count. Silence stays empty: a
+/// reading at the floor shows nothing at any gain (else a high gain lit half the bar with no one speaking).
+pub fn mic_meter(amp: u16, mic: u8, pre: u8) -> u8 {
+    let steps = MIC_AMP_STEPS.iter().take_while(|&&t| amp >= t).count() as i32;
+    if steps == 0 {
+        return 0;
+    }
+    let half_db = (mic as i32 - 0x3F) + 2 * (pre as i32 - crate::vox::PRE_STOCK as i32);
+    ((2 * steps + half_db).div_euclid(2).clamp(0, 20) * 5) as u8
 }
 
 #[cfg(test)]
@@ -314,11 +370,55 @@ mod tests {
         assert_eq!(counter_chip(mhz(28)), None, "HF needs the relay");
     }
 
+    /// TSRCH-10.3: both chips at once. A strong UHF carrier's junk in the VHF chip neither shows nor hides the UHF
+    /// chip's reading; the strongest fresh reading shows; a reading goes after COUNTER_SHOW_MS.
+    #[test]
+    fn counter_pair() {
+        let mut c = CounterPair::default();
+        let uhf = mhz(446) + 47_500;
+        // The VHF chip returns junk every reading (never two alike, or out of its band); the UHF chip reads true.
+        let junk = [mhz(148) + 65_830, mhz(223) + 23_750, mhz(149) + 1_200, mhz(446) + 47_500, mhz(150) + 7];
+        let mut t = 0;
+        for (i, j) in junk.iter().enumerate() {
+            assert_eq!(c.reading(0, *j, -60, t), None, "junk {i} kept");
+            let u = c.reading(1, uhf + (i as u32 % 2) * 10, -40, t + 50);
+            if i > 0 {
+                assert!(u.is_some(), "the UHF reading {i}");
+            }
+            t += 300;
+        }
+        assert_eq!(c.shown(t).map(|(f, _)| f / 100), Some(uhf / 100));
+        // A real VHF carrier, stronger: it shows.
+        c.reading(0, mhz(146) + 52_000, -20, t);
+        c.reading(0, mhz(146) + 52_010, -20, t + 300);
+        assert_eq!(c.shown(t + 300), Some((mhz(146) + 52_005, -20)));
+        // Both gone: after COUNTER_SHOW_MS nothing shows.
+        assert_eq!(c.shown(t + 300 + COUNTER_SHOW_MS), None);
+    }
+
+    /// TX-12.3: REG_64's voice amplitude as the meter's %.
     #[test]
     fn mic_meter() {
-        assert_eq!(mic_percent(0), 0);
-        assert_eq!(mic_percent(80 << 4), 50);
-        assert_eq!(mic_percent(0xFFF), 100);
+        assert_eq!(mic_amp_percent(0), 0);
+        assert_eq!(mic_amp_percent(112), 0, "the quiet floor: empty");
+        assert_eq!(mic_amp_percent(263), 35, "normal speech's median: 7 dB");
+        assert_eq!(mic_amp_percent(1100), 100);
+        assert_eq!(mic_amp_percent(0xFFFF), 100, "past full scale: full");
+        // TX-12.5: the gain applied moves it; Mic gain 9 (0x3F, 34) is the scale's own; silence stays empty
+        use crate::vox::{mic_reg_for, PRE_STOCK};
+        let at = |amp, g| {
+            let (m, p) = mic_reg_for(g, false);
+            super::mic_meter(amp, m, p)
+        };
+        assert_eq!(at(263, 9), mic_amp_percent(263), "at 9 as before");
+        assert_eq!(at(263, 12), 35 + 8 * 5, "12: 8 dB more (REG_7D at its top, REG_2C 42 against 34)");
+        assert_eq!(at(263, 8), 35 - 15, "8: 2.5 dB less, rounded down");
+        assert_eq!(at(263, 1), 0, "1: 20 dB less, empty");
+        for g in [1, 8, 9, 12] {
+            assert_eq!(at(112, g), 0, "the quiet floor stays empty at gain {g}");
+        }
+        assert_eq!(at(1100, 12), 100, "full stays full");
+        assert_eq!(super::mic_meter(263, 0x3F, PRE_STOCK), 35);
     }
 
     /// TONE-18: tail elimination as stock: 55 Hz with no sub-tone, the phase shift on CTCSS, the DCS turn-off

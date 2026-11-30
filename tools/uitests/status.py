@@ -3,7 +3,7 @@ import re
 
 from .core import test
 
-BAR_KEYS = {"lock", "scan", "watch", "inbox", "alert", "gps", "bt_on", "bt", "battery", "low", "cutoff", "dry", "lpm", "clock", "utc", "call", "mcu", "switches", "held_us", "why"}  # dry: SBAR-22; bt_on: SBAR-8; lpm: SBAR-24; mcu ... why: PWR-26.6
+BAR_KEYS = {"lock", "scan", "watch", "inbox", "alert", "gps", "bt_on", "bt", "battery", "low", "cutoff", "dry", "lpm", "clock", "utc", "call", "mcu", "switches", "held_us", "why", "vox", "spk"}  # dry: SBAR-22; bt_on: SBAR-8; lpm: SBAR-24; vox: SBAR-25; spk: SBAR-26; mcu ... why: PWR-26.6
 CPU_KEYS = {"cpu", "cpu24", "cpu120", "at24"}  # SELF-9.1, SELF-9.3: once measured, and each speed only if it stayed there
 
 
@@ -139,7 +139,9 @@ def gps_icon_follows_the_fix(t):
     gps = u.bar["gps"]
     want = "off" if row.startswith("Off") else "fix" if row.startswith("Fix") else "searching"
     t.eq(gps, want, f"the bar's icon for GPS {row!r}")
-    t.eq(t.get("0 6 1") == "Off", gps == "off", "the icon is off exactly when GPS is off")
+    # Off: no icon; Auto can have the receiver off too (it says so in the GPS row, checked above)
+    if t.get("0 6 1") == "Off":
+        t.eq(gps, "off", "GPS set Off: no icon")
     if t.sim:
         t.note("GPS off and on: the simulator's GPS ignores 0 6 1 (radio only)")
         return

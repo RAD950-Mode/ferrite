@@ -31,6 +31,8 @@ pub enum Of {
     Channels,
     /// Home's APRS card (APRS-17).
     AprsCard,
+    /// Home's pager card (DEC-21).
+    PagerCard,
     /// A station's page (APRS-41) and the Contacts screen (APRS-40).
     Station,
     Contacts,
@@ -86,6 +88,8 @@ pub(crate) enum Act {
     Grid,
     /// The arrival alarm's next radius (GPS-12, 0 6 7): off, 50 m ... 1 km.
     Arrival,
+    /// APRS-13.6: message retries, the next of 0 (off) to 4.
+    Retries,
     /// On the station, contact or waypoint under the page; true asks first (MENU-23).
     Sel(super::contacts::Sel, bool),
     /// On the message selected under the page: stop sending it (APRS-13.1), or send it again (APRS-13.2).
@@ -103,13 +107,15 @@ const LOG: [Opt; 3] = [
     ("Clear the log", Act::Confirm(Simple::ClearLog), txt!("All events, unread ones too")),
     ("Decoder settings", Act::Open(Dest::Group(4)), txt!("Pagers, DTMF, popups, weather")),
 ];
-const MESSAGES: [Opt; 6] = [
+const MESSAGES: [Opt; 7] = [
     ("Write a message", Act::Open(Dest::Compose), txt!("Recipient, then the text")),
     ("Quick messages", Act::Open(Dest::QuickMessages), txt!("The nine shown on an empty message")),
     ("Contacts", Act::Open(Dest::Contacts), txt!("Saved stations and their names")),
     ("Mark all read", Act::Do(Simple::MessagesReadAll), txt!("Clears the unread count")), // APRS-46
     ("Delete all messages", Act::Confirm(Simple::ClearMessages), txt!("Inbox and sent, unread too")), // APRS-46
-    ("APRS settings", Act::Open(Dest::Group(5)), txt!("Ringer, path, retries")),
+    ("APRS settings", Act::Open(Dest::Group(5)), txt!("Ringer, path, beacons")),
+    // APRS-13.6: last, so the message pages' rows (MESSAGES[0..=5]) keep their digits
+    ("Message retries", Act::Retries, txt!("Tries after the first, until an ack")),
 ];
 /// APRS-46.1: deletes the message under the page.
 const MSG_DELETE: Opt = ("Delete message", Act::MsgDelete, txt!("This one only, either way"));
@@ -126,7 +132,7 @@ const MSG_SENDING: [Opt; 8] = [
     MESSAGES[5],
 ];
 const MSG_ENDED: [Opt; 8] = [
-    ("Send again", Act::MsgResend, txt!("As a new message, five new tries")),
+    ("Send again", Act::MsgResend, txt!("As a new message, tried afresh")),
     MSG_DELETE,
     MESSAGES[0],
     MESSAGES[1],
@@ -147,7 +153,7 @@ const SCOPE: [Opt; 1] = [("Scope settings", Act::Open(Dest::Sub(3, 1)), txt!("Ba
 /// row (beacons alone hold C); a digit opens a row that opens a screen (MENU-25), so OK 1 reads the messages.
 pub(crate) const APRS_ROW_HEARD: u8 = 1;
 pub(crate) const APRS_ROW_BEACON_NOW: u8 = 3;
-const APRS: [Opt; 7] = [
+const APRS: [Opt; 8] = [
     ("Messages", Act::Open(Dest::AprsMessages), txt!("Inbox, sent and compose")),
     ("Heard", Act::Open(Dest::AprsHeard), txt!("Stations heard, newest first")),
     ("Sent", Act::Open(Dest::AprsSent), txt!("Your beacons and who repeated them")),
@@ -155,14 +161,24 @@ const APRS: [Opt; 7] = [
     ("Event log", Act::Open(Dest::EventLog), txt!("Everything decoded and logged")),
     ("Clear the heard list", Act::Confirm(Simple::ClearHeard), txt!("Stations return when heard")),
     ("APRS settings", Act::Open(Dest::Group(5)), txt!("Beacon, path, symbol, frequency")),
+    // APRS-59: at the end, so the rows before keep their numbers (MENU-6.1)
+    ("Traffic", Act::Open(Dest::AprsTraffic), txt!("Every packet heard lately, newest first")),
+];
+/// DEC-21: the pager list, from C's pager card (OK or hold MENU), opened on Pages.
+const PAGER: [Opt; 4] = [
+    ("Pages", Act::Open(Dest::Pages), txt!("Pages heard, newest first")),
+    ("Event log", Act::Open(Dest::EventLog), txt!("Everything decoded and logged")),
+    ("Capcode filter", Act::Open(Dest::Text(super::text::TextFor::Capcode)), txt!("Only this capcode; # in it clears")),
+    ("Pager settings", Act::Open(Dest::Sub(4, 2)), txt!("Decode, frequency, capcode")),
 ];
 const CHANNELS: [Opt; 1] = [("Show hidden channels", Act::ShowHidden, txt!("Hidden channels stay reachable by number"))];
-const WAYPOINTS: [Opt; 5] = [
+const WAYPOINTS: [Opt; 6] = [
     ("Mark here", Act::Do(Simple::MarkHere), txt!("A waypoint at this fix")),
     ("Add a grid square", Act::Grid, txt!("A waypoint at a square's centre: FN31pr")),
     ("Arrival alarm", Act::Arrival, txt!("Off, 50 m to 1 km from the one you go to")),
     ("Use as fixed position", Act::Sel(Sel::Fixed, false), txt!("This waypoint, used when there's no fix")),
     ("GPS position", Act::Open(Dest::GpsPosition), txt!("Fix, satellites, grid square")),
+    ("Delete", Act::Sel(Sel::Delete, true), txt!("This waypoint only; the rest move up")), // GPS-10.2
 ];
 const STATION: [Opt; 3] = [
     ("Message", Act::Sel(Sel::Message, false), txt!("Write this station a message")),
@@ -179,6 +195,7 @@ pub(crate) fn rows(of: Of) -> &'static [Opt] {
     match of {
         Of::Log => &LOG,
         Of::Heard | Of::AprsCard => &APRS,
+        Of::PagerCard => &PAGER,
         Of::Messages => &MESSAGES,
         Of::MsgSending => &MSG_SENDING,
         Of::MsgEnded => &MSG_ENDED,
@@ -204,6 +221,7 @@ pub(crate) fn title(of: Of) -> &'static [u8] {
         Of::Scope => b"Scope",
         Of::Channels => b"Channels",
         Of::AprsCard => b"APRS slot",
+        Of::PagerCard => b"Pager slot",
         Of::Station => b"APRS station",
         Of::Contacts => b"Contacts",
     }
@@ -272,9 +290,10 @@ impl View for Options {
                     if store.data().request(op) {
                         match op {
                             // the log's: the mail badge counts messages (INBOX-3.1); an emptied log has none new (INBOX-3.2)
-                            Op::ReadAll | Op::ClearLog => app.log_unread = 0,
+                            Op::ReadAll | Op::ClearLog => (app.log_unread, app.pages_unread) = (0, 0), // DEC-22: pages are log entries
                             // INBOX-3.2: each message read takes its log entry with it (INBOX-7.1), as one read does
-                            Op::MessagesReadAll => (app.log_unread, app.inbox) = (app.log_unread.saturating_sub(app.inbox), 0),
+                            // DEC-22: and the pages among them
+                            Op::MessagesReadAll => (app.log_unread, app.inbox, app.pages_unread) = (app.log_unread.saturating_sub(app.badge()), 0, 0),
                             Op::ClearMessages => app.inbox = 0, // APRS-46
                             _ => {}
                         }
@@ -315,6 +334,13 @@ impl View for Options {
                     }
                     app.show_toast(b"Arrival alarm", v.as_bytes(), false);
                 }
+                Act::Retries => {
+                    let c = app.aprs_cfg();
+                    let n = (c.retries.min(crate::aprs::RETRIES_DEFAULT) + 1) % (crate::aprs::RETRIES_DEFAULT + 1);
+                    app.edit_aprs(n as i32, |c, v| c.retries = v as u8);
+                    app.back();
+                    app.show_toast(b"Message retries", retries_text(n).as_bytes(), false);
+                }
                 Act::ShowHidden => {
                     app.set.show_hidden = !app.set.show_hidden;
                     app.back();
@@ -335,10 +361,22 @@ impl View for Options {
         }
     }
 
-    fn render(self, app: &mut App, lcd: &mut impl Panel, _: &Cx<impl ChannelStore>) {
+    fn render(self, app: &mut App, lcd: &mut impl Panel, cx: &Cx<impl ChannelStore>) {
         let all = rows(self.of);
         app.page(lcd, (self.of, self.confirm));
-        options_page(app, lcd, all.iter().map(|(l, a, _)| (l.as_bytes(), if matches!(a, Act::Open(_)) { b">".as_slice() } else { b"" })), self.row);
+        let retries = retries_text(app.aprs_cfg().retries); // APRS-13.6: the row shows its value
+        // APRS-59.10: the APRS list's Traffic row counts the packets dropped as malformed, its help says the last
+        // one's reason
+        let bad = malformed(self.of, cx.store.data());
+        let right = |a: &Act| -> &[u8] {
+            match a {
+                Act::Open(Dest::AprsTraffic) if bad.0 > 0 => bad.1.as_bytes(),
+                Act::Open(_) => b">",
+                Act::Retries => retries.as_bytes(),
+                _ => b"",
+            }
+        };
+        options_page(app, lcd, all.iter().map(|(l, a, _)| (l.as_bytes(), right(a))), self.row);
         let (label, _, help) = all[self.row as usize % all.len()];
         if self.confirm {
             let mut q = Buf::<32>::new();
@@ -351,7 +389,14 @@ impl View for Options {
             p.push(b" MENU");
             // under the rows and "0 Full menu": six or seven rows push it down
             let y = opts_help_y(all.len());
-            app.help_txt(lcd, y, 46, help, p.as_bytes());
+            match all[self.row as usize % all.len()].1 {
+                Act::Open(Dest::AprsTraffic) if bad.0 > 0 => {
+                    if app.dirty(crate::screens::shared::R_HELP, crate::screens::shared::Mix::new().h(&3u8).h(&bad.2).h(&p).get()) {
+                        ferrite_ui::widgets::help_box(lcd, y, 46, bad.2.as_bytes(), p.as_bytes());
+                    }
+                }
+                _ => app.help_txt(lcd, y, 46, help, p.as_bytes()),
+            }
         }
     }
 
@@ -362,6 +407,29 @@ impl View for Options {
             Hints::new(&[("OK", "Do it"), ("0", "Full menu"), ("BACK", "Back")])
         }
     }
+}
+
+/// APRS-59.10: on the APRS list, the packets dropped as malformed since power-on: the count, the Traffic row's
+/// value ("3 malformed") and its help ("3 malformed since power-on, the last: bad Mic-E"); a count of 0 elsewhere.
+pub(crate) fn malformed(of: Of, d: &dyn crate::data::Data) -> (u16, Buf<16>, Buf<64>) {
+    let (n, why) = if matches!(of, Of::Heard | Of::AprsCard) { d.aprs_malformed() } else { (0, "") };
+    let (mut row, mut help) = (Buf::<16>::new(), Buf::<64>::new());
+    if n > 0 {
+        let _ = ufmt::uwrite!(row, "{} malformed", n);
+        let _ = ufmt::uwrite!(help, "{} malformed since power-on, the last: {}", n, why);
+    }
+    (n, row, help)
+}
+
+/// APRS-13.6: message retries as shown: "off", or the count.
+fn retries_text(n: u8) -> Buf<4> {
+    let mut b = Buf::<4>::new();
+    if n == 0 {
+        b.set(b"off");
+    } else {
+        let _ = ufmt::uwrite!(b, "{}", n.min(crate::aprs::RETRIES_DEFAULT));
+    }
+    b
 }
 
 /// Where an options page's help box goes (under five rows and "0 Full menu"; lower under more).

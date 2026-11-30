@@ -1,6 +1,7 @@
 //! The six tasks (`docs/firmware-design.md`, "Software architecture"), each the only owner of its hardware, plus
 //! the input sampler that feeds the UI.
 
+pub mod acars;
 pub mod aprs;
 pub mod decode;
 pub mod dsp;
@@ -9,6 +10,7 @@ pub mod input;
 pub mod link;
 pub mod radio;
 pub mod restore;
+pub mod sstv;
 pub mod storage;
 pub mod ui;
 

@@ -23,7 +23,7 @@ impl Radio {
             self.si_heard = si_heard;
             self.live.bcast_heard = si_heard;
         }
-        speaker((slot_heard || si_heard) && !self.muted);
+        speaker(ferrite_core::audioout::speaker(slot_heard, si_heard, self.muted));
     }
 
     /// HF mode's report: frequency, signal and which receiver (ModeLive::Hf).
@@ -67,7 +67,8 @@ impl Radio {
     }
 
     /// BCR-23: while FM broadcast plays no chip listens to the broadcast slot, nor to a slot needing the band relay,
-    /// which FM leaves released (BCR-15). In slow flash (memory.x): once a receive tick.
+    /// which FM leaves released (BCR-15). The other slots watch as usual; BCR-23.1 keeps that hop quiet. In slow
+    /// flash (memory.x): once a receive tick.
     #[inline(never)]
     pub(super) fn bcast_off(&self) -> u8 {
         if self.fm.is_none() {

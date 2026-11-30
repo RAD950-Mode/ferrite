@@ -93,11 +93,6 @@ impl Pin {
         self.purpose == POWER_ON
     }
 
-    fn secs(app: &App) -> u16 {
-        (app.now / 1000) as u16
-    }
-
-    /// Seconds still to wait (PIN-3).
     /// The line under the boxes (PIN-3): the wait after three wrong PINs, or the attempts left; amber once one
     /// was wrong.
     fn note(self, app: &App) -> (Buf<32>, bool) {
@@ -108,7 +103,7 @@ impl Pin {
             return (line, true);
         }
         if !self.new_pin() {
-            let left = TRIES - app.set.pin_misses;
+            let left = TRIES.saturating_sub(app.set.pin_misses);
             let _ = uwrite!(line, "{} attempt{} left", left, if left == 1 { "" } else { "s" });
             return (line, left < TRIES);
         }
@@ -127,12 +122,15 @@ impl Pin {
         (head, self.n, self.note(app).0)
     }
 
+    /// Seconds still to wait (PIN-3), rounded up: the wait owed, less what has run since it began counting in
+    /// this power-on (not yet: all of it).
     fn waiting(self, app: &App) -> u16 {
-        if app.set.pin_wait == 0 {
+        let owed = app.pin_owed_ms();
+        if owed == 0 {
             return 0;
         }
-        let left = app.set.pin_wait.wrapping_sub(Pin::secs(app)) as i16;
-        left.max(0) as u16
+        let gone = if app.pin_wait_at == 0 { 0 } else { (app.now.wrapping_sub(app.pin_wait_at) as i32).max(0) as u32 };
+        owed.saturating_sub(gone).div_ceil(1000) as u16
     }
 
     fn digit(self, i: usize) -> u8 {
@@ -176,7 +174,7 @@ impl Pin {
             return again.put(app);
         }
         if self.value() == app.set.pin && self.n == app.set.pin_len {
-            app.set.pin_misses = 0;
+            app.pin_right();
             match self.purpose {
                 UNLOCK => {
                     app.unlock();
@@ -194,13 +192,39 @@ impl Pin {
                     app.back();
                     app.show_toast(b"Channel-only mode", b"off", false);
                 }
-                _ => app.go_home(),
+                _ => {
+                    app.go_home();
+                    app.resume_tool(); // BOOT-19: the tool open at power off, after the PIN
+                }
             }
             return;
         }
         app.pin_miss();
         Pin { n: 0, ..self }.put(app);
         app.show_toast(b"Wrong PIN", b"", false);
+    }
+}
+
+/// PIN-2.1: at power on, the owner card (SETUP-11) under the boxes, so a found radio says whose it is: the
+/// callsign, name, phone and e-mail that are set. Nothing when the card is empty (the callsign alone isn't a card).
+#[inline(never)]
+fn owner_lines(app: &App, lcd: &mut impl Panel) {
+    let s = &app.set;
+    lcd.fill(0, 184, 240, w::HINT_Y - 184, BG);
+    if s.owner.iter().all(|t| t.is_empty()) {
+        return;
+    }
+    lcd.fill(10, 186, 220, 1, LINE);
+    lcd.text4_aligned(120, 206, Align::Center, b"IF FOUND, PLEASE CONTACT", &UI_12, SUB, BG);
+    // PIN-2.1: the name first and larger (what a finder reads), then the callsign, phone and e-mail.
+    let mut y = 228;
+    for (k, line) in [s.owner[0].as_bytes(), s.callsign.as_bytes(), s.owner[1].as_bytes(), s.owner[2].as_bytes()].into_iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let (f, step) = if k == 0 { (&UI_15B, 21) } else { (&UI_12B, 17) };
+        lcd.text4_aligned(120, y, Align::Center, w::fit(line, f, 220), f, TEXT, BG);
+        y += step;
     }
 }
 
@@ -229,7 +253,7 @@ impl App {
             && digits.iter().all(u8::is_ascii_digit)
             && digits.iter().fold(0u32, |v, &d| v * 10 + (d - b'0') as u32) == self.set.pin;
         if ok {
-            self.set.pin_misses = 0;
+            self.pin_right();
             return RemotePin::Ok;
         }
         if self.pin_miss() {
@@ -240,17 +264,42 @@ impl App {
         RemotePin::Wrong
     }
 
-    /// PIN-3: one more miss; the third starts the wait (true then).
+    /// PIN-3: one more miss; the third starts the wait (true then). Both kept with the settings, so a power cycle
+    /// doesn't undo them (decision 498).
     fn pin_miss(&mut self) -> bool {
-        let now = Pin::secs(self);
         let s = &mut self.set;
-        s.pin_misses += 1;
+        s.pin_misses = s.pin_misses.saturating_add(1);
         if s.pin_misses >= TRIES {
             s.pin_misses = 0;
-            s.pin_wait = now.wrapping_add(WAIT_S).max(1);
+            s.pin_wait = WAIT_S;
+            self.pin_wait_at = self.now.max(1);
             return true;
         }
         false
+    }
+
+    /// PIN-3: the right PIN clears the count and any wait.
+    fn pin_right(&mut self) {
+        (self.set.pin_misses, self.set.pin_wait, self.pin_wait_at) = (0, 0, 0);
+    }
+
+    /// PIN-3: the wait owed in ms, never more than the rule's 30 s (an older record held an end time in seconds of
+    /// uptime: the 0.9.9 to-do's "~800 s lockout").
+    fn pin_owed_ms(&self) -> u32 {
+        self.set.pin_wait.min(WAIT_S) as u32 * 1000
+    }
+
+    /// PIN-3: a wait owed starts counting at this power-on's first tick, and is cleared once it has run (one
+    /// settings write, not one a second); the clock wrapping round never brings it back.
+    pub(crate) fn pin_wait_tick(&mut self) {
+        let owed = self.pin_owed_ms();
+        if owed == 0 {
+            self.pin_wait_at = 0;
+        } else if self.pin_wait_at == 0 {
+            self.pin_wait_at = self.now.max(1);
+        } else if self.now.wrapping_sub(self.pin_wait_at) as i32 >= owed as i32 {
+            (self.set.pin_wait, self.pin_wait_at) = (0, 0);
+        }
     }
 }
 
@@ -372,6 +421,9 @@ impl View for Pin {
         }
         // No "forgot it" hint on the screen (Alex, Oct 15, 2026): the way out (hold MENU at power on, PIN-6) is in the
         // manual only.
+        if self.blocks() && app.dirty(R_HELP, Mix::new().h(&app.set.owner).h(&app.set.callsign).get()) {
+            owner_lines(app, lcd);
+        }
     }
 
     fn hints(self, _: &App) -> Hints {
