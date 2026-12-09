@@ -2059,37 +2059,48 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
 
     let g = &store.extra.gps;
     let now_tick = Instant::now().as_ticks() as u32;
-    let (utc_sec, ms_in_sec, uncert_ms, clock_src, gps_grid) = if let Some(fix) = g.onboard_fix() {
+    // Track onboard GPS grid & Distress position whenever a 2D/3D fix is available, independently of UTC sync.
+    let gps_grid = if let Some(fix) = g.onboard_fix() {
         let grid_bytes = ferrite_app::gpsdata::pos_to_grid4(fix.lat, fix.lon);
-        let grid = Some(grid_bytes);
+        GPS_ANCHOR_GRID.store(u32::from_le_bytes(grid_bytes), Relaxed);
         if let Some(h) = app.rad950_host_mut() {
             h.chat.distress.update_gps_pos(fix.lat, fix.lon, true);
         }
-        if let Some((sync_unix, sync_tick)) = crate::tasks::gps::latest_utc_sync() {
-            let diff = now_tick.wrapping_sub(sync_tick);
-            if diff < u32::MAX / 2 {
-                GPS_ANCHOR_UNIX.store(sync_unix, Relaxed);
-                GPS_ANCHOR_TICK.store(sync_tick, Relaxed);
-                GPS_ANCHOR_GRID.store(u32::from_le_bytes(grid_bytes), Relaxed);
-                let cal = if let Some(h) = app.rad950_host_mut() {
-                    if h.clock_cal.observe_gps(sync_unix, sync_tick) {
-                        h.profile.hext_ppm_x10 = h.clock_cal.ppm_x10;
-                        h.profile.hext_cal_valid = h.clock_cal.valid;
-                        h.profile_dirty = true;
-                    }
-                    h.clock_cal
-                } else {
-                    ferrite_app::rad950::CrystalClockCal::new()
-                };
-                let (elapsed_ms, unc) = cal.holdover_elapsed_ms(diff);
+        Some(grid_bytes)
+    } else {
+        let cached = GPS_ANCHOR_GRID.load(Relaxed);
+        (cached != 0).then(|| cached.to_le_bytes())
+    };
+
+    // Read GPS UTC sync independently of `onboard_fix()`! The ATGM336H outputs valid `$GNRMC` UTC time
+    // with 1–3 satellites near a window long before a 3D position fix arrives, and may also have locked
+    // earlier on the Home/HF screen before RAD950 was opened.
+    let gps_time = if let Some((sync_unix, sync_tick)) = crate::tasks::gps::latest_utc_sync() {
+        let diff = now_tick.wrapping_sub(sync_tick);
+        if diff < u32::MAX / 2 {
+            GPS_ANCHOR_UNIX.store(sync_unix, Relaxed);
+            GPS_ANCHOR_TICK.store(sync_tick, Relaxed);
+            let cal = if let Some(h) = app.rad950_host_mut() {
+                if h.clock_cal.observe_gps(sync_unix, sync_tick) {
+                    h.profile.hext_ppm_x10 = h.clock_cal.ppm_x10;
+                    h.profile.hext_cal_valid = h.clock_cal.valid;
+                    h.profile_dirty = true;
+                }
+                h.clock_cal
+            } else {
+                ferrite_app::rad950::CrystalClockCal::new()
+            };
+            let (elapsed_ms, unc) = cal.holdover_elapsed_ms(diff);
+            if unc <= MAX_TX_UNCERT_MS {
                 let secs = elapsed_ms / 1000;
                 let ms = (elapsed_ms % 1000) as u16;
-                (sync_unix.wrapping_add(secs), ms, unc, ClockSource::Gps, grid)
+                let src = if elapsed_ms < 5_000 { ClockSource::Gps } else { ClockSource::GpsHoldover };
+                Some((sync_unix.wrapping_add(secs), ms, unc, src, gps_grid))
             } else {
-                (sync_unix, 0, 500, ClockSource::Gps, grid)
+                None
             }
         } else {
-            (0, 0, u16::MAX, ClockSource::None, grid)
+            None
         }
     } else {
         let anchor_unix = GPS_ANCHOR_UNIX.load(Relaxed);
@@ -2098,47 +2109,47 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         let cal = app
             .rad950_host()
             .map_or(ferrite_app::rad950::CrystalClockCal::new(), |h| h.clock_cal);
-        let holdover = if anchor_unix != 0 && anchor_tick != 0 && diff < u32::MAX / 2 {
+        if anchor_unix != 0 && anchor_tick != 0 && diff < u32::MAX / 2 {
             let (elapsed_ms, unc) = cal.holdover_elapsed_ms(diff);
-            let secs = elapsed_ms / 1000;
-            let ms = (elapsed_ms % 1000) as u16;
             if unc <= MAX_TX_UNCERT_MS {
-                let grid_bytes = GPS_ANCHOR_GRID.load(Relaxed).to_le_bytes();
-                Some((anchor_unix.wrapping_add(secs), ms, unc, ClockSource::GpsHoldover, Some(grid_bytes)))
+                let secs = elapsed_ms / 1000;
+                let ms = (elapsed_ms % 1000) as u16;
+                Some((anchor_unix.wrapping_add(secs), ms, unc, ClockSource::GpsHoldover, gps_grid))
             } else {
                 None
             }
         } else {
             None
-        };
-        if let Some(h) = holdover {
-            h
-        } else if let Some((sec, ms, unc)) = app.rad950_host().and_then(|h| h.wwv_clock(now_tick)) {
-            (sec, ms, unc, ClockSource::Wwv, None)
-        } else {
-            // Bench builds only: provide a monotonic UTC fallback indoors when no GPS fix or holdover is present,
-            // enabling on-MCU `DspCmd::Rad950Finish` and conducted `Rad950Tx` testing.
-            #[cfg(feature = "bench")]
-            {
-                let ms_total = Instant::now().as_millis();
-                let secs = (ms_total / 1000) as u32;
-                let ms = (ms_total % 1000) as u16;
-                (1_763_500_000u32.wrapping_add(secs), ms, 50, ClockSource::Bench, None)
-            }
-            #[cfg(not(feature = "bench"))]
-            {
-                if let Some(h) = app.rad950_host_mut() {
-                    let cal = h.clock_cal;
-                    let (sec, ms, unc, src) = h.ota_sync.clock(now_tick, &cal);
-                    let cur_slot = sec / 10;
-                    if src == ClockSource::None && h.last_slot != u32::MAX && cur_slot > h.last_slot {
-                        // Start the new 10.60 s search slot with a clean DSP capture buffer
-                        let _ = crate::chan::DSP.try_send(DspCmd::Rad950Reset);
-                    }
-                    (sec, ms, unc, src, None)
-                } else {
-                    (0, 0, u16::MAX, ClockSource::None, None)
+        }
+    };
+
+    let (utc_sec, ms_in_sec, uncert_ms, clock_src, gps_grid) = if let Some(t) = gps_time {
+        t
+    } else if let Some((sec, ms, unc)) = app.rad950_host().and_then(|h| h.wwv_clock(now_tick)) {
+        (sec, ms, unc, ClockSource::Wwv, gps_grid)
+    } else {
+        // Bench builds only: provide a monotonic UTC fallback indoors when no GPS fix or holdover is present,
+        // enabling on-MCU `DspCmd::Rad950Finish` and conducted `Rad950Tx` testing.
+        #[cfg(feature = "bench")]
+        {
+            let ms_total = Instant::now().as_millis();
+            let secs = (ms_total / 1000) as u32;
+            let ms = (ms_total % 1000) as u16;
+            (1_763_500_000u32.wrapping_add(secs), ms, 50, ClockSource::Bench, gps_grid)
+        }
+        #[cfg(not(feature = "bench"))]
+        {
+            if let Some(h) = app.rad950_host_mut() {
+                let cal = h.clock_cal;
+                let (sec, ms, unc, src) = h.ota_sync.clock(now_tick, &cal);
+                let cur_slot = sec / 10;
+                if src == ClockSource::None && h.last_slot != u32::MAX && cur_slot > h.last_slot {
+                    // Start the new 10.60 s search slot with a clean DSP capture buffer
+                    let _ = crate::chan::DSP.try_send(DspCmd::Rad950Reset);
                 }
+                (sec, ms, unc, src, gps_grid)
+            } else {
+                (0, 0, u16::MAX, ClockSource::None, gps_grid)
             }
         }
     };

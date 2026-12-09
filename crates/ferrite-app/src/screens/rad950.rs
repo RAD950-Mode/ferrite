@@ -488,6 +488,8 @@ impl View for Rad950Scr {
             PAGE_ACTIVE => {
                 if app.rad950_host().is_some_and(|h| h.saved_ack && h.last_qso.is_some()) {
                     Hints::new(&[("2", "Chat"), ("0", "Stop"), ("BACK", "List")])
+                } else if app.rad950_host().is_some_and(|h| !h.utc_ready()) {
+                    Hints::new(&[("0", "Stop"), ("#", "Menu"), ("BACK", "List")])
                 } else {
                     Hints::new(&[("0", "Stop"), ("*", "Setup"), ("BACK", "List")])
                 }
@@ -672,7 +674,10 @@ impl Rad950Scr {
 
     fn key_active(self, app: &mut App, k: Key) {
         match k {
-            Key::Exit | Key::Hash => app.screen = Screen::Rad950(Rad950Scr::OPERATE),
+            Key::Exit => app.screen = Screen::Rad950(Rad950Scr::OPERATE),
+            Key::Hash => {
+                app.screen = Screen::Rad950(Rad950Scr { page: PAGE_OPERATE_MENU, sel: 0, top: 0, field: 0, sub: 0 });
+            }
             Key::Digit(2) => {
                 // Invite the completed QSO peer to continue in RAD950 Chat.
                 let invited = if let Some(h) = app.rad950_host_mut() {
@@ -1117,6 +1122,7 @@ impl Rad950Scr {
             .b(mode_tag)
             .n(target_raw)
             .n(tx_now as u32)
+            .n(utc_ok as u32)
             .b(&notice_buf[..notice_len])
             .n(last_qso.map_or(0, |q| q.peer.raw()))
             .get();
@@ -1171,6 +1177,8 @@ impl Rad950Scr {
                     let mut ql = Buf::<32>::new();
                     let _ = uwrite!(ql, "Last: {} {} {}dB", cs, gs, q.rcvd_snr);
                     lcd.text4(6, y + 48, ql.as_bytes(), &UI_12, GREEN, BG);
+                } else if !utc_ok {
+                    lcd.text4(6, y + 48, b"Need UTC: GPS or #:WWV", &UI_12, AMBER, BG);
                 } else {
                     lcd.text4(6, y + 48, b"Knob:Band  OK:Ans  #:Menu", &UI_12, DIM, BG);
                 }
@@ -1182,6 +1190,11 @@ impl Rad950Scr {
     /// live spectrum graph on top, frequency axis, and downward-scrolling waterfall below.
     #[inline(never)]
     fn draw_panafall(self, app: &mut App, lcd: &mut impl Panel) {
+        self.draw_panafall_at(app, lcd, TOP_Y + 43);
+    }
+
+    #[inline(never)]
+    fn draw_panafall_at(self, app: &mut App, lcd: &mut impl Panel, y0: i32) {
         const WF_PALETTE: [u16; 16] = [
             0x0000, 0x0821, 0x0864, 0x08C8, 0x114C, 0x11D1, 0x1A75, 0x1B39,
             0x2439, 0x2554, 0x366D, 0x5728, 0x9FA4, 0xDF02, 0xFD60, 0xFFE6,
@@ -1194,9 +1207,8 @@ impl Rad950Scr {
         let seq = h.wf.seq;
         let tx_now = h.tx_in_flight;
         let slot_sec = if h.utc_sec == 0 { 0 } else { (h.utc_sec % 10) as u8 };
-        let wf_h = Mix::new().n(seq).n(slot_sec as u32).n(tx_now as u32).get();
+        let wf_h = Mix::new().n(seq).n(slot_sec as u32).n(tx_now as u32).n(y0 as u32).get();
         if app.dirty(R_NOTE, wf_h) {
-            let y0 = TOP_Y + 43; // 67..143 (76 px tall)
             let wf_x = 12i32;
             const BIN_W: usize = 9; // 24 bins * 9 px = 216 px (x = 12..228)
             const WF_W: usize = WF_ROWS * BIN_W; // 216 px
@@ -1280,22 +1292,28 @@ impl Rad950Scr {
     fn draw_active(self, app: &mut App, lcd: &mut impl Panel, live: &LiveAll) {
         let mut tx_active = matches!(live.mode, ModeLive::Rad950 { tx_active: true, .. });
         let mut rows = [empty_row(); MAX_PEERS];
-        let (mode, active_row, saved_ack, notice_len) = if let Some(h) = app.rad950_host() {
+        let (mode, active_row, saved_ack, notice_len, utc_ok) = if let Some(h) = app.rad950_host() {
             tx_active |= h.tx_in_flight;
             let n = h.engine.activity_rows(&mut rows);
             let matched = h
                 .target_peer
                 .and_then(|tp| rows[..n].iter().copied().find(|r| r.peer == tp))
                 .or_else(|| rows[..n].iter().copied().find(|r| r.owed_reply.is_some()));
-            (h.engine.mode(), matched, h.saved_ack, h.notice_len)
+            (h.engine.mode(), matched, h.saved_ack, h.notice_len, h.utc_ready())
         } else {
-            (OpMode::Monitor, None, false, 0)
+            (OpMode::Monitor, None, false, 0, false)
         };
         let owed = active_row.and_then(|r| r.owed_reply);
         let logged = active_row.is_some_and(|r| r.logged);
-        let action = plain_qso_action(mode, owed, logged, tx_active, saved_ack);
+        let waiting_utc = !utc_ok && matches!(mode, OpMode::AutoCq { .. } | OpMode::Pounce);
+        let action: &[u8] = if waiting_utc {
+            b"TX paused: waiting UTC"
+        } else {
+            plain_qso_action(mode, owed, logged, tx_active, saved_ack)
+        };
         let h = Mix::new()
             .n(tx_active as u32)
+            .n(utc_ok as u32)
             .n(matches!(mode, OpMode::AutoCq { .. }) as u32)
             .n(owed.map_or(0, |b| 1 + b as u32))
             .n(logged as u32)
@@ -1307,31 +1325,54 @@ impl Rad950Scr {
             .get();
         if app.dirty(R_TOP, h) {
             let y0 = TOP_Y;
-            lcd.fill(0, y0, W, 180, BG);
-            redraw_box!(false, lcd, (0, y0, W, 180, BG), {
+            lcd.fill(0, y0, W, 174, BG);
+            redraw_box!(false, lcd, (0, y0, W, 174, BG), {
                 let mut peer_line = Buf::<28>::new();
-                if let Some(r) = active_row {
+                let title_col = if let Some(r) = active_row {
                     let mut cb = [0u8; 6];
                     let cn = r.peer.decode(&mut cb);
                     let cs = core::str::from_utf8(&cb[..cn]).unwrap_or("?");
                     let gb = decode_grid4(r.grid4).unwrap_or(*b"----");
                     let gs = core::str::from_utf8(&gb).unwrap_or("----");
                     let _ = uwrite!(peer_line, "Peer: {} ({})", cs, gs);
+                    TEXT
+                } else if matches!(mode, OpMode::AutoCq { .. }) {
+                    if utc_ok {
+                        let _ = uwrite!(peer_line, "Calling CQ");
+                        CYAN
+                    } else {
+                        let _ = uwrite!(peer_line, "CQ - Need UTC");
+                        AMBER
+                    }
                 } else {
-                    let _ = uwrite!(peer_line, "Peer: none");
-                }
-                lcd.text4(10, y0 + 28, peer_line.as_bytes(), &UI_15B, TEXT, BG);
+                    let _ = uwrite!(peer_line, "RAD950 Listening");
+                    TEXT
+                };
+                lcd.text4(10, y0 + 24, peer_line.as_bytes(), &UI_15B, title_col, BG);
                 if tx_active {
-                    draw_tx_flag(lcd, W - 36, y0 + 13);
+                    draw_tx_flag(lcd, W - 36, y0 + 10);
                 }
 
-                let act_col = if tx_active { RED } else if saved_ack { GREEN } else { BLUE };
-                lcd.text4(10, y0 + 62, action, &UI_14, act_col, BG);
+                let act_col = if tx_active {
+                    RED
+                } else if waiting_utc {
+                    AMBER
+                } else if saved_ack {
+                    GREEN
+                } else {
+                    BLUE
+                };
+                lcd.text4(10, y0 + 52, action, &UI_14, act_col, BG);
 
-                if let Some(r) = active_row {
+                if waiting_utc {
+                    lcd.text4(10, y0 + 78, b"GPS sky or #: WWV Sync", &UI_12, AMBER, BG);
+                    lcd.text4(10, y0 + 98, b"Auto-syncs on 1st RX", &UI_12, DIM, BG);
+                } else if let Some(r) = active_row {
                     let mut sline = Buf::<24>::new();
                     let _ = uwrite!(sline, "Last SNR: {} dB", r.snr_db);
-                    lcd.text4(10, y0 + 90, sline.as_bytes(), &UI_12, DIM, BG);
+                    lcd.text4(10, y0 + 78, sline.as_bytes(), &UI_12, DIM, BG);
+                } else if matches!(mode, OpMode::AutoCq { .. }) {
+                    lcd.text4(10, y0 + 78, b"Listening for reply...", &UI_12, DIM, BG);
                 }
                 if saved_ack {
                     use crate::rad950::GridAward;
@@ -1341,17 +1382,18 @@ impl Rad950Scr {
                         GridAward::NewBandGrid => (b"Saved - NEW BAND GRID!", CYAN),
                         GridAward::None => (b"Saved to flash log", GREEN),
                     };
-                    lcd.text4(10, y0 + 118, msg, &UI_14, col, BG);
+                    lcd.text4(10, y0 + 122, msg, &UI_14, col, BG);
                 }
                 if let Some(host) = app.rad950_host() {
                     let nb = host.notice_bytes();
                     if !nb.is_empty() {
-                        lcd.text4(10, y0 + 146, nb, &UI_12, AMBER, BG);
+                        lcd.text4(10, y0 + 148, nb, &UI_12, AMBER, BG);
                     }
                 }
             });
         }
-        self.draw_panafall(app, lcd);
+        // Place panafall below the status area (`y = 198..274`) so it never overwrites Active text!
+        self.draw_panafall_at(app, lcd, TOP_Y + 174);
     }
 
     fn draw_setup(self, app: &mut App, lcd: &mut impl Panel) {
