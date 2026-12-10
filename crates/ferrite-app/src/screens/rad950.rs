@@ -98,6 +98,9 @@ pub fn open(app: &mut App) -> Screen {
         );
         return app.screen;
     }
+    if !app.radio.ssb_patch {
+        app.show_toast(b"NO SSB PATCH", b"Install via Console", false);
+    }
     Screen::Rad950(Rad950Scr::OPERATE)
 }
 
@@ -163,6 +166,11 @@ fn draw_band_pills(lcd: &mut impl Panel, y: i32, active_sel: u8) {
 fn draw_tx_flag(lcd: &mut impl Panel, x: i32, y: i32) {
     lcd.fill(x, y, 28, 16, RED);
     lcd.text4(x + 6, y + 12, b"TX", &UI_12B, WHITE, RED);
+}
+
+fn draw_mon_flag(lcd: &mut impl Panel, x: i32, y: i32) {
+    lcd.fill(x, y, 36, 16, GREEN);
+    lcd.text4(x + 4, y + 12, b"MON", &UI_12B, BG, GREEN);
 }
 
 /// Crisp 16x16 status icon for a call-list row:
@@ -250,12 +258,27 @@ fn empty_row() -> ActivityRow {
     }
 }
 
-fn plain_qso_action(mode: OpMode, owed: Option<bool>, logged: bool, tx_active: bool, saved_ack: bool) -> &'static [u8] {
+fn plain_qso_action(
+    mode: OpMode,
+    owed: Option<bool>,
+    tx_frame_kind: u8,
+    logged: bool,
+    tx_active: bool,
+    saved_ack: bool,
+) -> &'static [u8] {
     if tx_active {
-        return match owed {
-            Some(false) => b"Sending report",
-            Some(true) => b"Sending R+RX",
-            None => b"Transmitting CQ",
+        return match tx_frame_kind {
+            2 => b"Sending report",
+            3 => b"Sending R+RX",
+            1 => b"Transmitting CQ",
+            4 => b"Sending message",
+            _ => match (mode, owed) {
+                (_, Some(false)) => b"Sending report",
+                (_, Some(true)) => b"Sending R+RX",
+                (OpMode::Pounce, None) => b"Sending report",
+                (OpMode::AutoCq { .. }, None) => b"Transmitting CQ",
+                (OpMode::Monitor, None) => b"Transmitting",
+            },
         };
     }
     if logged {
@@ -316,7 +339,18 @@ impl View for Rad950Scr {
         true
     }
 
+    fn own_side1(self) -> bool {
+        true
+    }
+
     fn key(self, app: &mut App, e: KeyEvent, store: &impl ChannelStore) {
+        if e.key == Key::Side(1) {
+            if e.press == Press::Short {
+                let on = app.rad950_toggle_monitor();
+                app.show_toast(b"RAD950 Monitor", if on { b"Speaker ON" } else { b"Speaker OFF" }, false);
+            }
+            return;
+        }
         if !matches!(e.press, Press::Short | Press::Repeat) {
             return;
         }
@@ -560,13 +594,23 @@ impl Rad950Scr {
                 }
                 if let Some(row) = rows.get(self.sel as usize).filter(|_| (self.sel as usize) < n) {
                     let peer = row.peer;
+                    let mut same_call = false;
                     let mut need_utc = false;
                     if let Some(h) = app.rad950_host_mut() {
-                        let slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
-                        h.saved_ack = false;
-                        h.target_peer = Some(peer);
-                        h.engine.answer_peer(peer, slot);
-                        need_utc = !h.utc_ready();
+                        if peer == h.engine.config().my_call {
+                            same_call = true;
+                        } else {
+                            let raw = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
+                            let slot = if h.profile.mode60 { raw / 6 } else { raw };
+                            h.saved_ack = false;
+                            h.target_peer = Some(peer);
+                            h.engine.answer_peer(peer, slot);
+                            need_utc = !h.utc_ready();
+                        }
+                    }
+                    if same_call {
+                        app.show_toast(b"Same Callsign", b"Need 2 diff calls to QSO", false);
+                        return;
                     }
                     if need_utc {
                         app.show_toast(b"Need UTC to TX", b"GPS, OTA RX, or WWV sync", false);
@@ -615,6 +659,7 @@ impl Rad950Scr {
                 if let Some(h) = app.rad950_host_mut() {
                     h.engine.stop_session();
                     h.pending_tx = None;
+                    h.tx_frame_kind = 0;
                     h.target_peer = None;
                     h.auto_answer = AutoAnswer::Off;
                 }
@@ -700,6 +745,7 @@ impl Rad950Scr {
                 if let Some(h) = app.rad950_host_mut() {
                     h.engine.stop_session();
                     h.pending_tx = None;
+                    h.tx_frame_kind = 0;
                     h.target_peer = None;
                 }
                 app.out.push(RadioCmd::Rad950Abort);
@@ -859,6 +905,7 @@ impl Rad950Scr {
         let mut n_rows = 0usize;
         let mut rx_distress = None;
         let mut tx_now = tx_active;
+        let mut spk_monitor = false;
         if let Some(h) = app.rad950_host() {
             id_len = h.profile.format_identity(&mut id_buf);
             (grid_bytes, grid_src) = h.profile.effective_grid(h.gps_grid);
@@ -870,6 +917,7 @@ impl Rad950Scr {
             coop_rx = h.profile.coop_rx;
             coop_link = h.profile.coop_link;
             tx_now |= h.tx_in_flight;
+            spk_monitor = h.spk_monitor;
             mode_tag = match h.engine.mode() {
                 OpMode::Monitor => 0,
                 OpMode::AutoCq { parity } => 1 + parity as u32,
@@ -879,17 +927,20 @@ impl Rad950Scr {
             rx_distress = h.chat.distress.rx;
         }
 
+        let ssb_ok = app.radio.ssb_patch;
         let top_h = Mix::new()
             .b(&id_buf[..id_len])
             .b(&grid_bytes)
             .n(grid_src as u32)
             .n(dial)
             .n(utc_ok as u32)
+            .n(ssb_ok as u32)
             .n(clock_src as u32)
             .n(has_pnt as u32)
             .n(auto_answer as u32)
             .n(rx_ready as u32)
             .n(tx_now as u32)
+            .n(spk_monitor as u32)
             .n(rssi as u32)
             .n(loading as u32)
             .n(mode_tag)
@@ -944,11 +995,15 @@ impl Rad950Scr {
                     lcd.text4(8, y0 + 16, line1.as_bytes(), &UI_14, TEXT, BG);
                     if tx_now {
                         draw_tx_flag(lcd, W - 36, y0 + 3);
+                    } else if spk_monitor {
+                        draw_mon_flag(lcd, W - 44, y0 + 3);
                     }
 
                     let mut line2 = Buf::<36>::new();
                     push_khz3(&mut line2, dial);
-                    let st = if loading < 100 {
+                    let st = if !ssb_ok {
+                        " NO SSB"
+                    } else if loading < 100 {
                         " LOAD"
                     } else if tx_now {
                         ""
@@ -967,7 +1022,7 @@ impl Rad950Scr {
                         _ => (" NO UTC", false),
                     };
                     let _ = uwrite!(line2, "{}{}", st, utc_s);
-                    let col = if tx_now { AMBER } else if gps_ok && rx_ready { GREEN } else { AMBER };
+                    let col = if !ssb_ok { RED } else if tx_now { AMBER } else if gps_ok && rx_ready { GREEN } else { AMBER };
                     lcd.text4(8, y0 + 35, line2.as_bytes(), &UI_12, col, BG);
                     if coop_rx == CoopRxMode::Capture {
                         let badge: &[u8] = match coop_link {
@@ -1016,7 +1071,7 @@ impl Rad950Scr {
                     |h| h.store.classify_peer(&cb[..cn], gb, dial, r.logged),
                 )
             });
-            let mut rh = Mix::new().n(selected as u32).n(idx as u32).n(dial);
+            let mut rh = Mix::new().n(selected as u32).n(idx as u32).n(dial).n(ssb_ok as u32);
             if let (Some(r), Some(st)) = (row, peer_status) {
                 rh = rh
                     .n(r.peer.raw())
@@ -1090,9 +1145,13 @@ impl Rad950Scr {
                         let _ = uwrite!(right, "{}dB", r.snr_db);
                         lcd.text4(W - 42, y + 17, right.as_bytes(), &UI_12, dim, bg);
                     } else if i == 0 && n_rows == 0 {
-                        let mut empty = Buf::<28>::new();
-                        let _ = uwrite!(empty, "Listening on {} USB...", band_label(dial));
-                        lcd.text4(8, y + 16, empty.as_bytes(), &UI_12, DIM, BG);
+                        if !ssb_ok {
+                            lcd.text4(8, y + 16, b"NO SSB PATCH! RX deaf", &UI_12B, RED, BG);
+                        } else {
+                            let mut empty = Buf::<28>::new();
+                            let _ = uwrite!(empty, "Listening on {} USB...", band_label(dial));
+                            lcd.text4(8, y + 16, empty.as_bytes(), &UI_12, DIM, BG);
+                        }
                     }
                 });
             }
@@ -1123,6 +1182,7 @@ impl Rad950Scr {
             .n(target_raw)
             .n(tx_now as u32)
             .n(utc_ok as u32)
+            .n(ssb_ok as u32)
             .b(&notice_buf[..notice_len])
             .n(last_qso.map_or(0, |q| q.peer.raw()))
             .get();
@@ -1168,7 +1228,9 @@ impl Rad950Scr {
                 }
 
                 // Line 2: Most recent logged QSO or quick tip
-                if let Some(q) = last_qso {
+                if !ssb_ok {
+                    lcd.text4(6, y + 48, b"Install SSB patch (Console)", &UI_12, RED, BG);
+                } else if let Some(q) = last_qso {
                     let mut cb = [0u8; 6];
                     let cn = q.peer.decode(&mut cb);
                     let cs = core::str::from_utf8(&cb[..cn]).unwrap_or("?");
@@ -1180,7 +1242,7 @@ impl Rad950Scr {
                 } else if !utc_ok {
                     lcd.text4(6, y + 48, b"Need UTC: GPS or #:WWV", &UI_12, AMBER, BG);
                 } else {
-                    lcd.text4(6, y + 48, b"Knob:Band  OK:Ans  #:Menu", &UI_12, DIM, BG);
+                    lcd.text4(6, y + 48, b"PF1:Mon  OK:Ans  #:Menu", &UI_12, DIM, BG);
                 }
             });
         }
@@ -1291,29 +1353,42 @@ impl Rad950Scr {
 
     fn draw_active(self, app: &mut App, lcd: &mut impl Panel, live: &LiveAll) {
         let mut tx_active = matches!(live.mode, ModeLive::Rad950 { tx_active: true, .. });
+        let ssb_ok = app.radio.ssb_patch;
         let mut rows = [empty_row(); MAX_PEERS];
-        let (mode, active_row, saved_ack, notice_len, utc_ok) = if let Some(h) = app.rad950_host() {
-            tx_active |= h.tx_in_flight;
-            let n = h.engine.activity_rows(&mut rows);
-            let matched = h
-                .target_peer
-                .and_then(|tp| rows[..n].iter().copied().find(|r| r.peer == tp))
-                .or_else(|| rows[..n].iter().copied().find(|r| r.owed_reply.is_some()));
-            (h.engine.mode(), matched, h.saved_ack, h.notice_len, h.utc_ready())
-        } else {
-            (OpMode::Monitor, None, false, 0, false)
-        };
+        let (mode, active_row, saved_ack, notice_len, spk_monitor, utc_ok, tx_frame_kind) =
+            if let Some(h) = app.rad950_host() {
+                tx_active |= h.tx_in_flight;
+                let n = h.engine.activity_rows(&mut rows);
+                let matched = h
+                    .target_peer
+                    .and_then(|tp| rows[..n].iter().copied().find(|r| r.peer == tp))
+                    .or_else(|| rows[..n].iter().copied().find(|r| r.owed_reply.is_some()));
+                (
+                    h.engine.mode(),
+                    matched,
+                    h.saved_ack,
+                    h.notice_len,
+                    h.spk_monitor,
+                    h.utc_ready(),
+                    h.tx_frame_kind,
+                )
+            } else {
+                (OpMode::Monitor, None, false, 0, false, false, 0)
+            };
         let owed = active_row.and_then(|r| r.owed_reply);
         let logged = active_row.is_some_and(|r| r.logged);
         let waiting_utc = !utc_ok && matches!(mode, OpMode::AutoCq { .. } | OpMode::Pounce);
         let action: &[u8] = if waiting_utc {
             b"TX paused: waiting UTC"
         } else {
-            plain_qso_action(mode, owed, logged, tx_active, saved_ack)
+            plain_qso_action(mode, owed, tx_frame_kind, logged, tx_active, saved_ack)
         };
         let h = Mix::new()
             .n(tx_active as u32)
+            .n(spk_monitor as u32)
             .n(utc_ok as u32)
+            .n(ssb_ok as u32)
+            .n(tx_frame_kind as u32)
             .n(matches!(mode, OpMode::AutoCq { .. }) as u32)
             .n(owed.map_or(0, |b| 1 + b as u32))
             .n(logged as u32)
@@ -1351,6 +1426,8 @@ impl Rad950Scr {
                 lcd.text4(10, y0 + 24, peer_line.as_bytes(), &UI_15B, title_col, BG);
                 if tx_active {
                     draw_tx_flag(lcd, W - 36, y0 + 10);
+                } else if spk_monitor {
+                    draw_mon_flag(lcd, W - 44, y0 + 10);
                 }
 
                 let act_col = if tx_active {
@@ -1364,7 +1441,10 @@ impl Rad950Scr {
                 };
                 lcd.text4(10, y0 + 52, action, &UI_14, act_col, BG);
 
-                if waiting_utc {
+                if !ssb_ok {
+                    lcd.text4(10, y0 + 78, b"NO SSB PATCH! RX deaf", &UI_12B, RED, BG);
+                    lcd.text4(10, y0 + 98, b"Install SSB via Console", &UI_12, AMBER, BG);
+                } else if waiting_utc {
                     lcd.text4(10, y0 + 78, b"GPS sky or #: WWV Sync", &UI_12, AMBER, BG);
                     lcd.text4(10, y0 + 98, b"Auto-syncs on 1st RX", &UI_12, DIM, BG);
                 } else if let Some(r) = active_row {
@@ -2880,7 +2960,7 @@ impl Rad950Scr {
     }
 
     fn key_operate_menu(mut self, app: &mut App, k: Key) {
-        const ITEMS: u8 = 7;
+        const ITEMS: u8 = 8;
         match k {
             Key::Exit => {
                 app.screen = Screen::Rad950(Rad950Scr::OPERATE);
@@ -2911,6 +2991,11 @@ impl Rad950Scr {
                         }
                         app.screen = Screen::Rad950(Rad950Scr { page: PAGE_WWV_SYNC, sel: 0, top: 0, field: 0, sub: 0 });
                     }
+                    6 => {
+                        let on = app.rad950_toggle_monitor();
+                        app.show_toast(b"RAD950 Monitor", if on { b"Speaker ON" } else { b"Speaker OFF" }, false);
+                        app.screen = Screen::Rad950(self);
+                    }
                     _ => {
                         app.screen = Screen::Rad950(Rad950Scr { page: PAGE_DISTRESS, sel: 0, top: 0, field: 0, sub: 0 });
                     }
@@ -2923,30 +3008,39 @@ impl Rad950Scr {
     }
 
     fn draw_operate_menu(self, app: &mut App, lcd: &mut impl Panel) {
-        const LABELS: [(&[u8], &[u8]); 7] = [
+        let mon_on = app.rad950_host().is_some_and(|h| h.spk_monitor);
+        let mon_tag: &[u8] = if mon_on { b"ON" } else { b"OFF" };
+        let items: [(&[u8], &[u8]); 8] = [
             (b"Rendezvous", b"5"),
             (b"Active QSO", b""),
             (b"Setup", b"*"),
             (b"Contact log", b"2"),
             (b"Worked grids", b"4"),
             (b"Sync WWV/CHU", b"RF"),
+            (b"Monitor audio", mon_tag),
             (b"Send distress...", b"3x PTT"),
         ];
         let y0 = TOP_Y + 4;
-        let row_h = 30;
-        for (i, &(label, tag)) in LABELS.iter().enumerate() {
+        let row_h = 28;
+        for (i, &(label, tag)) in items.iter().enumerate() {
             let selected = i == self.sel as usize;
-            let rh = Mix::new().n(selected as u32).b(label).b(tag).get();
+            let rh = Mix::new().n(selected as u32).b(label).b(tag).n(mon_on as u32).get();
             if app.dirty(R_ROW + i, rh) {
                 let y = y0 + i as i32 * row_h;
                 let bg = if selected { BLUE } else { BG };
-                let fg = if selected { BLUE_FG } else if i == 6 { AMBER } else { TEXT };
-                let dim = if selected { BLUE_FG } else { DIM };
+                let fg = if selected { BLUE_FG } else if i == 7 { AMBER } else { TEXT };
+                let dim = if selected {
+                    BLUE_FG
+                } else if i == 6 && mon_on {
+                    GREEN
+                } else {
+                    DIM
+                };
                 lcd.fill(0, y, W, row_h, bg);
                 redraw_box!(false, lcd, (0, y, W, row_h, bg), {
-                    lcd.text4(8, y + 20, label, &UI_14, fg, bg);
+                    lcd.text4(8, y + 19, label, &UI_14, fg, bg);
                     if !tag.is_empty() {
-                        lcd.text4(W - 60, y + 20, tag, &UI_12, dim, bg);
+                        lcd.text4(W - 60, y + 19, tag, &UI_12, dim, bg);
                     }
                 });
             }

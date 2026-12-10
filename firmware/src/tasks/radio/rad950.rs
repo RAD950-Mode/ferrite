@@ -17,6 +17,7 @@ pub(super) struct Rad950Run {
     pub rx_corr_hz: i16,
     pub rx_ready: bool,
     pub tx_active: bool,
+    pub spk_monitor: bool,
 }
 
 impl Radio {
@@ -29,6 +30,7 @@ impl Radio {
                 self.rad950_tx_finish(false).await;
             }
             if self.rad950.take().is_some() {
+                speaker(false);
                 let _ = broadcast(&mut self.si, BroadcastCmd::Off, self.si_opts).await;
                 self.tuned = [None; 2];
                 self.live.mode = ModeLive::Off;
@@ -40,7 +42,8 @@ impl Radio {
             }
             return;
         }
-        // Sleep both BK4829s and mute the speaker while RAD950 owns the SI4732 receive path.
+        // Sleep both BK4829s and mute the speaker while tuning/initializing the SI4732 receive path.
+        let spk_monitor = self.rad950.is_some_and(|r| r.spk_monitor);
         for n in 0..2u8 {
             self.tune_chip(n, None).await;
         }
@@ -50,8 +53,18 @@ impl Radio {
         self.run(&s).await;
         let ok = self.si_ssb_rad950(dial, rx_corr_hz).await;
         log(if ok.is_ok() { b"rad950 si rx ok, khz " } else { b"rad950 si rx FAILED, khz " }, dial / 100);
-        self.rad950 = Some(Rad950Run { dial, rx_corr_hz, rx_ready: ok.is_ok(), tx_active: false });
+        let rx_ready = ok.is_ok();
+        self.rad950 = Some(Rad950Run { dial, rx_corr_hz, rx_ready, tx_active: false, spk_monitor });
+        speaker(spk_monitor && rx_ready && !self.muted);
         self.rad950_poll();
+    }
+
+    /// Toggle speaker monitor while RAD950 is active so the operator can listen to the HF USB passband.
+    pub(super) fn rad950_monitor(&mut self, on: bool) {
+        if let Some(r) = self.rad950.as_mut() {
+            r.spk_monitor = on;
+            speaker(on && r.rx_ready && !r.tx_active && !self.muted);
+        }
     }
 
     /// Tune the SI4732 to USB at `dial` with `AVC ON` (`0x9012`, 3.0 kHz filter), `SI_VOLUME = 56`, and
@@ -196,6 +209,7 @@ impl Radio {
         let mut st = Steps::default();
         if self.path.rx(Rx::Bk(Sel::HfRx), Cause::HfReceiver, now, &mut st).is_err() {
             let _ = self.si.mute(false, &mut BusyDelay);
+            speaker(run.spk_monitor && run.rx_ready && !self.muted);
             self.refuse(RAD950_SLOT, Refusal::Locked);
             crate::chan::RAD950_TX_DONE.signal(7);
             crate::chan::TERM_WAKE.signal(());
@@ -314,5 +328,8 @@ impl Radio {
         // write `SI_IN` (`run.rs` assumes the mode sets it), so restore `PA7=PC5=1` (SW/SSB LNA path)!
         si_input(SiMode::Ssb);
         let _ = self.si.mute(false, &mut BusyDelay);
+        if let Some(r) = self.rad950 {
+            speaker(r.spk_monitor && r.rx_ready && !self.muted);
+        }
     }
 }

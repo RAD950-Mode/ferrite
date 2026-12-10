@@ -185,6 +185,7 @@ impl Radio {
             #[cfg(not(feature = "tx"))]
             RadioCmd::Rad950Tx { .. } => {}
             RadioCmd::Rad950Abort => self.rad950_abort().await,
+            RadioCmd::Rad950Monitor(on) => self.rad950_monitor(on),
             RadioCmd::SiOpts(o) => {
                 // BCR-32, HF-35: kept for the next power-up, and applied now if the SI4732 runs
                 if o != self.si_opts {

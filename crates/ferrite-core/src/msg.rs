@@ -173,6 +173,8 @@ pub enum RadioCmd {
     Rad950Tx { freq: Freq10, power: u8 },
     /// Abort any active RAD950 transmission cleanly and return to SI4732 RX.
     Rad950Abort,
+    /// RAD950 passband speaker monitor toggle (`true` = unmute speaker during RX; always muted while TX).
+    Rad950Monitor(bool),
     /// A short tone from the BK4829's tone generator to the speaker (SND-11), e.g. a key refused at a limit
     /// (TEXT-5).
     Beep { hz: u16, ms: u16 },

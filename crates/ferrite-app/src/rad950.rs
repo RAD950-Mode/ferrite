@@ -1155,6 +1155,10 @@ pub struct Rad950Host {
     pub freq_offset_warn: bool,
     /// Consecutive TX bursts completed without a reply (reset on RX or QSO completion).
     pub unacked_tx_count: u8,
+    /// True when the operator toggled speaker monitor ON (PF1 / SIDE1) to listen to the HF USB passband.
+    pub spk_monitor: bool,
+    /// In-flight / staged TX frame kind (`0` = none, `1` = CQ, `2` = RX report ACK=0, `3` = R+RX ACK=1, `4` = Chat/Distress).
+    pub tx_frame_kind: u8,
 }
 
 impl Default for Rad950Host {
@@ -1236,6 +1240,8 @@ impl Rad950Host {
             pending_chime: 0,
             freq_offset_warn: false,
             unacked_tx_count: 0,
+            spk_monitor: false,
+            tx_frame_kind: 0,
         }
     }
 
@@ -1406,6 +1412,7 @@ impl Rad950Host {
                             let rf_freq = window.saturating_add(subchannel_hz as u32 / 10);
                             self.tx_subch_hz = subchannel_hz;
                             self.tx_tones = ferrite_core::rad950::urad950::encode_tones(frame);
+                            self.tx_frame_kind = Self::frame_kind(frame);
                             self.pending_tx = Some((rf_freq, self.profile.tx_power, frame));
                             self.tx60_min = minute;
                             self.tx60_frame = Some((rf_freq, self.profile.tx_power, subchannel_hz, frame));
@@ -1422,6 +1429,7 @@ impl Rad950Host {
                     if let Some((rf_freq, pwr, subch_hz, frame)) = self.tx60_frame {
                         if utc_ok && !self.tx_in_flight {
                             self.tx_subch_hz = subch_hz;
+                            self.tx_frame_kind = Self::frame_kind(frame);
                             self.pending_tx = Some((rf_freq, pwr, frame));
                             self.finish_sent_slot = slot;
                             self.tx_slot = slot;
@@ -1467,6 +1475,7 @@ impl Rad950Host {
                         let rf_freq = tx_dial.saturating_add(subchannel_hz as u32 / 10);
                         self.tx_subch_hz = subchannel_hz;
                         self.tx_tones = ferrite_core::rad950::urad950::encode_tones(frame);
+                        self.tx_frame_kind = 4;
                         self.pending_tx = Some((rf_freq, self.profile.tx_power, frame));
                         self.finish_sent_slot = slot; // TX slot: never fire spurious RX finish at +9.55 s
                         self.tx_slot = slot;
@@ -1498,6 +1507,7 @@ impl Rad950Host {
                     let rf_freq = window.saturating_add(subchannel_hz as u32 / 10);
                     self.tx_subch_hz = subchannel_hz;
                     self.tx_tones = ferrite_core::rad950::urad950::encode_tones(frame);
+                    self.tx_frame_kind = Self::frame_kind(frame);
                     self.pending_tx = Some((rf_freq, self.profile.tx_power, frame));
                     self.finish_sent_slot = slot; // TX slot: never fire spurious RX finish at +9.55 s
                     self.tx_slot = slot;
@@ -1523,6 +1533,7 @@ impl Rad950Host {
                         let rf_freq = self.profile.dial().saturating_add(subch_hz as u32 / 10);
                         self.tx_subch_hz = subch_hz;
                         self.tx_tones = ferrite_core::rad950::urad950::encode_tones(frame);
+                        self.tx_frame_kind = 1;
                         self.pending_tx = Some((rf_freq, self.profile.tx_power, frame));
                         self.finish_sent_slot = slot;
                         self.tx_slot = slot;
@@ -1669,6 +1680,7 @@ impl Rad950Host {
 
     pub fn on_tx_done(&mut self, ok: bool) {
         self.tx_in_flight = false;
+        self.tx_frame_kind = 0;
         if self.last_slot != u32::MAX && self.last_slot != self.tx_slot {
             self.reset_due = true;
         }
@@ -1721,6 +1733,16 @@ impl Rad950Host {
             && !self.tx_in_flight
     }
 
+    /// Classify a wire frame for UI TX status display (`1`=CQ, `2`=RX report, `3`=R+RX, `4`=ExtFrag).
+    const fn frame_kind(frame: Frame) -> u8 {
+        match frame {
+            Frame::Cq { .. } => 1,
+            Frame::Rx { ack: false, .. } => 2,
+            Frame::Rx { ack: true, .. } => 3,
+            Frame::ExtFrag { .. } => 4,
+        }
+    }
+
     /// Freeze the current receive slot's association metadata when its DSP decode is scheduled.
     fn queue_finish(&mut self) {
         self.finish_utc_slot = self.rx_slot_start;
@@ -1760,6 +1782,9 @@ impl App {
 
     /// Called by `activity::start_cmds(Mode::Rad950)`.
     pub(crate) fn rad950_start(&mut self) {
+        if let Some(h) = self.rad950d.as_deref_mut() {
+            h.spk_monitor = false;
+        }
         let (dial, rx_corr_hz) = self
             .rad950d
             .as_ref()
@@ -1776,8 +1801,22 @@ impl App {
             h.engine.stop_session();
             h.pending_tx = None;
             h.tx_in_flight = false;
+            h.tx_frame_kind = 0;
+            h.spk_monitor = false;
         }
         self.out.push(RadioCmd::Rad950Rx { dial: 0, rx_corr_hz: 0, on: false });
+    }
+
+    /// Toggle RAD950 RX passband speaker monitor (`PF1` / `SIDE1`). Returns the new monitor state.
+    pub fn rad950_toggle_monitor(&mut self) -> bool {
+        let on = if let Some(h) = self.rad950d.as_deref_mut() {
+            h.spk_monitor = !h.spk_monitor;
+            h.spk_monitor
+        } else {
+            false
+        };
+        self.out.push(RadioCmd::Rad950Monitor(on));
+        on
     }
 
     /// Retune the SI4732 USB receiver (for Setup dial change, Chat QSY on Accept, or return on End).
@@ -1878,10 +1917,10 @@ impl App {
             return Some(250);
         }
         let slot_ms = (h.utc_sec % 10) * 1000 + h.utc_ms_in_sec as u32;
-        if !(50..9_500).contains(&slot_ms) {
+        if !(50..9_420).contains(&slot_ms) {
             Some(10)
         } else {
-            Some(9_500 - slot_ms)
+            Some(9_420 - slot_ms)
         }
     }
 }
