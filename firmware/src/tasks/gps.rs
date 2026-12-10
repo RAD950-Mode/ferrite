@@ -61,8 +61,9 @@ static GPS_LAST_RX_TICK: core::sync::atomic::AtomicU32 = core::sync::atomic::Ato
 
 /// Matched `(unix_sec, pps_tick)` pair latched atomically by `gps::task` only when `f.unix` advances
 /// after `$GNRMC` parses — prevents pairing `fix.unix = N-1` with `GPS_BURST_TICK` from burst `N`!
-/// `ATGM336H_NMEA_LAG_TICKS = 300` (`150 ms` at 2 kHz) compensates typical PPS-to-first-byte NMEA delay.
-const ATGM336H_NMEA_LAG_TICKS: u32 = 300;
+/// Measured on RT-950 Pro's ATGM336H against NTP wall clock: the first NMEA byte arrives right at
+/// the UTC 1 Hz epoch (~15 ms lag); subtracting 150 ms previously pushed GPS ~+165 ms ahead of UTC.
+const ATGM336H_NMEA_LAG_TICKS: u32 = 0;
 static GPS_SYNC_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static GPS_SYNC_UNIX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static GPS_SYNC_TICK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

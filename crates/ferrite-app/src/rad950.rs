@@ -1363,6 +1363,23 @@ impl Rad950Host {
         Some(ppm)
     }
 
+    /// Current logical protocol slot (`10 s` index in standard mode, `60 s` minute index in `RAD950-60`).
+    pub fn current_slot(&self) -> u32 {
+        if self.last_slot == u32::MAX {
+            0
+        } else if self.profile.mode60 {
+            self.last_slot / 6
+        } else {
+            self.last_slot
+        }
+    }
+
+    /// Cancel any remaining repeated sub-bursts staged for the current `RAD950-60` TX minute.
+    pub fn clear_tx60(&mut self) {
+        self.tx60_frame = None;
+        self.tx60_min = u32::MAX;
+    }
+
     pub fn utc_ready(&self) -> bool {
         self.utc_sec != 0 && self.utc_uncert_ms <= MAX_TX_UNCERT_MS
     }
@@ -1497,6 +1514,28 @@ impl Rad950Host {
                 }
                 if sub == 0 {
                     self.tx60_frame = None;
+                    if self.chat.is_open() {
+                        if let Some(frame) = self.chat.on_slot_start(minute, utc_ok) {
+                            if utc_ok && !self.tx_in_flight {
+                                let is_distress =
+                                    ferrite_core::rad950::urad950::distress::decode_distress_frame(frame).is_some();
+                                let tx_dial = if is_distress { self.profile.dial() } else { self.active_dial() };
+                                let subchannel_hz = if is_distress { 1300u16 } else { self.chat.subch_hz() };
+                                let rf_freq = tx_dial.saturating_add(subchannel_hz as u32 / 10);
+                                self.tx_subch_hz = subchannel_hz;
+                                self.tx_tones = ferrite_core::rad950::urad950::encode_tones(frame);
+                                self.tx_frame_kind = 4;
+                                self.pending_tx = Some((rf_freq, self.profile.tx_power, frame));
+                                self.tx60_min = minute;
+                                self.tx60_frame = Some((rf_freq, self.profile.tx_power, subchannel_hz, frame));
+                                self.finish_sent_slot = slot;
+                                self.tx_slot = slot;
+                            }
+                        } else {
+                            self.reset_due = true;
+                        }
+                        return;
+                    }
                     let plan = self.engine.begin_slot(minute, utc_ok);
                     if let SlotPlan::Tx { window, subchannel_hz, frame } = plan {
                         if utc_ok && !self.tx_in_flight {
@@ -1520,7 +1559,7 @@ impl Rad950Host {
                     if let Some((rf_freq, pwr, subch_hz, frame)) = self.tx60_frame {
                         if utc_ok && !self.tx_in_flight {
                             self.tx_subch_hz = subch_hz;
-                            self.tx_frame_kind = Self::frame_kind(frame);
+                            self.tx_frame_kind = if self.chat.is_open() { 4 } else { Self::frame_kind(frame) };
                             self.pending_tx = Some((rf_freq, pwr, frame));
                             self.finish_sent_slot = slot;
                             self.tx_slot = slot;
@@ -1790,10 +1829,6 @@ impl Rad950Host {
         if self.last_slot != u32::MAX && self.last_slot != self.tx_slot {
             self.reset_due = true;
         }
-        if self.chat.is_open() {
-            self.chat.on_tx_done(ok);
-            return;
-        }
         let raw_slot = if self.tx_slot != u32::MAX {
             self.tx_slot
         } else if self.last_slot == u32::MAX {
@@ -1801,8 +1836,23 @@ impl Rad950Host {
         } else {
             self.last_slot
         };
+        let mode60_mid_burst = self.profile.mode60 && raw_slot % 6 != 4;
+        if !ok && self.profile.mode60 {
+            self.clear_tx60();
+        }
+        if self.chat.is_open() {
+            if ok && mode60_mid_burst {
+                // Only finalize a 60 s chat/distress TX after the 5th repeated sub-burst (:40) completes.
+                return;
+            }
+            self.chat.on_tx_done(ok);
+            if !ok {
+                self.set_notice(tx_err_notice(code));
+            }
+            return;
+        }
         let slot = if self.profile.mode60 {
-            if raw_slot % 6 != 4 {
+            if ok && mode60_mid_burst {
                 // Only finalize the 60 s TX minute after the 5th repeated sub-burst (:40) completes.
                 return;
             }

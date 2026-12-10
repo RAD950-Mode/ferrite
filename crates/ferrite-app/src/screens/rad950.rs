@@ -676,8 +676,7 @@ impl Rad950Scr {
                         } else if peer == h.engine.config().my_call {
                             same_call = true;
                         } else {
-                            let raw = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
-                            let slot = if h.profile.mode60 { raw / 6 } else { raw };
+                            let slot = h.current_slot();
                             h.saved_ack = false;
                             h.target_peer = Some(peer);
                             h.engine.answer_peer(peer, slot);
@@ -716,13 +715,7 @@ impl Rad950Scr {
                         rx_only_band = true;
                     } else {
                         // Transmit on the very next UTC slot (or minute in RAD950-60) boundary.
-                        let cur = if h.last_slot == u32::MAX {
-                            0
-                        } else if h.profile.mode60 {
-                            h.last_slot / 6
-                        } else {
-                            h.last_slot
-                        };
+                        let cur = h.current_slot();
                         let parity = (cur.wrapping_add(1) & 1) as u8;
                         h.saved_ack = false;
                         h.target_peer = None;
@@ -749,6 +742,7 @@ impl Rad950Scr {
                         open_ending_chat = was_active && h.chat.pending_end_qsy;
                     }
                     h.engine.stop_session();
+                    h.clear_tx60();
                     h.pending_tx = None;
                     h.tx_frame_kind = 0;
                     h.target_peer = None;
@@ -822,9 +816,10 @@ impl Rad950Scr {
                 // Invite the completed QSO peer to continue in RAD950 Chat.
                 let invited = if let Some(h) = app.rad950_host_mut() {
                     if let (true, Some(rec), Some(me)) = (h.saved_ack, h.last_qso, h.profile.callsign()) {
-                        let slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
+                        let slot = h.current_slot();
                         let calling_dial = h.profile.dial();
                         h.engine.stop_session();
+                        h.clear_tx60();
                         h.chat.invite(me, rec.peer, slot, calling_dial);
                         true
                     } else {
@@ -840,6 +835,7 @@ impl Rad950Scr {
             Key::Digit(0) => {
                 if let Some(h) = app.rad950_host_mut() {
                     h.engine.stop_session();
+                    h.clear_tx60();
                     h.pending_tx = None;
                     h.tx_frame_kind = 0;
                     h.target_peer = None;
@@ -2376,7 +2372,7 @@ impl Rad950Scr {
             Key::Digit(0) => {
                 if has_offer {
                     if let Some(h) = app.rad950_host_mut() {
-                        let slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
+                        let slot = h.current_slot();
                         h.chat.respond_offer(RendezvousAction::Decline, slot);
                     }
                     return;
@@ -2411,7 +2407,7 @@ impl Rad950Scr {
             }
             Key::Digit(1) if has_offer => {
                 if let Some(h) = app.rad950_host_mut() {
-                    let slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
+                    let slot = h.current_slot();
                     h.chat.respond_offer(RendezvousAction::Counter, slot);
                 }
                 return;
@@ -2455,7 +2451,7 @@ impl Rad950Scr {
                     }
                 } else if has_offer {
                     if let Some(h) = app.rad950_host_mut() {
-                        let slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
+                        let slot = h.current_slot();
                         h.chat.respond_offer(RendezvousAction::Accept, slot);
                     }
                 } else if phase == ChatPhase::Active {
@@ -2679,7 +2675,7 @@ impl Rad950Scr {
         let tx_active = matches!(live.mode, ModeLive::Rad950 { tx_active: true, .. }) || h.tx_in_flight;
         let phase = h.chat.phase;
         let peer = h.chat.peer;
-        let secs = h.chat.secs_until_tx(h.utc_sec);
+        let secs = h.chat.secs_until_tx_mode(h.utc_sec, h.profile.mode60);
         let count = h.chat.entry_count as usize;
         let entries = h.chat.entries;
         let pending_offer = h.chat.pending_offer;
@@ -2688,7 +2684,7 @@ impl Rad950Scr {
         let ending = h.chat.pending_end_qsy;
         let end_reason = h.chat.end_reason;
         let chat_dial = h.active_dial();
-        let cur_slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
+        let cur_slot = h.current_slot();
 
         let mut th = Mix::new()
             .n(phase as u32)
@@ -2996,7 +2992,8 @@ impl Rad950Scr {
     fn draw_chat_preview(self, app: &mut App, lcd: &mut impl Panel) {
         let Some(h) = app.rad950_host() else { return };
         let mut buf = [0u8; 64];
-        let (len, bursts, airtime_s) = h.chat.preview_draft(&mut buf);
+        let (len, bursts, raw_airtime_s) = h.chat.preview_draft(&mut buf);
+        let airtime_s = if h.profile.mode60 { raw_airtime_s.saturating_mul(6) } else { raw_airtime_s };
         let ph = Mix::new().b(&buf[..len]).n(bursts as u32).n(airtime_s as u32).get();
         if app.dirty(R_TOP, ph) {
             let y0 = TOP_Y + 8;
@@ -3017,10 +3014,11 @@ impl Rad950Scr {
                     lcd.text4(8, y0 + 72, line2, &UI_14, TEXT, BG);
                 }
                 let mut est = Buf::<32>::new();
+                let unit = if bursts == 1 { "burst" } else { "bursts" };
                 if airtime_s >= 60 {
-                    let _ = uwrite!(est, "{} bursts · ~{}m {}s", bursts, airtime_s / 60, airtime_s % 60);
+                    let _ = uwrite!(est, "{} {} · ~{}m {}s", bursts, unit, airtime_s / 60, airtime_s % 60);
                 } else {
-                    let _ = uwrite!(est, "{} burst · ~{}s", bursts, airtime_s);
+                    let _ = uwrite!(est, "{} {} · ~{}s", bursts, unit, airtime_s);
                 }
                 lcd.text4(8, y0 + 114, est.as_bytes(), &UI_14, AMBER, BG);
                 lcd.text4(8, y0 + 144, b"Press OK to queue TX.", &UI_12, GREEN, BG);

@@ -353,3 +353,131 @@ fn rad950_audit_ux_fixes_grids_back_decline_reason_and_rx_only_answer() {
         assert_eq!(h.notice_bytes(), b"TX: Low battery");
     }
 }
+
+#[test]
+fn rad950_60_chat_invite_accept_qsy_and_end_repeat_five_subbursts() {
+    use crate::rad950::ClockSource;
+    use crate::rad950_chat::{ChatDelivery, ChatDraft, ChatPhase};
+    use ferrite_core::rad950::urad950::{Callsign, Decoded};
+
+    let mut a = T::new();
+    let mut b = T::new();
+    let ca = Callsign::encode(b"N6RO").unwrap();
+    let cb = Callsign::encode(b"WP2Z").unwrap();
+    for (rig, call) in [(&mut a, "N6RO"), (&mut b, "WP2Z")] {
+        let host: &'static mut Rad950Host = std::boxed::Box::leak(std::boxed::Box::new(Rad950Host::new()));
+        host.profile.set_base_call(call.as_bytes());
+        host.profile.mode60 = true;
+        host.sync_engine_config();
+        rig.app.rad950_attach(host);
+        rig.app.radio.ssb_patch = true;
+        rig.open(crate::screens::nav::Dest::Rad950);
+    }
+
+    // Minute 10 (utc_sec = 600..659): seed clock on both, then A invites B on minute 10 -> parity 1 (minute 11).
+    let base_min = 10u32;
+    let t0 = base_min * 60 + 50;
+    a.app.rad950_host_mut().unwrap().update_clock(t0, 100, 10, ClockSource::Manual, None);
+    b.app.rad950_host_mut().unwrap().update_clock(t0, 100, 10, ClockSource::Manual, None);
+    {
+        let ha = a.app.rad950_host_mut().unwrap();
+        let slot = ha.current_slot();
+        assert_eq!(slot, base_min);
+        ha.chat.invite(ca, cb, slot, ha.profile.dial());
+        assert_eq!(ha.chat.secs_until_tx_mode(t0, true), 10);
+    }
+
+    // Minute 11 (odd): A transmits 5 repeated sub-bursts of Invite (:00..:40), B receives all 5.
+    let mut invite_frame = None;
+    for sub in 0..5u32 {
+        let sec = (base_min + 1) * 60 + sub * 10;
+        a.app.rad950_host_mut().unwrap().update_clock(sec, 100, 10, ClockSource::Manual, None);
+        b.app.rad950_host_mut().unwrap().update_clock(sec, 100, 10, ClockSource::Manual, None);
+        let tx = a.app.rad950_take_tx();
+        assert!(tx.is_some(), "A must transmit Invite on sub-burst {sub}");
+        invite_frame = Some(tx.unwrap().2);
+        assert!(b.app.rad950_take_tx().is_none());
+        a.app.rad950_host_mut().unwrap().on_tx_done_code(0);
+    }
+    // B decodes Invite at :49.55 of minute 11 and accepts it during :50..:59 cooldown.
+    let inv = invite_frame.unwrap();
+    b.app.rad950_host_mut().unwrap().on_rx_frame(Decoded {
+        frame: inv,
+        audio_hz: 1200,
+        snr_db: -6,
+        time_offset_ms: 0,
+    });
+    assert_eq!(b.app.rad950_host().unwrap().chat.phase, ChatPhase::IncomingInvite);
+    b.app.rad950_host_mut().unwrap().chat.accept_invite();
+    let calling_dial = b.app.rad950_host().unwrap().profile.dial();
+    assert_eq!(b.app.rad950_host().unwrap().active_dial(), calling_dial, "must stay on calling dial while sending Accept");
+
+    // Minute 12 (even): B transmits all 5 sub-bursts of Accept on calling dial; QSY happens ONLY after sub-burst 4!
+    let mut accept_frame = None;
+    for sub in 0..5u32 {
+        let sec = (base_min + 2) * 60 + sub * 10;
+        a.app.rad950_host_mut().unwrap().update_clock(sec, 100, 10, ClockSource::Manual, None);
+        b.app.rad950_host_mut().unwrap().update_clock(sec, 100, 10, ClockSource::Manual, None);
+        let tx = b.app.rad950_take_tx();
+        assert!(tx.is_some(), "B must transmit Accept on sub-burst {sub}");
+        let (rf, _, fr) = tx.unwrap();
+        let subch = b.app.rad950_host().unwrap().chat.subch_hz() as u32 / 10;
+        assert_eq!(rf, calling_dial + subch, "Accept sub-burst {sub} must stay on calling dial");
+        accept_frame = Some(fr);
+        b.app.rad950_host_mut().unwrap().on_tx_done_code(0);
+        if sub < 4 {
+            assert_eq!(b.app.rad950_host().unwrap().active_dial(), calling_dial, "must not QSY before sub-burst 4");
+        }
+    }
+    // After sub-burst 4 finishes, B auto-QSYs to chat_dial (+4 kHz).
+    assert_eq!(b.app.rad950_host().unwrap().active_dial(), calling_dial + 400);
+    // A receives Accept and auto-QSYs to chat_dial too.
+    a.app.rad950_host_mut().unwrap().on_rx_frame(Decoded {
+        frame: accept_frame.unwrap(),
+        audio_hz: 1200,
+        snr_db: -6,
+        time_offset_ms: 0,
+    });
+    assert_eq!(a.app.rad950_host().unwrap().chat.phase, ChatPhase::Active);
+    assert_eq!(a.app.rad950_host().unwrap().active_dial(), calling_dial + 400);
+
+    // A queues a phrase ("73!") for minute 13 (odd) and completes 5 sub-bursts -> AwaitingAck only after sub-burst 4.
+    {
+        let ha = a.app.rad950_host_mut().unwrap();
+        ha.chat.draft = Some(ChatDraft::Phrase(0));
+        assert!(ha.chat.queue_draft());
+    }
+    let mut msg_frame = None;
+    for sub in 0..5u32 {
+        let sec = (base_min + 3) * 60 + sub * 10;
+        a.app.rad950_host_mut().unwrap().update_clock(sec, 100, 10, ClockSource::Manual, None);
+        b.app.rad950_host_mut().unwrap().update_clock(sec, 100, 10, ClockSource::Manual, None);
+        let tx = a.app.rad950_take_tx();
+        assert!(tx.is_some(), "A must transmit message on sub-burst {sub}");
+        msg_frame = Some(tx.unwrap().2);
+        a.app.rad950_host_mut().unwrap().on_tx_done_code(0);
+        let st = a.app.rad950_host().unwrap().chat.entries[0].status;
+        if sub < 4 {
+            assert!(matches!(st, ChatDelivery::Sending { .. }), "should remain Sending on sub-burst {sub}");
+        } else {
+            assert_eq!(st, ChatDelivery::AwaitingAck, "should become AwaitingAck after sub-burst 4");
+        }
+    }
+    b.app.rad950_host_mut().unwrap().on_rx_frame(Decoded {
+        frame: msg_frame.unwrap(),
+        audio_hz: 1200,
+        snr_db: -6,
+        time_offset_ms: 0,
+    });
+    assert_eq!(b.app.rad950_host().unwrap().chat.entry_count, 1);
+
+    // Mid-burst TX refusal in mode60 cancels remaining sub-bursts and posts notice.
+    a.app.rad950_host_mut().unwrap().chat.end_chat();
+    let sec = (base_min + 5) * 60;
+    a.app.rad950_host_mut().unwrap().update_clock(sec, 100, 10, ClockSource::Manual, None);
+    assert!(a.app.rad950_take_tx().is_some());
+    a.app.rad950_host_mut().unwrap().on_tx_done_code(100 + ferrite_core::txplan::Refusal::Battery as u8);
+    assert_eq!(a.app.rad950_host().unwrap().notice_bytes(), b"TX: Low battery");
+    a.app.rad950_host_mut().unwrap().update_clock(sec + 10, 100, 10, ClockSource::Manual, None);
+    assert!(a.app.rad950_take_tx().is_none(), "aborted mode60 TX must not keep firing sub-bursts");
+}

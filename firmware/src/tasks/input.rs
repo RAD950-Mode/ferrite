@@ -10,7 +10,7 @@
 
 use crate::board::{ACC_DET, ENC_A, ENC_B, KEY_DIRECT0, KEY_DIRECT1, KEY_DRIVE, KEY_PTT, KEY_SENSE, KEY_SIDE1, KEY_SIDE2};
 use crate::bus::{BusyDelay, In, Out};
-use crate::chan::{Input, ACCESSORY, INPUT, RADIO, SCREEN_DARK};
+use crate::chan::{Input, ACCESSORY, INPUT, RAD950_KEYED, RADIO, SCREEN_DARK};
 use crate::hal::gpio::Mode;
 use core::sync::atomic::Ordering::Relaxed;
 use embassy_time::{Duration, Instant, Timer};
@@ -63,34 +63,48 @@ pub async fn task() {
     // PWR-26.17: the knob every 2 ms (was 1: 1000 wakes a second were about 5 % of the CPU at 24 MHz); while the
     // screen is dark one turn every 25 ms for keys and knob. The knob isn't decoded there: any change on its pins is
     // one step, which only wakes the screen (DISP-22's wake), and the full speed follows for FAST_AFTER_MS.
-    let (mut ms, mut keys_at, mut fast_until) = (0u32, 0u32, 0u32);
+    let (mut ms, mut keys_at, mut fast_until, mut rad950_blank_until) = (0u32, 0u32, 0u32, 0u32);
     let mut ab = (ENC_A.read(), ENC_B.read());
     let mut next = Instant::now();
     loop {
+        if RAD950_KEYED.load(Relaxed) {
+            rad950_blank_until = ms.wrapping_add(100);
+        }
+        let rad950_blank = RAD950_KEYED.load(Relaxed) || (ms.wrapping_sub(rad950_blank_until) as i32) < 0;
         let slow = SCREEN_DARK.load(Relaxed) && ms.wrapping_sub(fast_until) as i32 >= 0;
         let now_ab = (ENC_A.read(), ENC_B.read());
         let d = enc.update(now_ab.0, now_ab.1);
-        if slow {
-            if now_ab != ab {
-                let _ = INPUT.try_send(Input::Knob(1));
-                fast_until = ms.wrapping_add(FAST_AFTER_MS);
+        if !rad950_blank {
+            if slow {
+                if now_ab != ab {
+                    let _ = INPUT.try_send(Input::Knob(1));
+                    fast_until = ms.wrapping_add(FAST_AFTER_MS);
+                }
+            } else if d != 0 {
+                let _ = INPUT.try_send(Input::Knob(d));
             }
-        } else if d != 0 {
-            let _ = INPUT.try_send(Input::Knob(d));
         }
         ab = now_ab;
         if ms.wrapping_sub(keys_at) as i32 >= 0 {
             keys_at = ms.wrapping_add(if slow { DARK_MS } else { KEYS_MS });
-            let mut raw = matrix.scan(&mut BusyDelay);
-            for (p, code) in ptt {
-                if !p.read() {
-                    raw |= 1 << code;
+            let raw = if rad950_blank {
+                // Suppress HF RF-induced phantom keypad/side-key glitches during autonomous RAD950 TX bursts.
+                0
+            } else {
+                let mut r = matrix.scan(&mut BusyDelay);
+                for (p, code) in ptt {
+                    if !p.read() {
+                        r |= 1 << code;
+                    }
                 }
-            }
+                r
+            };
             keys.tick(raw, |e| {
                 let _ = INPUT.try_send(Input::Key(e));
             });
-            acc_poll(&mut acc, &mut told);
+            if !rad950_blank {
+                acc_poll(&mut acc, &mut told);
+            }
         }
         let step = if slow { DARK_MS } else { KNOB_MS };
         ms = ms.wrapping_add(step);

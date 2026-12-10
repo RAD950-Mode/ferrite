@@ -1235,18 +1235,24 @@ impl ChatState {
         self.pending_ctrl = Some(ChatCtrl::Ack { ack_seq: seq, frag_mask });
     }
 
-    /// Seconds until our next transmit parity slot (`0..=19`).
+    /// Seconds until our next transmit parity slot (`0..=19` in 10 s mode, `1..=120` in 60 s mode).
     pub fn secs_until_tx(&self, utc_sec: u32) -> u8 {
+        self.secs_until_tx_mode(utc_sec, false)
+    }
+
+    /// Seconds until our next transmit parity slot (`10 s` or `60 s` weak-signal cadence).
+    pub fn secs_until_tx_mode(&self, utc_sec: u32, mode60: bool) -> u8 {
         if utc_sec == 0 {
             return 0;
         }
-        let slot = utc_sec / 10;
-        let rem = 10 - (utc_sec % 10);
+        let period = if mode60 { 60 } else { 10 };
+        let slot = utc_sec / period;
+        let rem = period - (utc_sec % period);
         let next_slot = slot + 1;
         if (next_slot & 1) as u8 == self.my_parity {
             rem as u8
         } else {
-            (rem + 10) as u8
+            (rem + period) as u8
         }
     }
 

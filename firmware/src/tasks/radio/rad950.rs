@@ -244,6 +244,7 @@ impl Radio {
         }
 
         crate::chan::RF_STATE.fetch_or(crate::chan::RF_BUSY_KEYED, core::sync::atomic::Ordering::Relaxed);
+        crate::chan::RAD950_KEYED.store(true, core::sync::atomic::Ordering::Relaxed);
         crate::tasks::gps::pb10_low_now();
         speaker(false);
         self.ldo_on(n);
@@ -263,6 +264,7 @@ impl Radio {
         };
         let mut st = Steps::default();
         if let Err(why) = self.tx.seq.key(&req, &mut self.path, now_ms() as u32, &mut st) {
+            crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
             self.unkeyed();
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, why);
@@ -275,6 +277,7 @@ impl Radio {
             let mut st = Steps::default();
             self.tx.seq.safe(&mut self.path, now_ms() as u32, &mut st);
             self.run(&st).await;
+            crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
             self.unkeyed();
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, Refusal::Locked);
@@ -301,6 +304,7 @@ impl Radio {
         self.tx.seq.release(&cfg, &mut self.path, now, &mut st);
         self.run(&st).await;
         self.tx.data = None;
+        crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
         self.unkeyed();
         if let Some(r) = self.rad950.as_mut() {
             r.tx_active = false;
