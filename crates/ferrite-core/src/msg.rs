@@ -170,7 +170,9 @@ pub enum RadioCmd {
     /// offset `rx_corr_hz`, or leave (`on = false`) and restore prior radio state.
     Rad950Rx { dial: Freq10, rx_corr_hz: i16, on: bool },
     /// RAD950 10 m BK4829 PLL TX: key `freq` at `power` (0 low, 1 mid, 2 high) using the frame staged in `RAD950_TX`.
-    Rad950Tx { freq: Freq10, power: u8 },
+    /// When `hold_path` is true (`RAD950-60` sub-bursts `0..=3`), keep the HF band relay on `Rx::Bk(Sel::HfRx)`
+    /// across the 0.6 s inter-burst gap so one 60 s TX minute switches the mechanical relay only twice (not 10x).
+    Rad950Tx { freq: Freq10, power: u8, hold_path: bool },
     /// Abort any active RAD950 transmission cleanly and return to SI4732 RX.
     Rad950Abort,
     /// RAD950 passband speaker monitor toggle (`true` = unmute speaker during RX; always muted while TX).

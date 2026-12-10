@@ -18,6 +18,9 @@ pub(super) struct Rad950Run {
     pub rx_ready: bool,
     pub tx_active: bool,
     pub spk_monitor: bool,
+    /// True during `RAD950-60` inter-sub-burst gaps (`:09..:10`..`:39..:40`) while keeping the band relay on `Rx::Bk`.
+    pub path_held_bk: bool,
+    pub tx_end_ms: u32,
 }
 
 impl Radio {
@@ -54,7 +57,15 @@ impl Radio {
         let ok = self.si_ssb_rad950(dial, rx_corr_hz).await;
         log(if ok.is_ok() { b"rad950 si rx ok, khz " } else { b"rad950 si rx FAILED, khz " }, dial / 100);
         let rx_ready = ok.is_ok();
-        self.rad950 = Some(Rad950Run { dial, rx_corr_hz, rx_ready, tx_active: false, spk_monitor });
+        self.rad950 = Some(Rad950Run {
+            dial,
+            rx_corr_hz,
+            rx_ready,
+            tx_active: false,
+            spk_monitor,
+            path_held_bk: false,
+            tx_end_ms: 0,
+        });
         speaker(spk_monitor && rx_ready && !self.muted);
         self.rad950_poll();
     }
@@ -131,7 +142,7 @@ impl Radio {
     /// Periodic poll while RAD950 is active: publishes `ModeLive::Rad950`.
     pub(super) fn rad950_poll(&mut self) {
         let Some(r) = self.rad950 else { return };
-        let rssi = if r.rx_ready && !r.tx_active {
+        let rssi = if r.rx_ready && !r.tx_active && !r.path_held_bk {
             match self.si.rsq(&mut BusyDelay) {
                 Ok(q) => q.rssi as i16 - 107 - SI_FRONT_DB,
                 Err(_) => -127,
@@ -152,6 +163,26 @@ impl Radio {
         #[cfg(feature = "tx")]
         if self.rad950.is_some_and(|r| r.tx_active) {
             self.rad950_tx_finish(false).await;
+        } else if self.rad950.is_some_and(|r| r.path_held_bk) {
+            if let Some(r) = self.rad950.as_mut() {
+                r.path_held_bk = false;
+            }
+            self.rad950_restore_rx().await;
+            self.rad950_poll();
+        }
+    }
+
+    /// Safety watchdog: if a `RAD950-60` held TX path is not re-keyed within 2 s, restore SI4732 USB RX.
+    #[cfg(feature = "tx")]
+    pub(super) async fn rad950_release_held_path_if_stale(&mut self) {
+        let stale = self.rad950.is_some_and(|r| {
+            !r.tx_active && r.path_held_bk && (now_ms() as u32).wrapping_sub(r.tx_end_ms) > 2_000
+        });
+        if stale {
+            if let Some(r) = self.rad950.as_mut() {
+                r.path_held_bk = false;
+            }
+            self.rad950_restore_rx().await;
         }
     }
 }
@@ -159,7 +190,7 @@ impl Radio {
 #[cfg(feature = "tx")]
 impl Radio {
     /// Transmit the staged `chan::RAD950_TX` tones (`freq`, `power`) via direct BK4829 PLL stepping.
-    pub(super) async fn rad950_tx(&mut self, freq: Freq10, power: u8) {
+    pub(super) async fn rad950_tx(&mut self, freq: Freq10, power: u8, hold_path: bool) {
         let Some(tones) = crate::chan::RAD950_TX.try_take() else {
             crate::chan::RAD950_TX_DONE.signal(1);
             crate::chan::TERM_WAKE.signal(());
@@ -236,6 +267,9 @@ impl Radio {
             power,
         };
         if let Err(why) = self.tx.seq.check(&req, &self.path, now_ms() as u32) {
+            if let Some(r) = self.rad950.as_mut() {
+                r.path_held_bk = false;
+            }
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, why);
             crate::chan::RAD950_TX_DONE.signal(100 + why as u8);
@@ -266,6 +300,9 @@ impl Radio {
         if let Err(why) = self.tx.seq.key(&req, &mut self.path, now_ms() as u32, &mut st) {
             crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
             self.unkeyed();
+            if let Some(r) = self.rad950.as_mut() {
+                r.path_held_bk = false;
+            }
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, why);
             crate::chan::RAD950_TX_DONE.signal(200 + why as u8);
@@ -279,6 +316,9 @@ impl Radio {
             self.run(&st).await;
             crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
             self.unkeyed();
+            if let Some(r) = self.rad950.as_mut() {
+                r.path_held_bk = false;
+            }
             self.rad950_restore_rx().await;
             self.refuse(RAD950_SLOT, Refusal::Locked);
             crate::chan::RAD950_TX_DONE.signal(8);
@@ -289,6 +329,7 @@ impl Radio {
         self.live.tx.keyed = true;
         if let Some(r) = self.rad950.as_mut() {
             r.tx_active = true;
+            r.path_held_bk = hold_path;
         }
         self.rad950_live_start(n, tones);
         self.rad950_poll();
@@ -306,14 +347,19 @@ impl Radio {
         self.tx.data = None;
         crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
         self.unkeyed();
+        let keep_bk = completed && self.rad950.is_some_and(|r| r.path_held_bk);
         if let Some(r) = self.rad950.as_mut() {
             r.tx_active = false;
+            r.path_held_bk = keep_bk;
+            r.tx_end_ms = now;
         }
         // Signal TX completion immediately upon unkey (at ~9.3 s) before `rad950_restore_rx()` so the UI
         // always confirms `pending_tx` before the next `:00.00` slot rollover wipes `Engine::pending_tx`.
         crate::chan::RAD950_TX_DONE.signal(if completed { 0 } else { 99 });
         crate::chan::TERM_WAKE.signal(());
-        self.rad950_restore_rx().await;
+        if !keep_bk {
+            self.rad950_restore_rx().await;
+        }
         self.rad950_poll();
         log(if completed { b"rad950 tx done" } else { b"rad950 tx aborted" }, 0);
     }

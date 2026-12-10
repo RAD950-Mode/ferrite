@@ -181,7 +181,7 @@ impl Radio {
             RadioCmd::HfSeek { up } => self.hf_seek(up),
             RadioCmd::Rad950Rx { dial, rx_corr_hz, on } => self.rad950_rx(dial, rx_corr_hz, on).await,
             #[cfg(feature = "tx")]
-            RadioCmd::Rad950Tx { freq, power } => self.rad950_tx(freq, power).await,
+            RadioCmd::Rad950Tx { freq, power, hold_path } => self.rad950_tx(freq, power, hold_path).await,
             #[cfg(not(feature = "tx"))]
             RadioCmd::Rad950Tx { .. } => {}
             RadioCmd::Rad950Abort => self.rad950_abort().await,

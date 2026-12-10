@@ -2001,8 +2001,8 @@ impl App {
     }
 
     /// Take any pending TX burst (either immediate cable `msg::RAD950_TX` tones or slot-scheduled `Frame`)
-    /// as ready-to-key `(rf_freq, power, tones)`.
-    pub fn rad950_take_tx_tones(&mut self) -> Option<(Freq10, u8, [u8; ferrite_core::rad950::urad950::N_SYMBOLS])> {
+    /// as ready-to-key `(rf_freq, power, hold_path, tones)`.
+    pub fn rad950_take_tx_tones(&mut self) -> Option<(Freq10, u8, bool, [u8; ferrite_core::rad950::urad950::N_SYMBOLS])> {
         let h = self.rad950d.as_deref_mut()?;
         if let Some((rf_freq, power, tones)) = h.pending_link_tx.take() {
             if !is_tx_allowed_dial(rf_freq) {
@@ -2010,14 +2010,15 @@ impl App {
             }
             h.tx_in_flight = true;
             h.tx_tones = tones;
-            return Some((h.profile.apply_tx_ppm(rf_freq), power, tones));
+            return Some((h.profile.apply_tx_ppm(rf_freq), power, false, tones));
         }
         let (rf_freq, power, frame) = h.pending_tx.take()?;
         if !is_tx_allowed_dial(rf_freq) {
             return None;
         }
+        let hold_path = h.profile.mode60 && h.tx_slot != u32::MAX && (h.tx_slot % 6) < 4;
         h.tx_in_flight = true;
-        Some((h.profile.apply_tx_ppm(rf_freq), power, ferrite_core::rad950::urad950::encode_tones(frame)))
+        Some((h.profile.apply_tx_ppm(rf_freq), power, hold_path, ferrite_core::rad950::urad950::encode_tones(frame)))
     }
 
     /// Take the `DspCmd::Rad950Finish` trigger at the end of a 10 s RX slot, preserving the slot identity for

@@ -2214,12 +2214,12 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
     }
 
     #[cfg(feature = "tx")]
-    if let Some((rf_freq, power, tones)) = app.rad950_take_tx_tones() {
+    if let Some((rf_freq, power, hold_path, tones)) = app.rad950_take_tx_tones() {
         let region = app.settings().region;
         let extend = app.settings().extend_tx;
         crate::chan::RAD950_TX.signal(tones);
         let _ = crate::chan::RADIO.try_send(RadioCmd::TxPlan { tx: rf_freq, region, extend, confirmed: false });
-        let _ = crate::chan::RADIO.try_send(RadioCmd::Rad950Tx { freq: rf_freq, power });
+        let _ = crate::chan::RADIO.try_send(RadioCmd::Rad950Tx { freq: rf_freq, power, hold_path });
     }
 }
 
