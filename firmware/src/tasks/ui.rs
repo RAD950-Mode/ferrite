@@ -2123,10 +2123,39 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         }
     };
 
+    let manual_time = crate::tasks::gps::latest_manual_utc().and_then(|(man_unix, man_tick)| {
+        let diff = now_tick.wrapping_sub(man_tick);
+        if diff >= u32::MAX / 2 {
+            return None;
+        }
+        let cal = app
+            .rad950_host()
+            .map_or(ferrite_app::rad950::CrystalClockCal::new(), |h| h.clock_cal);
+        let (elapsed_ms, unc) = cal.holdover_elapsed_ms(diff);
+        if unc <= MAX_TX_UNCERT_MS {
+            let secs = elapsed_ms / 1000;
+            let ms = (elapsed_ms % 1000) as u16;
+            Some((man_unix.wrapping_add(secs), ms, unc, ClockSource::Manual, gps_grid))
+        } else {
+            None
+        }
+    });
+
     let (utc_sec, ms_in_sec, uncert_ms, clock_src, gps_grid) = if let Some(t) = gps_time {
         t
     } else if let Some((sec, ms, unc)) = app.rad950_host().and_then(|h| h.wwv_clock(now_tick)) {
         (sec, ms, unc, ClockSource::Wwv, gps_grid)
+    } else if let Some(t) = app.rad950_host_mut().and_then(|h| {
+        if !h.ota_sync.locked {
+            return None;
+        }
+        let cal = h.clock_cal;
+        let (sec, ms, unc, src) = h.ota_sync.clock(now_tick, &cal);
+        (src == ClockSource::Ota).then_some((sec, ms, unc, src, gps_grid))
+    }) {
+        t
+    } else if let Some(t) = manual_time {
+        t
     } else {
         // Bench builds only: provide a monotonic UTC fallback indoors when no GPS fix or holdover is present,
         // enabling on-MCU `DspCmd::Rad950Finish` and conducted `Rad950Tx` testing.

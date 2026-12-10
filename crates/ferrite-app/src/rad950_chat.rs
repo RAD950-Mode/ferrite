@@ -540,6 +540,11 @@ pub struct ChatState {
     pending_retune: bool,
     /// True after `accept_invite()` until `ChatCtrl::Accept` finishes TX on the calling dial.
     pending_accept_qsy: bool,
+    /// True after `end_chat()` while `ChatCtrl::End` is waiting to TX on the chat dial before returning.
+    pub pending_end_qsy: bool,
+    /// Remaining automatic `ChatCtrl::Invite` retries while in `ChatPhase::Inviting` and next retry slot.
+    invite_retries: u8,
+    invite_next_slot: u32,
     /// Standalone Distress alert & precise location state (takes TX priority over optional chat).
     pub distress: DistressState,
 }
@@ -595,12 +600,18 @@ impl ChatState {
             chat_subch: 2,
             pending_retune: false,
             pending_accept_qsy: false,
+            pending_end_qsy: false,
+            invite_retries: 0,
+            invite_next_slot: 0,
             distress: DistressState::new(),
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.phase != ChatPhase::Idle || self.distress.has_tx()
+        self.phase != ChatPhase::Idle
+            || self.pending_ctrl.is_some()
+            || self.pending_end_qsy
+            || self.distress.has_tx()
     }
 
     pub fn has_outgoing(&self) -> bool {
@@ -630,7 +641,9 @@ impl ChatState {
         self.peer = peer;
         self.session_ref = session_ref_for(my_call.raw(), peer.raw(), slot);
         self.my_parity = (slot.wrapping_add(1) & 1) as u8;
-        self.expires_slot = slot.saturating_add(6);
+        self.expires_slot = slot.saturating_add(12);
+        self.invite_retries = 2;
+        self.invite_next_slot = slot.saturating_add(4);
         self.calling_dial_hz10 = calling_dial_hz10;
         self.source_dial_hz10 = calling_dial_hz10;
         self.qsy_step = 1; // +4 kHz default off the calling frequency
@@ -657,12 +670,22 @@ impl ChatState {
         }
     }
 
-    /// End the active conversation cleanly and auto-return to the calling dial.
+    /// End the active conversation cleanly: transmit `ChatCtrl::End` on the chat dial first so the peer
+    /// returns to the calling dial too, then auto-return in `on_tx_done`. Calling `end_chat()` a second
+    /// time (or while not `Active`) exits immediately.
     pub fn end_chat(&mut self) {
-        if self.phase != ChatPhase::Idle {
-            let was_active = self.phase == ChatPhase::Active;
+        if self.phase == ChatPhase::Active && !self.pending_end_qsy {
             self.cancel_send();
             self.pending_ctrl = Some(ChatCtrl::End);
+            self.pending_end_qsy = true;
+            return;
+        }
+        if self.phase != ChatPhase::Idle || self.pending_end_qsy {
+            let was_active = self.phase == ChatPhase::Active;
+            self.cancel_send();
+            self.pending_ctrl = None;
+            self.pending_end_qsy = false;
+            self.pending_accept_qsy = false;
             self.phase = ChatPhase::Idle;
             if was_active {
                 self.pending_retune = true;
@@ -912,10 +935,27 @@ impl ChatState {
         if (self.phase == ChatPhase::Inviting || self.phase == ChatPhase::IncomingInvite) && slot >= self.expires_slot {
             self.phase = ChatPhase::Idle;
             self.pending_ctrl = None;
+            self.invite_retries = 0;
             return None;
         }
         if !utc_ok {
+            if self.pending_end_qsy {
+                self.pending_end_qsy = false;
+                self.pending_ctrl = None;
+                self.phase = ChatPhase::Idle;
+                self.pending_retune = true;
+            }
             return None;
+        }
+        if self.phase == ChatPhase::Inviting
+            && self.pending_ctrl.is_none()
+            && self.invite_retries > 0
+            && slot >= self.invite_next_slot
+            && (slot & 1) as u8 == self.my_parity
+        {
+            self.invite_retries -= 1;
+            self.invite_next_slot = slot.saturating_add(4);
+            self.pending_ctrl = Some(ChatCtrl::Invite { qsy_step: self.qsy_step, subch: self.chat_subch });
         }
         if let Some(ctrl) = self.pending_ctrl.take() {
             if (slot & 1) as u8 == self.my_parity || matches!(ctrl, ChatCtrl::End | ChatCtrl::Decline | ChatCtrl::Accept) {
@@ -925,6 +965,13 @@ impl ChatState {
                 self.pending_ctrl = Some(ctrl);
                 return None;
             }
+        }
+        if self.pending_end_qsy {
+            // End control already sent or cleared; ensure we return to calling dial cleanly.
+            self.pending_end_qsy = false;
+            self.phase = ChatPhase::Idle;
+            self.pending_retune = true;
+            return None;
         }
         if self.phase != ChatPhase::Active || self.tx_need_mask == 0 {
             return None;
@@ -973,6 +1020,13 @@ impl ChatState {
 
     /// Called when a chat TX burst finishes (`ok = true`) or aborts (`ok = false`).
     pub fn on_tx_done(&mut self, ok: bool) {
+        if self.pending_end_qsy {
+            self.pending_end_qsy = false;
+            self.pending_ctrl = None;
+            self.phase = ChatPhase::Idle;
+            self.pending_retune = true;
+            return;
+        }
         if self.pending_accept_qsy {
             if ok {
                 self.pending_accept_qsy = false;
@@ -1017,11 +1071,13 @@ impl ChatState {
                     self.phase = ChatPhase::IncomingInvite;
                     self.session_ref = pkt.session_ref;
                     self.my_parity = (slot.wrapping_add(1) & 1) as u8;
-                    self.expires_slot = slot.saturating_add(6);
+                    self.expires_slot = slot.saturating_add(12);
                     self.calling_dial_hz10 = call_dial;
                     self.qsy_step = qsy_step;
                     self.chat_subch = subch & 7;
                     self.chat_dial_hz10 = chat_qsy_dial_hz10(call_dial, qsy_step);
+                } else if self.phase == ChatPhase::IncomingInvite && pkt.session_ref == self.session_ref {
+                    self.expires_slot = slot.saturating_add(12);
                 }
             }
             ChatBody::Ctrl(ChatCtrl::Accept) if pkt.session_ref == self.session_ref => {
@@ -1033,6 +1089,9 @@ impl ChatState {
             ChatBody::Ctrl(ChatCtrl::Decline | ChatCtrl::End) if pkt.session_ref == self.session_ref => {
                 let was_active = self.phase == ChatPhase::Active;
                 self.cancel_send();
+                self.pending_ctrl = None;
+                self.pending_end_qsy = false;
+                self.pending_accept_qsy = false;
                 self.phase = ChatPhase::Idle;
                 if was_active {
                     self.pending_retune = true; // Auto-return to calling dial!
@@ -1175,6 +1234,9 @@ impl ChatState {
         self.pending_offer = None;
         self.active_move = None;
         self.pending_accept_qsy = false;
+        self.pending_end_qsy = false;
+        self.invite_retries = 0;
+        self.invite_next_slot = 0;
         self.reasm.reset();
     }
 
@@ -1336,5 +1398,53 @@ mod tests {
         assert_eq!(inc.status, DistressRxStatus::PositionLinked);
         assert_eq!(inc.lat_e4, Some(377_749));
         assert_eq!(inc.lon_e4, Some(-1_224_194));
+    }
+
+    #[test]
+    fn invite_retries_and_lockstep_end_chat() {
+        let mut a = ChatState::new();
+        let mut b = ChatState::new();
+        let ca = Callsign::encode(b"KI4NIL").unwrap();
+        let cb = Callsign::encode(b"WP2Z").unwrap();
+
+        // A invites B at slot 10; first Invite at slot 11 is lost on the air.
+        a.invite(ca, cb, 10, 2_807_800);
+        assert!(a.on_slot_start(11, true).is_some());
+        assert!(a.on_slot_start(13, true).is_none());
+        // Slot 15 (+4 slots): automatic Invite retry fires and reaches B!
+        let inv2 = a.on_slot_start(15, true).expect("automatic invite retry");
+        assert!(b.on_rx_frame(inv2, 15));
+        assert_eq!(b.phase, ChatPhase::IncomingInvite);
+
+        // Even 7 slots after initial invite (slot 17, which used to expire at +6!), A is still Inviting!
+        b.accept_invite();
+        let acc = b.on_slot_start(18, true).expect("accept frame");
+        b.on_tx_done(true);
+        assert!(b.take_retune());
+        assert_eq!(b.active_chat_dial(), Some(2_808_200));
+        assert!(a.on_rx_frame(acc, 18));
+        assert_eq!(a.phase, ChatPhase::Active);
+        assert!(a.take_retune());
+        assert_eq!(a.active_chat_dial(), Some(2_808_200));
+
+        // Now A presses End Chat: A must stay on 28.082 MHz until ChatCtrl::End finishes TX so B hears it!
+        a.end_chat();
+        assert!(a.pending_end_qsy);
+        assert!(a.is_open());
+        assert!(!a.take_retune());
+        assert_eq!(a.active_chat_dial(), Some(2_808_200));
+
+        let end_f = a.on_slot_start(19, true).expect("end frame transmitted on chat dial");
+        a.on_tx_done(true);
+        assert!(!a.pending_end_qsy);
+        assert_eq!(a.phase, ChatPhase::Idle);
+        assert!(a.take_retune());
+        assert_eq!(a.active_chat_dial(), None);
+
+        // B receives ChatCtrl::End on 28.082 MHz and auto-returns to calling dial 28.078 MHz!
+        assert!(b.on_rx_frame(end_f, 19));
+        assert_eq!(b.phase, ChatPhase::Idle);
+        assert!(b.take_retune());
+        assert_eq!(b.active_chat_dial(), None);
     }
 }

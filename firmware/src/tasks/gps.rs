@@ -66,6 +66,9 @@ const ATGM336H_NMEA_LAG_TICKS: u32 = 300;
 static GPS_SYNC_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static GPS_SYNC_UNIX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static GPS_SYNC_TICK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Hand-set or Ferrite Link (`CLOCK 0x63`) UTC anchor `(unix_sec, 2 kHz tick)` for indoor RAD950 use.
+static MANUAL_UTC_UNIX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static MANUAL_UTC_TICK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[inline(always)] // called from `usart3` ISR (fast flash)
 pub fn on_rx_isr() {
@@ -105,6 +108,13 @@ pub fn latest_utc_sync() -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Read the latest manual / Ferrite Link (`CLOCK 0x63` or `0 6 6`) UTC anchor `(unix_sec, 2 kHz tick)`.
+pub fn latest_manual_utc() -> Option<(u32, u32)> {
+    let u = MANUAL_UTC_UNIX.load(Relaxed);
+    let t = MANUAL_UTC_TICK.load(Relaxed);
+    (u != 0 && t != 0).then_some((u, t))
 }
 
 /// GPS-22 (TX audit F15): PB10 driven low now, by the Radio task just before a key-up, as stock's PTT press does
@@ -517,6 +527,8 @@ impl GpsUi {
         if let Some(u) = app.take_clock_set() {
             self.clock = Some((u, now));
             self.store_time = 0;
+            MANUAL_UTC_UNIX.store(u, Relaxed);
+            MANUAL_UTC_TICK.store(Instant::now().as_ticks() as u32, Relaxed);
         }
         let set = app.settings();
         // GPS-7: GPS time sets the clock while "from GPS" is on; the clock keeps running from it after.

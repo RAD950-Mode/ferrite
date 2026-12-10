@@ -828,6 +828,8 @@ pub enum ClockSource {
     None,
     /// `bench`-feature indoor monotonic fallback (not GPS-disciplined, no PNT).
     Bench,
+    /// UTC set via Ferrite Link (`CLOCK 0x63` / Console) or `0 6 6` manual clock (coasting on HEXT).
+    Manual,
     /// Slot phase locked over-the-air from decoded RAD950 signals on the band.
     Ota,
     /// Disciplined by WWV / WWVH / CHU shortwave time signal (coasting on HEXT).
@@ -1490,7 +1492,7 @@ impl Rad950Host {
             let real_wall_utc = utc_ok
                 && matches!(
                     self.clock_src,
-                    ClockSource::Gps | ClockSource::GpsHoldover | ClockSource::Bench
+                    ClockSource::Gps | ClockSource::GpsHoldover | ClockSource::Manual | ClockSource::Bench
                 );
             let (new_dial, rdv_cq_hz) = if real_wall_utc {
                 self.rdv.on_slot_start(utc_sec, slot, has_active_qso, self.profile.dial_idx, clear_mask)
@@ -1624,6 +1626,10 @@ impl Rad950Host {
             self.set_notice(b"Freq off? #->WWV Cal");
         } else if d.audio_hz >= 700 && d.audio_hz <= 2100 {
             self.freq_offset_warn = false;
+            let n = self.notice_len as usize;
+            if self.notice[..n].starts_with(b"No reply") || self.notice[..n].starts_with(b"Freq off") {
+                self.notice_len = 0;
+            }
         }
         if self.chat.on_rx_frame(d.frame, slot) {
             if self.chat.phase == crate::rad950_chat::ChatPhase::IncomingInvite && self.chat.peer.raw() == 0 {

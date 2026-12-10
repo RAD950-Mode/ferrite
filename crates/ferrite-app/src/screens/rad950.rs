@@ -101,6 +101,16 @@ pub fn open(app: &mut App) -> Screen {
     if !app.radio.ssb_patch {
         app.show_toast(b"NO SSB PATCH", b"Install via Console", false);
     }
+    if app.set.callsign.0[0] != 0 {
+        let end = app.set.callsign.0.iter().position(|&b| b == 0).unwrap_or(app.set.callsign.0.len());
+        let call = app.set.callsign.0;
+        if let Some(h) = app.rad950_host_mut() {
+            if h.profile.call_len == 0 {
+                h.profile.set_base_call(&call[..end]);
+                h.sync_engine_config();
+            }
+        }
+    }
     Screen::Rad950(Rad950Scr::OPERATE)
 }
 
@@ -537,6 +547,12 @@ impl View for Rad950Scr {
             PAGE_CHAT => {
                 if app.rad950_host().is_some_and(|h| h.chat.phase == ChatPhase::IncomingInvite) {
                     Hints::new(&[("OK", "Accept"), ("0", "Decline"), ("BACK", "Back")])
+                } else if app.rad950_host().is_some_and(|h| h.chat.phase == ChatPhase::Inviting) {
+                    Hints::new(&[("0", "Cancel"), ("BACK", "Back")])
+                } else if app.rad950_host().is_some_and(|h| h.chat.pending_end_qsy) {
+                    Hints::new(&[("0", "Exit now"), ("BACK", "Back")])
+                } else if app.rad950_host().is_some_and(|h| h.chat.phase == ChatPhase::Idle) {
+                    Hints::new(&[("BACK", "Back")])
                 } else if app.rad950_host().is_some_and(|h| h.chat.pending_offer.is_some()) {
                     Hints::new(&[("OK", "Accept"), ("1", "Counter"), ("0", "Decline")])
                 } else if app.rad950_host().is_some_and(|h| h.chat.active_move.is_some_and(|m| !m.expired && !m.retuned)) {
@@ -1018,6 +1034,7 @@ impl Rad950Scr {
                         (true, ClockSource::GpsHoldover, _) => (" GPS HOLD", true),
                         (true, ClockSource::Wwv, _) => (" WWV CLK", true),
                         (true, ClockSource::Ota, _) => (" OTA CLK", true),
+                        (true, ClockSource::Manual, _) => (" SET CLK", true),
                         (true, ClockSource::Bench, _) => (" BENCH CLK", false),
                         _ => (" NO UTC", false),
                     };
@@ -2235,14 +2252,19 @@ impl Rad950Scr {
                     app.show_toast(b"RAD950", b"Returned to source", false);
                     return;
                 }
+                let mut stay_for_end = false;
                 if let Some(h) = app.rad950_host_mut() {
                     if phase == ChatPhase::IncomingInvite {
                         h.chat.decline_invite();
                     } else {
+                        let was_active = phase == ChatPhase::Active && !h.chat.pending_end_qsy;
                         h.chat.end_chat();
+                        stay_for_end = was_active && h.chat.pending_end_qsy;
                     }
                 }
-                app.screen = Screen::Rad950(Rad950Scr::OPERATE);
+                if !stay_for_end {
+                    app.screen = Screen::Rad950(Rad950Scr::OPERATE);
+                }
                 return;
             }
             Key::Digit(1) if has_offer => {
@@ -2516,11 +2538,13 @@ impl Rad950Scr {
         let pending_offer = h.chat.pending_offer;
         let active_move = h.chat.active_move;
         let saved_rem = h.chat.saved_reminder;
+        let ending = h.chat.pending_end_qsy;
         let chat_dial = h.active_dial();
         let cur_slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
 
         let mut th = Mix::new()
             .n(phase as u32)
+            .n(ending as u32)
             .n(peer.raw())
             .n(secs as u32)
             .n(tx_active as u32)
@@ -2570,6 +2594,10 @@ impl Rad950Scr {
                         }
                         ChatPhase::IncomingInvite => {
                             let _ = uwrite!(st, "Invite!");
+                            AMBER
+                        }
+                        ChatPhase::Active if ending => {
+                            let _ = uwrite!(st, "Ending...");
                             AMBER
                         }
                         ChatPhase::Active => {

@@ -1111,10 +1111,26 @@ fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
                 crate::rad950::CoopLink::Usb => "usb",
                 crate::rad950::CoopLink::Bluetooth => "bt",
             };
+            let clk_s = match h.clock_src {
+                crate::rad950::ClockSource::None => "none",
+                crate::rad950::ClockSource::Bench => "bench",
+                crate::rad950::ClockSource::Manual => "set",
+                crate::rad950::ClockSource::Ota => "ota",
+                crate::rad950::ClockSource::Wwv => "wwv",
+                crate::rad950::ClockSource::GpsHoldover => "hold",
+                crate::rad950::ClockSource::Gps => "gps",
+            };
+            let call_s = core::str::from_utf8(h.profile.base_call_bytes()).unwrap_or("-");
             let _ = ufmt::uwrite!(
                 l,
-                " utc={} slot_ms={} rx={} saved={} tx={} coop={} link={} fin={} sym={} trk={} dec={}",
+                " utc={} clk={} ssb={} call={} dial={} pwr={} mon={} slot_ms={} rx={} saved={} tx={} coop={} link={} fin={} sym={} trk={} dec={}",
                 h.utc_ready() as u8,
+                clk_s,
+                app.radio.ssb_patch as u8,
+                if call_s.is_empty() { "-" } else { call_s },
+                h.active_dial(),
+                h.profile.tx_power,
+                h.spk_monitor as u8,
                 slot_ms,
                 n,
                 h.store.count(),
@@ -1126,6 +1142,9 @@ fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
                 h.diag[2],
                 h.diag[3]
             );
+            if h.notice_len > 0 {
+                kq(l, "notice", &h.notice[..h.notice_len as usize]);
+            }
             if h.last_tx_err != 0 {
                 let _ = ufmt::uwrite!(l, " err={}", h.last_tx_err);
             }
@@ -1154,6 +1173,90 @@ fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
                         ws.carrier_locked as u8
                     );
                 }
+            }
+        }
+    }
+    if let Some(h) = app.rad950_host() {
+        let pid = screens::rad950::page_id(&s);
+        if pid == "rad950.active" {
+            if let Some(al) = d.ln() {
+                let mode_s = match h.engine.mode() {
+                    ferrite_core::rad950::OpMode::Monitor => "monitor",
+                    ferrite_core::rad950::OpMode::AutoCq { .. } => "cq",
+                    ferrite_core::rad950::OpMode::Pounce => "pounce",
+                };
+                let mut tb = [0u8; 6];
+                let tn = h.target_peer.map_or(0, |p| p.decode(&mut tb));
+                let ts = if tn > 0 { core::str::from_utf8(&tb[..tn]).unwrap_or("?") } else { "-" };
+                let _ = ufmt::uwrite!(
+                    al,
+                    "rad950_active mode={} target={} kind={} saved_ack={}",
+                    mode_s,
+                    ts,
+                    h.tx_frame_kind,
+                    h.saved_ack as u8
+                );
+            }
+        } else if pid.starts_with("rad950.chat") || h.chat.is_open() {
+            if let Some(cl) = d.ln() {
+                let ph = match h.chat.phase {
+                    crate::rad950_chat::ChatPhase::Idle => "idle",
+                    crate::rad950_chat::ChatPhase::Inviting => "inviting",
+                    crate::rad950_chat::ChatPhase::IncomingInvite => "incoming",
+                    crate::rad950_chat::ChatPhase::Active => "active",
+                };
+                let mut pb = [0u8; 6];
+                let pn = if h.chat.peer.raw() != 0 { h.chat.peer.decode(&mut pb) } else { 0 };
+                let ps = if pn > 0 { core::str::from_utf8(&pb[..pn]).unwrap_or("?") } else { "-" };
+                let _ = ufmt::uwrite!(
+                    cl,
+                    "rad950_chat phase={} peer={} call_dial={} chat_dial={} n={} top={} sel={}",
+                    ph,
+                    ps,
+                    h.chat.calling_dial_hz10,
+                    h.chat.chat_dial_hz10,
+                    h.chat.entry_count,
+                    s.top,
+                    s.sel
+                );
+            }
+            for i in 0..(h.chat.entry_count as usize).min(crate::rad950_chat::CHAT_LOG_CAP) {
+                let e = &h.chat.entries[i];
+                if let Some(ml) = d.ln() {
+                    let dir = if e.from_me { "out" } else { "in" };
+                    let st = match e.status {
+                        crate::rad950_chat::ChatDelivery::None => "-",
+                        crate::rad950_chat::ChatDelivery::Queued => "queued",
+                        crate::rad950_chat::ChatDelivery::Sending { .. } => "sending",
+                        crate::rad950_chat::ChatDelivery::AwaitingAck => "wait_ack",
+                        crate::rad950_chat::ChatDelivery::Delivered => "delivered",
+                        crate::rad950_chat::ChatDelivery::Incomplete => "incomplete",
+                        crate::rad950_chat::ChatDelivery::Cancelled => "cancelled",
+                    };
+                    let _ = ufmt::uwrite!(ml, "rad950_msg {} {} ", dir, st);
+                    q(ml, e.bytes());
+                }
+            }
+        } else if pid == "rad950.log" || pid == "rad950.log_detail" {
+            let mut page = [None; 4];
+            let cnt = h.store.read_newest(s.top as u16, h.log_grid_filter, &mut page);
+            for rec in page.iter().take(cnt).flatten() {
+                if let Some(ll) = d.ln() {
+                    let ps = core::str::from_utf8(rec.peer_bytes()).unwrap_or("?");
+                    let gs = core::str::from_utf8(&rec.peer_grid).unwrap_or("----");
+                    let _ = ufmt::uwrite!(
+                        ll,
+                        "rad950_log {} {} rx={}dB tx={}dB",
+                        ps,
+                        gs,
+                        rec.rx_snr_db,
+                        rec.tx_snr_db
+                    );
+                }
+            }
+        } else if pid == "rad950.menu" || pid == "rad950.setup" {
+            if let Some(sl) = d.ln() {
+                let _ = ufmt::uwrite!(sl, "rad950_nav sel={} top={} sub={}", s.sel, s.top, s.sub);
             }
         }
     }
