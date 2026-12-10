@@ -767,6 +767,45 @@ pub fn rad950_bk_end<B: Bus>(bk: &mut Bk4829<B>, saved: &Rad950Saved) {
     }
 }
 
+/// BK4829 registers saved before FT8 CDCSS all-ones sub-Hz GFSK transmission and restored on unkey.
+#[cfg(feature = "tx")]
+#[derive(Clone, Copy)]
+pub struct Ft8Saved {
+    regs: [(u8, u16); 4],
+}
+
+/// Prime BK4829 for sub-Hz phase-continuous 8-GFSK via DC-coupled CDCSS all-ones (`0x7FFFFF`)
+/// + `REG_40` (`exp = 2`) mantissa modulation (`0.3612 Hz/LSB`, `+91.1..+183.2 Hz` measured on RT-950 Pro).
+/// Zero ramp delay, zero DC-filter drift, and zero in-band audio filter interaction.
+#[cfg(feature = "tx")]
+pub fn ft8_bk_prime<B: Bus>(bk: &mut Bk4829<B>, m0: u8, narrow: bool) -> Ft8Saved {
+    let regs = [0x40u8, 0x51, 0x07, 0x70].map(|r| (r, bk.read(r)));
+    bk.tx_on(bk4829::tx::Source::Tones, !narrow);
+    bk.write(0x70, 0x0000);               // Audio tones off
+    bk.write(0x40, 0x3200 | (m0 as u16)); // TX deviation enable + exp 2 + mantissa m0
+    bk.write(0x07, 0x0AD7);               // CDCSS 134.4 Hz bit clock
+    bk.write(0x08, 0x0FFF);               // CDCSS lower 12 bits = all 1s
+    bk.write(0x08, 0x87FF);               // CDCSS upper 11 bits = all 1s (constant +1 DC)
+    bk.write(0x51, 0xA040);               // CDCSS TX on, normal polarity, gain 64
+    Ft8Saved { regs }
+}
+
+/// Update `REG_40` deviation mantissa (`exp = 2`, ~0.3612 Hz/LSB with CDCSS gain 64) during FT8 GFSK modulation.
+#[cfg(feature = "tx")]
+#[inline]
+pub fn ft8_bk_set_m<B: Bus>(bk: &mut Bk4829<B>, m: u8) {
+    bk.write(0x40, 0x3200 | (m as u16));
+}
+
+/// Restore all BK4829 registers saved by [`ft8_bk_prime`] (CDCSS off first).
+#[cfg(feature = "tx")]
+pub fn ft8_bk_end<B: Bus>(bk: &mut Bk4829<B>, saved: &Ft8Saved) {
+    bk.write(0x51, saved.regs[1].1);
+    bk.write(0x07, saved.regs[2].1);
+    bk.write(0x40, saved.regs[0].1);
+    bk.write(0x70, saved.regs[3].1);
+}
+
 /// TERM-34 `txtest suite` (decision 139): what the suite changes on the keyed chip, as the key-up left it: the four
 /// registers of the `flat`/`data` set-up, REG_40 (the deviation field), REG_07 and REG_52 (the sub-tone word and
 /// the CTCSS threshold the sub-tone steps rewrite) and the key-up's sub-tone (the slot's tone word and its REG_51

@@ -573,6 +573,26 @@ fn rad950_finish_sync(slot: &mut Decoder, utc_slot: u32, dial_hz: u32, coop_capt
     }
 }
 
+#[inline(never)]
+fn ft8_finish_sync(slot: &mut Decoder) {
+    // SAFETY: called only from the single-threaded `dsp::task` executor.
+    static mut FT8_OUT: [ferrite_core::uft8::Decoded; ferrite_core::uft8::MAX_DECODED] =
+        [ferrite_core::uft8::Decoded::EMPTY; ferrite_core::uft8::MAX_DECODED];
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(FT8_OUT) };
+    let (n, rows) = slot.ft8_finish(out);
+    RAD950_DIAG[0].fetch_add(1, Relaxed);
+    RAD950_DIAG[1].store(rows as u32, Relaxed);
+    RAD950_DIAG[3].fetch_add(n as u32, Relaxed);
+    for d in &out[..n] {
+        if crate::chan::FT8_RX.try_send(*d).is_err() {
+            DROPPED.fetch_add(1, Relaxed);
+        }
+    }
+    if n != 0 {
+        crate::chan::TERM_WAKE.signal(());
+    }
+}
+
 #[embassy_executor::task]
 pub async fn task() {
     // The slot lives in this task's future, which is a static: one decoder's memory, whichever is running.
@@ -645,7 +665,7 @@ pub async fn task() {
                     slot.set(claim, DecoderKind::Off);
                     running = DecoderKind::Off;
                 }
-                if claim == Claim::None && (kind != running || kind == DecoderKind::Wwv) {
+                if claim == Claim::None && (kind != running || kind == DecoderKind::Wwv || kind == DecoderKind::ToneCal) {
                     running = kind;
                     slot.set(Claim::None, kind);
                 }
@@ -720,6 +740,46 @@ pub async fn task() {
             Either4::First(DspCmd::Rad950Subslot) => {
                 if running == DecoderKind::Rad950_60 {
                     slot.rad950_start_subslot();
+                }
+            }
+            Either4::First(DspCmd::Ft8Finish) => {
+                if running == DecoderKind::Ft8 {
+                    if capturing {
+                        audio::capture_stop();
+                    }
+                    ft8_finish_sync(&mut slot);
+                    if capturing {
+                        clock::for_audio().await;
+                        dec = decim(listen);
+                        audio::capture_start();
+                    }
+                }
+            }
+            Either4::First(DspCmd::Ft8Reset) => {
+                if running == DecoderKind::Ft8 {
+                    if capturing {
+                        audio::capture_stop();
+                    }
+                    slot.ft8_reset();
+                    if capturing {
+                        clock::for_audio().await;
+                        dec = decim(listen);
+                        audio::capture_start();
+                    }
+                }
+            }
+            Either4::First(DspCmd::ToneCalFinish) => {
+                if running == DecoderKind::ToneCal {
+                    if capturing {
+                        audio::capture_stop();
+                    }
+                    let res = slot.tone_cal_finish();
+                    crate::chan::TONE_CAL_DONE.signal(res);
+                    if capturing {
+                        clock::for_audio().await;
+                        dec = decim(listen);
+                        audio::capture_start();
+                    }
                 }
             }
             Either4::First(DspCmd::Beep { .. }) => {} // beeps are the BK4829's (SND-11)

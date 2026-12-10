@@ -25,6 +25,7 @@ pub mod cmdq;
 pub mod screenpwm;
 pub mod sha256;
 pub mod rad950;
+pub use uft8;
 pub mod wwv;
 pub mod ssb;
 pub mod stuck;

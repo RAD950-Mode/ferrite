@@ -52,9 +52,18 @@ pub static RAD950_COOP: Signal<M, ferrite_core::rad950::CoopRxReport> = Signal::
 /// RAD950 110-symbol tone burst staged by the UI task before sending `RadioCmd::Rad950Tx` (keeps `RadioCmd <= 8 B`).
 #[cfg(feature = "tx")]
 pub static RAD950_TX: Signal<M, [u8; ferrite_core::rad950::urad950::N_SYMBOLS]> = Signal::new();
-/// RAD950 transmit completion from the Radio task to the UI task (`0` = all 110 symbols sent, non-zero = error/refusal code).
+/// RAD950 transmit completion from the Radio task to the UI task (`0` = burst sent, non-zero = error/refusal code).
 #[cfg(feature = "tx")]
 pub static RAD950_TX_DONE: Signal<M, u8> = Signal::new();
+/// FT8 79-symbol tone sequence staged by the UI task before sending `RadioCmd::Ft8Tx`.
+#[cfg(feature = "tx")]
+pub static FT8_TX: Signal<M, [u8; ferrite_core::uft8::N_SYMBOLS]> = Signal::new();
+/// FT8 decoded frames from the DSP task (`DspCmd::Ft8Finish`) to the UI task.
+pub static FT8_RX: Channel<M, ferrite_core::uft8::Decoded, 8> = Channel::new();
+/// Latest BK4829 -> Si4732 leakage self-calibration tone result (`DspCmd::ToneCalFinish`) from DSP to UI.
+pub static TONE_CAL_DONE: Signal<M, Option<ferrite_core::uft8::CalResult>> = Signal::new();
+/// Radio task signals `true`/`false` when the 900 ms low-drive `RadioCmd::HfSelfCal` leakage pulse completes.
+pub static HF_CAL_DONE: Signal<M, bool> = Signal::new();
 
 /// The Radio task's snapshot of all three slots (one copy, 308 B: the UI keeps its own).
 pub static LIVE: Watch<M, LiveAll, 2> = Watch::new();

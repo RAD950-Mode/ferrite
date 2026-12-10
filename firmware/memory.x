@@ -140,6 +140,8 @@ SECTIONS
     *(.text.*7urad9504chat*);
     *(.text.*7urad9508distress*);
     *(.text.*7urad9503ext*);
+    /* FT8 77-bit message packing/unpacking (UI task only; DSP waterfall/LDPC stays fast). */
+    *(.text.*4uft83msg*);
     /* The tone hint (TSRCH-12, -13): the Radio task's step for it and the heard-tone decode, at most once a
      * receive tick, never from an interrupt. */
     *(.text.*8tonehint*);

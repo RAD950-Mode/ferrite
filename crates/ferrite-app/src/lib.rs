@@ -47,6 +47,7 @@ pub mod sat;
 pub mod rad950_chat;
 pub mod rad950_rdv;
 pub mod rad950;
+pub mod ft8;
 pub mod world_map;
 pub mod sstv;
 pub mod acars;

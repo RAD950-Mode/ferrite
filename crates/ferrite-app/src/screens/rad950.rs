@@ -75,32 +75,90 @@ fn step_rad950_band(app: &mut App, delta: i32) {
         app.show_toast(b"Chat active", b"End chat before QSY", false);
         return;
     }
+    let ft8 = app.rad950_ft8_mode();
     let switched = if let Some(h) = app.rad950_host_mut() {
-        let next = match dial_band_slot(h.profile.dial()) {
-            Some(cur) => (cur + delta).rem_euclid(BAND_DIAL_INDICES.len() as i32) as usize,
-            // From RX-only 40m/20m: +1 steps up to 17m (0), -1 wraps to 10m (3).
-            None => if delta > 0 { 0 } else { BAND_DIAL_INDICES.len() - 1 },
-        };
-        let new_idx = BAND_DIAL_INDICES[next];
-        if h.profile.dial_idx != new_idx {
-            h.profile.dial_idx = new_idx;
-            h.profile_dirty = true;
-            h.sync_engine_config();
-            Some(h.profile.dial())
+        if ft8 {
+            let n = crate::ft8::FT8_DIALS.len() as i32;
+            let next = (h.ft8.dial_idx as i32 + delta).rem_euclid(n) as u8;
+            if next != h.ft8.dial_idx {
+                h.ft8.dial_idx = next;
+                h.ft8.stop();
+                Some(h.ft8.dial())
+            } else {
+                None
+            }
         } else {
-            None
+            let next = match dial_band_slot(h.profile.dial()) {
+                Some(cur) => (cur + delta).rem_euclid(BAND_DIAL_INDICES.len() as i32) as usize,
+                // From RX-only 40m/20m: +1 steps up to 17m (0), -1 wraps to 10m (3).
+                None => if delta > 0 { 0 } else { BAND_DIAL_INDICES.len() - 1 },
+            };
+            let new_idx = BAND_DIAL_INDICES[next];
+            if h.profile.dial_idx != new_idx {
+                h.profile.dial_idx = new_idx;
+                h.profile_dirty = true;
+                h.sync_engine_config();
+                Some(h.profile.dial())
+            } else {
+                None
+            }
         }
     } else {
         None
     };
     if let Some(dial) = switched {
         app.rad950_retune();
+        if ft8 {
+            if let Some(h) = app.rad950_host_mut() {
+                if h.ft8.cal_corr.is_none_or(|(d, _)| d != dial) {
+                    let _ = h.start_self_cal();
+                }
+            }
+        }
         let mut sub = Buf::<20>::new();
         let _ = uwrite!(sub, "{} ", band_label(dial));
         push_khz3(&mut sub, dial);
         let _ = uwrite!(sub, " MHz");
-        app.show_toast(b"RAD950 band", sub.as_bytes(), false);
+        app.show_toast(if ft8 { b"FT8 band" } else { b"RAD950 band" }, sub.as_bytes(), false);
     }
+}
+
+fn cycle_hf_mode(app: &mut App) {
+    let mut need_retune = false;
+    let label: &'static [u8] = if let Some(h) = app.rad950_host_mut() {
+        h.engine.stop_session();
+        h.clear_tx60();
+        h.ft8.stop();
+        h.target_peer = None;
+        if !h.ft8_mode && !h.profile.mode60 {
+            h.profile.mode60 = true;
+            b"60s Weak-Sig"
+        } else if !h.ft8_mode && h.profile.mode60 {
+            h.profile.mode60 = false;
+            h.ft8_mode = true;
+            need_retune = true;
+            b"FT8 (15s GFSK)"
+        } else {
+            h.ft8_mode = false;
+            h.profile.mode60 = false;
+            need_retune = true;
+            b"10s RAD950"
+        }
+    } else {
+        return;
+    };
+    if need_retune {
+        app.rad950_retune();
+        if app.rad950_ft8_mode() {
+            if let Some(h) = app.rad950_host_mut() {
+                let d = h.active_dial();
+                if h.ft8.cal_corr.is_none_or(|(cd, _)| cd != d) {
+                    let _ = h.start_self_cal();
+                }
+            }
+        }
+    }
+    app.show_toast(b"Digital Mode", label, false);
 }
 
 /// RAD950 screen state (`8` bytes, fits inside `Screen` without growing it).
@@ -621,8 +679,15 @@ impl View for Rad950Scr {
 impl Rad950Scr {
     #[inline(never)]
     fn key_operate(mut self, app: &mut App, k: Key) {
+        let ft8 = app.rad950_ft8_mode();
         let mut rows = [empty_row(); MAX_PEERS];
-        let n = app.rad950_host().map_or(0, |h| h.engine.activity_rows(&mut rows));
+        let n = app.rad950_host().map_or(0, |h| {
+            if ft8 {
+                h.ft8.row_count as usize
+            } else {
+                h.engine.activity_rows(&mut rows)
+            }
+        });
         match k {
             Key::Exit => {
                 app.back();
@@ -663,6 +728,35 @@ impl Rad950Scr {
                 }
                 if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
                     app.show_toast(b"Coop Capture", b"RX only mode", false);
+                    return;
+                }
+                if ft8 {
+                    if (self.sel as usize) < n {
+                        let mut rx_only_band = false;
+                        let mut need_utc = false;
+                        let mut ok_ans = false;
+                        if let Some(h) = app.rad950_host_mut() {
+                            if !crate::rad950::is_tx_allowed_dial(h.active_dial()) {
+                                rx_only_band = true;
+                            } else {
+                                h.saved_ack = false;
+                                ok_ans = h.ft8.answer_row(self.sel as usize);
+                                need_utc = !h.utc_ready();
+                            }
+                        }
+                        if rx_only_band {
+                            app.show_toast(b"RX Only Band", b"20m/40m RX-only on RT-950", false);
+                            return;
+                        }
+                        if ok_ans {
+                            if need_utc {
+                                app.show_toast(b"Need UTC to TX", b"GPS, WWV, or Console", false);
+                            }
+                            app.screen = Screen::Rad950(Rad950Scr::ACTIVE);
+                            return;
+                        }
+                    }
+                    app.show_toast(b"No FT8 stations", b"Listening on 15s slots", false);
                     return;
                 }
                 if let Some(row) = rows.get(self.sel as usize).filter(|_| (self.sel as usize) < n) {
@@ -713,6 +807,11 @@ impl Rad950Scr {
                 if let Some(h) = app.rad950_host_mut() {
                     if !crate::rad950::is_tx_allowed_dial(h.active_dial()) {
                         rx_only_band = true;
+                    } else if h.ft8_mode {
+                        let cur = h.utc_sec / 15;
+                        h.saved_ack = false;
+                        h.ft8.start_cq(cur);
+                        need_utc = !h.utc_ready();
                     } else {
                         // Transmit on the very next UTC slot (or minute in RAD950-60) boundary.
                         let cur = h.current_slot();
@@ -743,6 +842,7 @@ impl Rad950Scr {
                     }
                     h.engine.stop_session();
                     h.clear_tx60();
+                    h.ft8.stop();
                     h.pending_tx = None;
                     h.tx_frame_kind = 0;
                     h.target_peer = None;
@@ -785,13 +885,17 @@ impl Rad950Scr {
                 }
             }
             Key::Digit(7) => {
-                if let Some(h) = app.rad950_host_mut() {
-                    h.profile.mode60 = !h.profile.mode60;
-                    h.engine.stop_session();
-                    h.target_peer = None;
-                    let m60 = h.profile.mode60;
-                    app.show_toast(b"RAD950 Cycle", if m60 { b"60s Weak-Sig" } else { b"10s Standard" }, false);
-                }
+                cycle_hf_mode(app);
+                self.sel = 0;
+                self.top = 0;
+            }
+            Key::Digit(8) => {
+                let ok = app.rad950_host_mut().is_some_and(|h| h.start_self_cal());
+                app.show_toast(
+                    b"HF Self-Cal",
+                    if ok { b"Measuring RX/TX offset..." } else { b"TX-allowed band only" },
+                    false,
+                );
             }
             Key::Star => {
                 app.screen = Screen::Rad950(Rad950Scr::SETUP);
@@ -809,6 +913,13 @@ impl Rad950Scr {
     fn key_active(self, app: &mut App, k: Key) {
         match k {
             Key::Exit => app.screen = Screen::Rad950(Rad950Scr::OPERATE),
+            Key::Left | Key::Right if app.rad950_ft8_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    let cur = h.ft8.tx_audio_hz as i32;
+                    let delta = if k == Key::Right { 50 } else { -50 };
+                    h.ft8.tx_audio_hz = (cur + delta).clamp(400, 1_900) as u16;
+                }
+            }
             Key::Hash => {
                 app.screen = Screen::Rad950(Rad950Scr { page: PAGE_OPERATE_MENU, sel: 0, top: 0, field: 0, sub: 0 });
             }
@@ -836,6 +947,7 @@ impl Rad950Scr {
                 if let Some(h) = app.rad950_host_mut() {
                     h.engine.stop_session();
                     h.clear_tx60();
+                    h.ft8.stop();
                     h.pending_tx = None;
                     h.tx_frame_kind = 0;
                     h.target_peer = None;
@@ -1130,6 +1242,8 @@ impl Rad950Scr {
                         lcd.text4(W - 64, y0 + 35, badge, &UI_12, BLUE, BG);
                     } else if auto_answer != AutoAnswer::Off {
                         lcd.text4(W - 68, y0 + 35, auto_answer.badge(), &UI_12, CYAN, BG);
+                    } else if app.rad950_ft8_mode() {
+                        lcd.text4(W - 56, y0 + 35, b"FT8 15s", &UI_12B, CYAN, BG);
                     } else if app.rad950_mode60() {
                         lcd.text4(W - 56, y0 + 35, b"60s WS", &UI_12, CYAN, BG);
                     }
@@ -1141,21 +1255,73 @@ impl Rad950Scr {
         // 1. Desktop-style vertical panafall (spectrum + downward-scrolling waterfall) right below header.
         self.draw_panafall(app, lcd);
 
+        let ft8_mode = app.rad950_ft8_mode();
+        let ft8_n = if ft8_mode {
+            app.rad950_host().map_or(0, |h| h.ft8.row_count as usize)
+        } else {
+            n_rows
+        };
         // 2. Band Activity pane header (`y = 144..158`) + 3 heard peer rows (`y = 158..227`).
-        let ba_h = Mix::new().n(n_rows as u32).n(dial).get();
+        let ba_h = Mix::new().n(ft8_n as u32).n(dial).n(ft8_mode as u32).get();
         if app.dirty(R_HELP, ba_h) {
             let y = 144i32;
             lcd.fill(0, y, W, 14, 0x18E5);
             redraw_box!(false, lcd, (0, y, W, 14, 0x18E5), {
-                lcd.text4(6, y + 11, b"BAND ACTIVITY", &UI_12, CYAN, 0x18E5);
+                lcd.text4(6, y + 11, if ft8_mode { b"FT8 ACTIVITY" } else { b"BAND ACTIVITY" }, &UI_12, CYAN, 0x18E5);
                 let mut rb = Buf::<10>::new();
-                let _ = uwrite!(rb, "RX:{}", n_rows);
+                let _ = uwrite!(rb, "RX:{}", ft8_n);
                 lcd.text4(W - 42, y + 11, rb.as_bytes(), &UI_12, DIM, 0x18E5);
             });
         }
 
         let list_y = 158i32;
         let row_h = 23i32;
+        if ft8_mode {
+            for i in 0..OPERATE_ROWS {
+                let idx = self.top as usize + i;
+                let selected = idx == self.sel as usize && idx < ft8_n;
+                let frow = (idx < ft8_n)
+                    .then(|| app.rad950_host().map(|h| h.ft8.rows[idx]))
+                    .flatten();
+                let mut rh = Mix::new().n(selected as u32).n(idx as u32).n(dial).n(ssb_ok as u32).n(1);
+                if let Some(r) = frow {
+                    rh = rh.b(r.text_bytes()).n(r.snr_db as u32).n(r.slot);
+                }
+                if app.dirty(R_ROW + i, rh.get()) {
+                    let y = list_y + i as i32 * row_h;
+                    let bg = if selected { BLUE } else { BG };
+                    let fg = if selected { BLUE_FG } else { TEXT };
+                    let dim = if selected { BLUE_FG } else { DIM };
+                    lcd.fill(0, y, W, row_h, bg);
+                    redraw_box!(false, lcd, (0, y, W, row_h, bg), {
+                        if let Some(r) = frow {
+                            let col = if selected {
+                                BLUE_FG
+                            } else if r.to_me {
+                                AMBER
+                            } else if r.is_cq {
+                                GREEN
+                            } else {
+                                fg
+                            };
+                            let txt = r.text_bytes();
+                            lcd.text4(6, y + 17, &txt[..txt.len().min(22)], &UI_12, col, bg);
+                            let mut right = Buf::<10>::new();
+                            let _ = uwrite!(right, "{}dB", r.snr_db);
+                            lcd.text4(W - 40, y + 17, right.as_bytes(), &UI_12, dim, bg);
+                        } else if i == 0 && ft8_n == 0 {
+                            if !ssb_ok {
+                                lcd.text4(8, y + 16, b"NO SSB PATCH! RX deaf", &UI_12B, RED, BG);
+                            } else {
+                                let mut empty = Buf::<28>::new();
+                                let _ = uwrite!(empty, "Listening FT8 {} USB...", band_label(dial));
+                                lcd.text4(8, y + 16, empty.as_bytes(), &UI_12, DIM, BG);
+                            }
+                        }
+                    });
+                }
+            }
+        } else {
         for i in 0..OPERATE_ROWS {
             let idx = self.top as usize + i;
             let selected = idx == self.sel as usize && idx < n_rows;
@@ -1253,6 +1419,7 @@ impl Rad950Scr {
                     }
                 });
             }
+        }
         }
 
         // 3. My Activity pane (`y = 228..282`): operating status + last logged QSO.
@@ -1467,6 +1634,77 @@ impl Rad950Scr {
     }
 
     fn draw_active(self, app: &mut App, lcd: &mut impl Panel, live: &LiveAll) {
+        if app.rad950_ft8_mode() {
+            let Some(h) = app.rad950_host() else { return };
+            let stage = h.ft8.stage;
+            let tx_hz = h.ft8.tx_audio_hz;
+            let parity = h.ft8.tx_parity;
+            let tx_active = matches!(live.mode, ModeLive::Rad950 { tx_active: true, .. }) || h.tx_in_flight;
+            let saved = h.saved_ack;
+            let utc_ok = h.utc_ready();
+            let peer_b = h.ft8.peer;
+            let peer_n = h.ft8.peer_len as usize;
+            let last_tx = h.ft8.last_tx_text;
+            let last_tx_n = h.ft8.last_tx_len as usize;
+            let fh = Mix::new()
+                .n(stage as u32)
+                .n(tx_hz as u32)
+                .n(parity as u32)
+                .n(tx_active as u32)
+                .n(saved as u32)
+                .n(utc_ok as u32)
+                .b(&peer_b[..peer_n])
+                .b(&last_tx[..last_tx_n])
+                .get();
+            if app.dirty(R_TOP, fh) {
+                let y0 = TOP_Y;
+                lcd.fill(0, y0, W, 174, BG);
+                redraw_box!(false, lcd, (0, y0, W, 174, BG), {
+                    let mut hdr = Buf::<28>::new();
+                    if peer_n > 0 {
+                        let ps = core::str::from_utf8(&peer_b[..peer_n]).unwrap_or("?");
+                        let _ = uwrite!(hdr, "FT8: {}", ps);
+                    } else if stage == crate::ft8::Ft8Stage::Cq {
+                        let _ = uwrite!(hdr, "FT8: Calling CQ");
+                    } else {
+                        let _ = uwrite!(hdr, "FT8 Listening");
+                    }
+                    lcd.text4(10, y0 + 24, hdr.as_bytes(), &UI_15B, CYAN, BG);
+                    if tx_active {
+                        draw_tx_flag(lcd, W - 36, y0 + 10);
+                    }
+                    let st_txt: &[u8] = if !utc_ok && stage != crate::ft8::Ft8Stage::Idle {
+                        b"TX paused: Need UTC"
+                    } else if tx_active {
+                        b"Transmitting FT8..."
+                    } else {
+                        match stage {
+                            crate::ft8::Ft8Stage::Idle => if saved { b"FT8 QSO logged!" } else { b"Monitoring 15s slots" },
+                            crate::ft8::Ft8Stage::Cq => b"Tx6: CQ (auto-answer)",
+                            crate::ft8::Ft8Stage::Call => b"Tx1: Calling station",
+                            crate::ft8::Ft8Stage::Report => b"Tx2: Sending report",
+                            crate::ft8::Ft8Stage::RReport => b"Tx3: Sending R+report",
+                            crate::ft8::Ft8Stage::Rr73 => b"Tx4: Sending RR73",
+                            crate::ft8::Ft8Stage::Send73 => b"Tx5: Sending 73",
+                        }
+                    };
+                    let col = if tx_active { RED } else if saved { GREEN } else { BLUE };
+                    lcd.text4(10, y0 + 52, st_txt, &UI_14, col, BG);
+                    if last_tx_n > 0 {
+                        lcd.text4(10, y0 + 80, &last_tx[..last_tx_n.min(26)], &UI_12, TEXT, BG);
+                    }
+                    let mut info = Buf::<28>::new();
+                    let _ = uwrite!(
+                        info,
+                        "TX {}Hz  {} (<> adj)",
+                        tx_hz,
+                        if parity == 0 { "EVEN" } else { "ODD" }
+                    );
+                    lcd.text4(10, y0 + 108, info.as_bytes(), &UI_12, DIM, BG);
+                });
+            }
+            return;
+        }
         let mut tx_active = matches!(live.mode, ModeLive::Rad950 { tx_active: true, .. });
         let ssb_ok = app.radio.ssb_patch;
         let mut rows = [empty_row(); MAX_PEERS];
@@ -3159,7 +3397,7 @@ impl Rad950Scr {
     fn key_operate_menu(mut self, app: &mut App, k: Key) {
         const MENU_VISIBLE: usize = 8;
         let chat_open = app.rad950_host().is_some_and(|h| h.chat.is_open());
-        let total: u8 = if chat_open { 12 } else { 11 };
+        let total: u8 = if chat_open { 13 } else { 12 };
         let base: u8 = if chat_open { 1 } else { 0 };
         match k {
             Key::Exit => {
@@ -3190,8 +3428,8 @@ impl Rad950Scr {
                     }
                 } else {
                     let logical = self.sel - base;
-                    // Left/Right only toggles inline settings (Auto-Answer, 60s Mode, Monitor audio).
-                    if k != Key::Menu && !matches!(logical, 6 | 7 | 9) {
+                    // Left/Right only toggles inline settings (Auto-Answer, Mode, Monitor audio).
+                    if k != Key::Menu && !matches!(logical, 6 | 7 | 10) {
                         app.screen = Screen::Rad950(self);
                         return;
                     }
@@ -3218,28 +3456,31 @@ impl Rad950Scr {
                             app.screen = Screen::Rad950(self);
                         }
                         7 => {
-                            if let Some(h) = app.rad950_host_mut() {
-                                h.profile.mode60 = !h.profile.mode60;
-                                h.engine.stop_session();
-                                h.target_peer = None;
-                                let m60 = h.profile.mode60;
-                                app.show_toast(b"RAD950 Cycle", if m60 { b"60s Weak-Sig" } else { b"10s Standard" }, false);
-                            }
+                            cycle_hf_mode(app);
                             app.screen = Screen::Rad950(self);
                         }
                         8 => {
+                            let ok = app.rad950_host_mut().is_some_and(|h| h.start_self_cal());
+                            app.show_toast(
+                                b"HF Self-Cal",
+                                if ok { b"Measuring RX/TX offset..." } else { b"TX-allowed band only" },
+                                false,
+                            );
+                            app.screen = Screen::Rad950(Rad950Scr::OPERATE);
+                        }
+                        9 => {
                             if let Some(h) = app.rad950_host_mut() {
                                 h.wwv_preset = 0;
                                 h.wwv_gen = h.wwv_gen.wrapping_add(1);
                                 h.wwv_active = true;
                                 h.wwv_status = None;
                                 let dial = h.active_dial();
-                                let corr = h.profile.effective_rx_corr_hz(dial);
+                                let corr = h.active_rx_corr_hz();
                                 app.out.push(RadioCmd::Rad950Rx { dial, rx_corr_hz: corr, on: true });
                             }
                             app.screen = Screen::Rad950(Rad950Scr { page: PAGE_WWV_SYNC, sel: 0, top: 0, field: 0, sub: 0 });
                         }
-                        9 => {
+                        10 => {
                             let on = app.rad950_toggle_monitor();
                             app.show_toast(b"RAD950 Monitor", if on { b"Speaker ON" } else { b"Speaker OFF" }, false);
                             app.screen = Screen::Rad950(self);
@@ -3258,14 +3499,25 @@ impl Rad950Scr {
 
     fn draw_operate_menu(self, app: &mut App, lcd: &mut impl Panel) {
         const MENU_VISIBLE: usize = 8;
-        let (chat_open, mon_on, auto_ans, mode60) = app.rad950_host().map_or(
-            (false, false, AutoAnswer::Off, false),
-            |h| (h.chat.is_open(), h.spk_monitor, h.auto_answer, h.profile.mode60),
+        let (chat_open, mon_on, auto_ans, mode60, ft8_on, cal_done) = app.rad950_host().map_or(
+            (false, false, AutoAnswer::Off, false, false, false),
+            |h| {
+                let d = h.active_dial();
+                (
+                    h.chat.is_open(),
+                    h.spk_monitor,
+                    h.auto_answer,
+                    h.profile.mode60,
+                    h.ft8_mode,
+                    h.ft8.cal_corr.is_some_and(|(cd, _)| cd == d),
+                )
+            },
         );
         let mon_tag: &[u8] = if mon_on { b"ON" } else { b"OFF" };
         let ans_tag: &[u8] = if auto_ans == AutoAnswer::Off { b"Off" } else { auto_ans.badge() };
-        let cyc_tag: &[u8] = if mode60 { b"60s" } else { b"10s" };
-        let base_items: [(&[u8], &[u8]); 11] = [
+        let cyc_tag: &[u8] = if ft8_on { b"FT8" } else if mode60 { b"60s" } else { b"10s" };
+        let cal_tag: &[u8] = if cal_done { b"OK" } else { b"8" };
+        let base_items: [(&[u8], &[u8]); 12] = [
             (b"Rendezvous", b"5"),
             (b"Active QSO", b""),
             (b"Setup", b"*"),
@@ -3274,11 +3526,12 @@ impl Rad950Scr {
             (b"Worked grids", b"4"),
             (b"Auto-Answer", ans_tag),
             (b"Cycle mode", cyc_tag),
+            (b"Self-Calibrate", cal_tag),
             (b"Sync WWV/CHU", b"RF"),
             (b"Monitor audio", mon_tag),
             (b"Send distress...", b"3x PTT"),
         ];
-        let total = if chat_open { 12usize } else { 11usize };
+        let total = if chat_open { 13usize } else { 12usize };
         let y0 = TOP_Y + 4;
         let row_h = 28;
         for slot in 0..MENU_VISIBLE {
@@ -3291,8 +3544,11 @@ impl Rad950Scr {
             } else {
                 let li = if chat_open { idx - 1 } else { idx };
                 let (l, t) = base_items[li];
-                let on = (li == 6 && auto_ans != AutoAnswer::Off) || (li == 7 && mode60) || (li == 9 && mon_on);
-                (l, t, false, li == 10, on)
+                let on = (li == 6 && auto_ans != AutoAnswer::Off)
+                    || (li == 7 && (mode60 || ft8_on))
+                    || (li == 8 && cal_done)
+                    || (li == 10 && mon_on);
+                (l, t, false, li == 11, on)
             };
             let selected = idx == self.sel as usize;
             let rh = Mix::new()

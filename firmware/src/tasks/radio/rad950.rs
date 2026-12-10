@@ -364,6 +364,250 @@ impl Radio {
         log(if completed { b"rad950 tx done" } else { b"rad950 tx aborted" }, 0);
     }
 
+    /// Transmit the staged `chan::FT8_TX` 79-symbol 8-GFSK burst via BK4829 DC-held Tone 1 + `REG_40` deviation.
+    pub(super) async fn ft8_tx(&mut self, freq: Freq10, power: u8, m0: u8) {
+        let Some(tones) = crate::chan::FT8_TX.try_take() else {
+            crate::chan::RAD950_TX_DONE.signal(1);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        };
+        let Some(run) = self.rad950 else {
+            crate::chan::RAD950_TX_DONE.signal(2);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        };
+        let now = now_ms() as u32;
+        if let Some(c) = crate::chan::TX_CAL.try_take() {
+            (self.tx.cal, self.tx.gauge) = c;
+        }
+        let Some((plan_f, region, extend, _)) = self.tx.plan.take() else {
+            self.refuse(RAD950_SLOT, Refusal::Locked);
+            crate::chan::RAD950_TX_DONE.signal(3);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        };
+        let f = if plan_f != 0 { plan_f } else { freq };
+        if !self.ptt_seen_released() {
+            self.refuse(RAD950_SLOT, Refusal::PttAtBoot);
+            crate::chan::RAD950_TX_DONE.signal(4);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        }
+        let power = power.min(2);
+        let n = Sel::tx(f).chip();
+        if !self.has(n) {
+            self.refuse(RAD950_SLOT, Refusal::Locked);
+            crate::chan::RAD950_TX_DONE.signal(5);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        }
+        let Some(pa) = self.tx.cal.and_then(|c| c.dac(f, power)) else {
+            self.refuse(RAD950_SLOT, Refusal::NotCalibrated);
+            crate::chan::RAD950_TX_DONE.signal(6);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        };
+        // Nominal FT8 symbol 0 starts at +500 ms: sleep 450 ms + ~45 ms RF path/relay setup = +495 ms!
+        Timer::after_millis(450).await;
+        let _ = self.si.mute(true, &mut BusyDelay);
+        let mut st = Steps::default();
+        if self.path.rx(Rx::Bk(Sel::HfRx), Cause::HfReceiver, now_ms() as u32, &mut st).is_err() {
+            let _ = self.si.mute(false, &mut BusyDelay);
+            speaker(run.spk_monitor && run.rx_ready && !self.muted);
+            self.refuse(RAD950_SLOT, Refusal::Locked);
+            crate::chan::RAD950_TX_DONE.signal(7);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        }
+        self.run(&st).await;
+
+        let req = Req {
+            tx: f,
+            rx: run.dial,
+            kind: TxKind::Data,
+            person: false,
+            confirmed: false,
+            am: false,
+            rx_only: false,
+            busy: false,
+            hf_si: false,
+            si_on: false,
+            region,
+            extend,
+            cal_ok: self.tx.cal.is_some(),
+            cal_window: self.tx.cal.is_some_and(|c| c.in_window(f)),
+            batt_ok: self.battery_ok(),
+            power,
+        };
+        if let Err(why) = self.tx.seq.check(&req, &self.path, now_ms() as u32) {
+            self.rad950_restore_rx().await;
+            self.refuse(RAD950_SLOT, why);
+            crate::chan::RAD950_TX_DONE.signal(100 + why as u8);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        }
+
+        crate::chan::RF_STATE.fetch_or(crate::chan::RF_BUSY_KEYED, core::sync::atomic::Ordering::Relaxed);
+        crate::chan::RAD950_KEYED.store(true, core::sync::atomic::Ordering::Relaxed);
+        crate::tasks::gps::pb10_low_now();
+        speaker(false);
+        self.ldo_on(n);
+        self.tuned[n as usize] = Some((RAD950_SLOT, f));
+        self.chip(n).dtmf_rx(false);
+        let setup = self.tx_chip_setup(f, false, 0, true);
+        radio_chip::tx_setup(&mut self.chip(n), &setup);
+        self.tx.pa = pa;
+        self.tx.fault = false;
+        (self.tx.data, self.tx.slot, self.tx.dialled) = (Some(power), RAD950_SLOT, false);
+        self.live.tx = TxLive {
+            keyed: false,
+            slot: RAD950_SLOT,
+            mic: 0,
+            refused: None,
+            ..self.live.tx
+        };
+        let mut st = Steps::default();
+        if let Err(why) = self.tx.seq.key(&req, &mut self.path, now_ms() as u32, &mut st) {
+            crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
+            self.unkeyed();
+            self.rad950_restore_rx().await;
+            self.refuse(RAD950_SLOT, why);
+            crate::chan::RAD950_TX_DONE.signal(200 + why as u8);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        }
+        self.run(&st).await;
+        if self.tx.fault {
+            let mut st = Steps::default();
+            self.tx.seq.safe(&mut self.path, now_ms() as u32, &mut st);
+            self.run(&st).await;
+            crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
+            self.unkeyed();
+            self.rad950_restore_rx().await;
+            self.refuse(RAD950_SLOT, Refusal::Locked);
+            crate::chan::RAD950_TX_DONE.signal(8);
+            crate::chan::TERM_WAKE.signal(());
+            return;
+        }
+        self.tx.chip = Some(n);
+        self.live.tx.keyed = true;
+        if let Some(r) = self.rad950.as_mut() {
+            r.tx_active = true;
+            r.path_held_bk = false;
+        }
+        let narrow = self.tx.narrow;
+        let init_m = (m0 as u32 + ((tones[0] as u32 * 4430) >> 8)).min(255) as u8;
+        let saved = radio_chip::ft8_bk_prime(&mut self.chip(n), init_m, narrow);
+        self.ft8_live_start(n, tones, m0, saved);
+        self.rad950_poll();
+    }
+
+    /// Automatic BK4829 -> Si4732 leakage self-calibration: keys chip 1 at low PA drive (`0x40`)
+    /// with a pure unmodulated carrier at `dial + 1,500 Hz` for 950 ms while leaving Si4732 unmuted
+    /// (speaker stays muted) so DSP `ToneCal` measures the exact RX/TX crystal offset to < 0.5 Hz.
+    pub(super) async fn hf_self_cal(&mut self, freq: Freq10) {
+        let Some(run) = self.rad950 else {
+            crate::chan::HF_CAL_DONE.signal(false);
+            return;
+        };
+        if run.tx_active || !run.rx_ready {
+            crate::chan::HF_CAL_DONE.signal(false);
+            return;
+        }
+        let now = now_ms() as u32;
+        if let Some(c) = crate::chan::TX_CAL.try_take() {
+            (self.tx.cal, self.tx.gauge) = c;
+        }
+        let Some((plan_f, region, extend, _)) = self.tx.plan.take() else {
+            crate::chan::HF_CAL_DONE.signal(false);
+            return;
+        };
+        let f = if plan_f != 0 { plan_f } else { freq };
+        let n = Sel::tx(f).chip();
+        if !self.has(n) || !self.ptt_seen_released() {
+            crate::chan::HF_CAL_DONE.signal(false);
+            return;
+        }
+        // Keep speaker PA muted, but leave Si4732 audio UNMUTED so ADC hears board leakage!
+        speaker(false);
+        let mut st = Steps::default();
+        if self.path.rx(Rx::Bk(Sel::HfRx), Cause::HfReceiver, now, &mut st).is_err() {
+            speaker(run.spk_monitor && run.rx_ready && !self.muted);
+            crate::chan::HF_CAL_DONE.signal(false);
+            return;
+        }
+        self.run(&st).await;
+
+        let req = Req {
+            tx: f,
+            rx: run.dial,
+            kind: TxKind::Data,
+            person: false,
+            confirmed: false,
+            am: false,
+            rx_only: false,
+            busy: false,
+            hf_si: false,
+            si_on: false,
+            region,
+            extend,
+            cal_ok: self.tx.cal.is_some(),
+            cal_window: self.tx.cal.is_some_and(|c| c.in_window(f)),
+            batt_ok: self.battery_ok(),
+            power: 0,
+        };
+        if self.tx.seq.check(&req, &self.path, now_ms() as u32).is_err() {
+            self.rad950_restore_rx().await;
+            crate::chan::HF_CAL_DONE.signal(false);
+            return;
+        }
+
+        crate::chan::RF_STATE.fetch_or(crate::chan::RF_BUSY_KEYED, core::sync::atomic::Ordering::Relaxed);
+        crate::chan::RAD950_KEYED.store(true, core::sync::atomic::Ordering::Relaxed);
+        crate::tasks::gps::pb10_low_now();
+        self.ldo_on(n);
+        self.tuned[n as usize] = Some((RAD950_SLOT, f));
+        self.chip(n).dtmf_rx(false);
+        let setup = self.tx_chip_setup(f, false, 0, true);
+        radio_chip::tx_setup(&mut self.chip(n), &setup);
+        // Low PA drive (0x40) — matches the real PA VCO pull while keeping radiated power tiny
+        self.tx.pa = 0x40;
+        self.tx.fault = false;
+        (self.tx.data, self.tx.slot, self.tx.dialled) = (Some(0), RAD950_SLOT, false);
+        let mut st = Steps::default();
+        if self.tx.seq.key(&req, &mut self.path, now_ms() as u32, &mut st).is_err() {
+            crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
+            self.unkeyed();
+            self.rad950_restore_rx().await;
+            crate::chan::HF_CAL_DONE.signal(false);
+            return;
+        }
+        self.run(&st).await;
+        if !self.tx.fault {
+            self.tx.chip = Some(n);
+            self.live.tx.keyed = true;
+            let narrow = self.tx.narrow;
+            self.chip(n).tx_on(bk4829::tx::Source::Tones, !narrow);
+            self.chip(n).write(0x70, 0);
+            self.chip(n).write(0x51, 0);
+            // Hold pure unmodulated low-drive carrier for 950 ms while DSP ToneCal averages ~9 clean FFT blocks
+            Timer::after_millis(950).await;
+        }
+        // Unkey cleanly and restore Rx::Si
+        let mut cfg = self.tx_cfg();
+        (cfg.end_tone, cfg.tail, cfg.cw_id) = (false, false, false);
+        let mut st = Steps::default();
+        self.tx.seq.release(&cfg, &mut self.path, now_ms() as u32, &mut st);
+        self.run(&st).await;
+        self.tx.data = None;
+        crate::chan::RAD950_KEYED.store(false, core::sync::atomic::Ordering::Relaxed);
+        self.unkeyed();
+        self.rad950_restore_rx().await;
+        self.rad950_poll();
+        crate::chan::HF_CAL_DONE.signal(true);
+        log(b"hf self-cal pulse done", 0);
+    }
+
     async fn rad950_restore_rx(&mut self) {
         if self.rad950.is_none() {
             return;

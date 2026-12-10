@@ -1922,13 +1922,19 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
 
     let open = app.rad950_open();
     let mode60 = app.rad950_mode60();
+    let ft8_on = app.rad950_ft8_mode();
+    let cal_on = app.rad950_tone_cal_active();
     let (wwv_on, wwv_preset, wwv_gen) = app
         .rad950_host()
         .map_or((false, 0u8, 0u8), |h| (h.wwv_active, h.wwv_preset, h.wwv_gen));
     let dec_tag: u8 = if !open {
         0
+    } else if cal_on {
+        4
     } else if wwv_on {
         10u8.wrapping_add(wwv_preset & 7).wrapping_add((wwv_gen & 15) << 3)
+    } else if ft8_on {
+        3
     } else if mode60 {
         2
     } else {
@@ -1945,8 +1951,12 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
             }
         }
         let cmd = if open {
-            DspCmd::Decoder(if wwv_on {
+            DspCmd::Decoder(if cal_on {
+                DecoderKind::ToneCal
+            } else if wwv_on {
                 DecoderKind::Wwv
+            } else if ft8_on {
+                DecoderKind::Ft8
             } else if mode60 {
                 DecoderKind::Rad950_60
             } else {
@@ -1964,6 +1974,49 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
     }
     if !open {
         return;
+    }
+
+    // Automatic BK4829 -> Si4732 leakage self-calibration handoff (`ArmDsp` -> `HfSelfCal` -> `ToneCalFinish` -> retune).
+    if let Some(cal_ok) = crate::chan::HF_CAL_DONE.try_take() {
+        if cal_ok {
+            if let Some(h) = app.rad950_host_mut() {
+                h.ft8.cal_phase = ferrite_app::ft8::SelfCalPhase::Measuring;
+            }
+            let _ = crate::chan::DSP.try_send(DspCmd::ToneCalFinish);
+        } else if let Some(h) = app.rad950_host_mut() {
+            h.on_self_cal_result(None);
+        }
+    }
+    if let Some(cal_res) = crate::chan::TONE_CAL_DONE.try_take() {
+        let mut cal_retune: Option<(ferrite_core::freq::Freq10, i16)> = None;
+        if let Some(h) = app.rad950_host_mut() {
+            if h.on_self_cal_result(cal_res) {
+                cal_retune = Some((h.active_dial(), h.active_rx_corr_hz()));
+            }
+        }
+        if let Some((dial, rx_corr_hz)) = cal_retune {
+            let _ = crate::chan::RADIO.try_send(ferrite_core::msg::RadioCmd::Rad950Rx {
+                dial,
+                rx_corr_hz,
+                on: true,
+            });
+        }
+    }
+    #[cfg(feature = "tx")]
+    if cal_on && LAST_DEC_TAG.load(Relaxed) == 4 {
+        if let Some(cal_freq) = app.rad950_take_self_cal_tx() {
+            let region = app.settings().region;
+            let extend = app.settings().extend_tx;
+            let _ = crate::chan::RADIO.try_send(RadioCmd::TxPlan { tx: cal_freq, region, extend, confirmed: false });
+            let _ = crate::chan::RADIO.try_send(RadioCmd::HfSelfCal { freq: cal_freq });
+        }
+    }
+
+    // Drain decoded FT8 messages from the DSP task.
+    while let Ok(d) = crate::chan::FT8_RX.try_receive() {
+        if let Some(h) = app.rad950_host_mut() {
+            h.on_ft8_rx(d);
+        }
     }
 
     // Drain WWV/CHU time-sync status from the DSP task when active.
@@ -2212,6 +2265,12 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
     if let Some((utc_slot, dial_hz, coop_capture)) = app.rad950_take_finish() {
         let _ = crate::chan::DSP.try_send(DspCmd::Rad950Finish { utc_slot, dial_hz, coop_capture });
     }
+    if app.rad950_take_ft8_reset() {
+        let _ = crate::chan::DSP.try_send(DspCmd::Ft8Reset);
+    }
+    if app.rad950_take_ft8_finish() {
+        let _ = crate::chan::DSP.try_send(DspCmd::Ft8Finish);
+    }
 
     #[cfg(feature = "tx")]
     if let Some((rf_freq, power, hold_path, tones)) = app.rad950_take_tx_tones() {
@@ -2220,6 +2279,14 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         crate::chan::RAD950_TX.signal(tones);
         let _ = crate::chan::RADIO.try_send(RadioCmd::TxPlan { tx: rf_freq, region, extend, confirmed: false });
         let _ = crate::chan::RADIO.try_send(RadioCmd::Rad950Tx { freq: rf_freq, power, hold_path });
+    }
+    #[cfg(feature = "tx")]
+    if let Some((pll_freq, power, m0, tones)) = app.rad950_take_ft8_tx() {
+        let region = app.settings().region;
+        let extend = app.settings().extend_tx;
+        crate::chan::FT8_TX.signal(tones);
+        let _ = crate::chan::RADIO.try_send(RadioCmd::TxPlan { tx: pll_freq, region, extend, confirmed: false });
+        let _ = crate::chan::RADIO.try_send(RadioCmd::Ft8Tx { freq: pll_freq, power, m0 });
     }
 }
 

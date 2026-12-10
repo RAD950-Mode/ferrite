@@ -1721,6 +1721,7 @@ mod tests {
                     window: 0,
                     owed_reply: None,
                     logged: false,
+                    suffix: 0,
                 }; ferrite_core::rad950::MAX_PEERS];
                 h.engine.activity_rows(&mut rows) > 0
             }) {

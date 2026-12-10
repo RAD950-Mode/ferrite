@@ -182,8 +182,12 @@ impl Radio {
             RadioCmd::Rad950Rx { dial, rx_corr_hz, on } => self.rad950_rx(dial, rx_corr_hz, on).await,
             #[cfg(feature = "tx")]
             RadioCmd::Rad950Tx { freq, power, hold_path } => self.rad950_tx(freq, power, hold_path).await,
+            #[cfg(feature = "tx")]
+            RadioCmd::Ft8Tx { freq, power, m0 } => self.ft8_tx(freq, power, m0).await,
+            #[cfg(feature = "tx")]
+            RadioCmd::HfSelfCal { freq } => self.hf_self_cal(freq).await,
             #[cfg(not(feature = "tx"))]
-            RadioCmd::Rad950Tx { .. } => {}
+            RadioCmd::Rad950Tx { .. } | RadioCmd::Ft8Tx { .. } | RadioCmd::HfSelfCal { .. } => {}
             RadioCmd::Rad950Abort => self.rad950_abort().await,
             RadioCmd::Rad950Monitor(on) => self.rad950_monitor(on),
             RadioCmd::SiOpts(o) => {

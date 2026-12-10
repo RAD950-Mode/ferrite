@@ -289,7 +289,7 @@ pub struct PeerCallStatus {
     pub award: GridAward,
 }
 
-/// Band identifier in meters (`10, 12, 15, 17`) for a RAD950 USB dial.
+/// Band identifier in meters (`10, 12, 15, 17, 20, 40`) for a RAD950/FT8 USB dial.
 pub const fn dial_band_m(dial_hz10: Freq10) -> u8 {
     if dial_hz10 >= 2_800_000 {
         10
@@ -297,8 +297,12 @@ pub const fn dial_band_m(dial_hz10: Freq10) -> u8 {
         12
     } else if dial_hz10 >= 2_100_000 {
         15
-    } else {
+    } else if dial_hz10 >= 1_800_000 {
         17
+    } else if dial_hz10 >= 1_400_000 {
+        20
+    } else {
+        40
     }
 }
 
@@ -1215,6 +1219,10 @@ pub struct Rad950Host {
     pub spk_monitor: bool,
     /// In-flight / staged TX frame kind (`0` = none, `1` = CQ, `2` = RX report ACK=0, `3` = R+RX ACK=1, `4` = Chat/Distress).
     pub tx_frame_kind: u8,
+    /// True when operating in clean-room FT8 (15 s GFSK) mode on standard FT8 calling frequencies.
+    pub ft8_mode: bool,
+    /// Clean-room FT8 QSO sequencer, decoded activity ring, and automatic BK4829 -> Si4732 self-calibration state.
+    pub ft8: crate::ft8::Ft8State,
 }
 
 impl Default for Rad950Host {
@@ -1332,6 +1340,8 @@ impl Rad950Host {
             unacked_tx_count: 0,
             spk_monitor: false,
             tx_frame_kind: 0,
+            ft8_mode: false,
+            ft8: crate::ft8::Ft8State::new(),
         }
     }
 
@@ -1416,14 +1426,153 @@ impl Rad950Host {
         self.engine.set_config(cfg);
     }
 
-    /// Active USB dial (10 Hz units): WWV preset while syncing WWV, negotiated chat QSY dial while a chat is Active,
-    /// otherwise the calling dial.
+    /// Active USB dial (10 Hz units): WWV preset while syncing WWV, FT8 calling dial in FT8 mode,
+    /// negotiated chat QSY dial while a chat is Active, otherwise the RAD950 calling dial.
     pub fn active_dial(&self) -> Freq10 {
         if self.wwv_active {
             let presets = &ferrite_core::wwv::WWV_PRESETS;
             return presets[self.wwv_preset as usize % presets.len()].0;
         }
+        if self.ft8_mode {
+            return self.ft8.dial();
+        }
         self.chat.active_chat_dial().unwrap_or_else(|| self.profile.dial())
+    }
+
+    /// Active Si4732 RX BFO correction (Hz) for [`Self::active_dial`]: uses per-dial BK4829 leakage
+    /// self-calibration if measured for this exact dial, otherwise falls back to `profile.effective_rx_corr_hz`.
+    pub fn active_rx_corr_hz(&self) -> i16 {
+        let d = self.active_dial();
+        if let Some((cd, corr)) = self.ft8.cal_corr {
+            if cd == d {
+                return corr;
+            }
+        }
+        self.profile.effective_rx_corr_hz(d)
+    }
+
+    /// Start automatic BK4829 -> Si4732 leakage self-calibration for the current dial (TX-allowed bands only).
+    pub fn start_self_cal(&mut self) -> bool {
+        let d = self.active_dial();
+        if self.tx_in_flight || self.wwv_active || !is_tx_allowed_dial(d) {
+            return false;
+        }
+        self.ft8.cal_dial = d;
+        self.ft8.cal_phase = crate::ft8::SelfCalPhase::ArmDsp;
+        self.set_notice(b"Self-calibrating...");
+        true
+    }
+
+    /// Apply a completed `ToneCal` leakage frequency measurement (`f_expected = 1500.1 Hz = 15001 dHz`).
+    pub fn on_self_cal_result(&mut self, res: Option<ferrite_core::uft8::CalResult>) -> bool {
+        self.ft8.cal_phase = crate::ft8::SelfCalPhase::Idle;
+        let Some(r) = res else {
+            self.set_notice(b"Self-Cal: no signal");
+            return false;
+        };
+        self.ft8.cal_last_snr = r.snr_db;
+        if r.snr_db < 8 {
+            self.set_notice(b"Self-Cal: weak signal");
+            return false;
+        }
+        // Cal tone was pure unmodulated BK4829 carrier at `dial + 1,500.0 Hz` (`15,000 dHz`).
+        let err_dhz = r.freq_dhz as i32 - 15_000;
+        let err_hz = (err_dhz + if err_dhz >= 0 { 5 } else { -5 }) / 10;
+        let applied = self.active_rx_corr_hz() as i32;
+        let new_corr = (applied - err_hz).clamp(-3_500, 3_500) as i16;
+        self.ft8.cal_corr = Some((self.ft8.cal_dial, new_corr));
+        self.profile.freq_cal_done = true;
+        self.freq_offset_warn = false;
+        self.unacked_tx_count = 0;
+        // Format concise confirmation notice: "Cal OK +1234Hz"
+        let mut msg = [0u8; 28];
+        let mut n = 0usize;
+        for &b in b"Cal OK " {
+            msg[n] = b;
+            n += 1;
+        }
+        msg[n] = if new_corr < 0 { b'-' } else { b'+' };
+        n += 1;
+        let mut v = new_corr.unsigned_abs();
+        let mut tmp = [0u8; 6];
+        let mut k = 0usize;
+        if v == 0 {
+            tmp[0] = b'0';
+            k = 1;
+        } else {
+            while v > 0 {
+                tmp[k] = b'0' + (v % 10) as u8;
+                v /= 10;
+                k += 1;
+            }
+        }
+        for i in (0..k).rev() {
+            msg[n] = tmp[i];
+            n += 1;
+        }
+        for &b in b"Hz" {
+            msg[n] = b;
+            n += 1;
+        }
+        self.set_notice(&msg[..n]);
+        true
+    }
+
+    /// Process a decoded FT8 message from DSP and persist any completed FT8 QSO to the flash journal.
+    pub fn on_ft8_rx(&mut self, d: ferrite_core::uft8::Decoded) {
+        let mut cb = [0u8; 6];
+        let cn = self.profile.callsign().map_or(0, |c| c.decode(&mut cb));
+        self.ft8.on_rx(d, &cb[..cn]);
+        self.drain_ft8_log();
+    }
+
+    fn drain_ft8_log(&mut self) {
+        let Some(q) = self.ft8.pending_log.take() else { return };
+        let mut my_id = [0u8; 16];
+        let _ = self.profile.format_identity(&mut my_id);
+        let mut peer_id = [0u8; 16];
+        let pn = (q.peer_len as usize).min(16);
+        peer_id[..pn].copy_from_slice(&q.peer[..pn]);
+        let (my_grid, my_grid_src) = self.profile.effective_grid(self.gps_grid);
+        let pre = self.store.classify_peer(&peer_id[..pn], q.peer_grid, q.dial, false);
+        self.last_qso_award = pre.award;
+        if self.profile.alert_tones && (!pre.worked || pre.award != GridAward::None) {
+            self.pending_chime = 2;
+        }
+        let sc = SavedContact {
+            utc_sec: self.utc_sec,
+            dial_hz10: q.dial,
+            peer_id,
+            my_id,
+            peer_grid: q.peer_grid,
+            my_grid,
+            rx_snr_db: q.rx_snr_db,
+            tx_snr_db: q.tx_snr_db,
+            my_grid_src,
+            slot: self.utc_sec / 15,
+            seq: 0,
+        };
+        match self.store.save_contact(&sc) {
+            SaveOutcome::Saved(_) => {
+                self.pending_save = Some(sc);
+                self.saved_ack = true;
+                self.log_full = self.store.is_full();
+                self.set_notice(b"FT8 QSO saved");
+            }
+            SaveOutcome::Duplicate => {
+                self.saved_ack = true;
+                self.log_full = self.store.is_full();
+            }
+            SaveOutcome::LogFull => {
+                self.saved_ack = false;
+                self.log_full = true;
+                self.set_notice(b"Log full - not saved");
+            }
+            SaveOutcome::Error => {
+                self.saved_ack = false;
+                self.set_notice(b"Save failed");
+            }
+        }
     }
 
     /// Compute `(utc_sec, ms_in_sec, uncert_ms)` from a locked WWV/CHU `:00` minute anchor if within `MAX_TX_UNCERT_MS`.
@@ -1468,6 +1617,25 @@ impl Rad950Host {
             self.sync_engine_config();
         }
         if utc_sec == 0 {
+            return;
+        }
+        if self.ft8_mode {
+            let utc_ok = self.utc_ready() && self.profile.callsign().is_some();
+            let mut cb = [0u8; 6];
+            let cn = self.profile.callsign().map_or(0, |c| c.decode(&mut cb));
+            let (my_grid, _) = self.profile.effective_grid(self.gps_grid);
+            let tx_ok = is_tx_allowed_dial(self.ft8.dial());
+            self.ft8.on_clock(
+                utc_sec,
+                ms_in_sec,
+                utc_ok,
+                self.tx_in_flight,
+                tx_ok,
+                self.profile.tx_power,
+                &cb[..cn],
+                &my_grid,
+            );
+            self.drain_ft8_log();
             return;
         }
         let slot = utc_sec / 10;
@@ -1826,6 +1994,13 @@ impl Rad950Host {
         self.last_tx_err = code;
         self.tx_in_flight = false;
         self.tx_frame_kind = 0;
+        if self.ft8_mode {
+            self.ft8.on_tx_done(ok);
+            if !ok {
+                self.set_notice(tx_err_notice(code));
+            }
+            return;
+        }
         if self.last_slot != u32::MAX && self.last_slot != self.tx_slot {
             self.reset_due = true;
         }
@@ -1944,10 +2119,7 @@ impl App {
         let (dial, rx_corr_hz) = self
             .rad950d
             .as_ref()
-            .map_or((RAD950_DIALS[0], 0), |h| {
-                let d = h.profile.dial();
-                (d, h.profile.effective_rx_corr_hz(d))
-            });
+            .map_or((RAD950_DIALS[0], 0), |h| (h.active_dial(), h.active_rx_corr_hz()));
         self.out.push(RadioCmd::Rad950Rx { dial, rx_corr_hz, on: true });
     }
 
@@ -1955,6 +2127,8 @@ impl App {
     pub(crate) fn rad950_stop(&mut self) {
         if let Some(h) = self.rad950d.as_deref_mut() {
             h.engine.stop_session();
+            h.ft8.stop();
+            h.ft8.cal_phase = crate::ft8::SelfCalPhase::Idle;
             h.pending_tx = None;
             h.tx_in_flight = false;
             h.tx_frame_kind = 0;
@@ -1981,10 +2155,7 @@ impl App {
             let (dial, rx_corr_hz) = self
                 .rad950d
                 .as_ref()
-                .map_or((RAD950_DIALS[0], 0), |h| {
-                    let d = h.active_dial();
-                    (d, h.profile.effective_rx_corr_hz(d))
-                });
+                .map_or((RAD950_DIALS[0], 0), |h| (h.active_dial(), h.active_rx_corr_hz()));
             self.out.push(RadioCmd::Rad950Rx { dial, rx_corr_hz, on: true });
         }
     }
@@ -2047,7 +2218,51 @@ impl App {
 
     /// Whether `RAD950-60` (1-minute weak-signal cycle) is currently selected.
     pub fn rad950_mode60(&self) -> bool {
-        self.rad950d.as_ref().is_some_and(|h| h.profile.mode60)
+        self.rad950d.as_ref().is_some_and(|h| !h.ft8_mode && h.profile.mode60)
+    }
+
+    /// Whether clean-room FT8 (15 s GFSK) mode is currently selected.
+    pub fn rad950_ft8_mode(&self) -> bool {
+        self.rad950d.as_ref().is_some_and(|h| h.ft8_mode)
+    }
+
+    /// Whether automatic BK4829 -> Si4732 leakage self-calibration is currently active (`DecoderKind::ToneCal`).
+    pub fn rad950_tone_cal_active(&self) -> bool {
+        self.rad950d
+            .as_ref()
+            .is_some_and(|h| h.ft8.cal_phase != crate::ft8::SelfCalPhase::Idle)
+    }
+
+    /// Take the `DspCmd::Ft8Finish` trigger at `+14.15 s` of a 15 s FT8 RX slot.
+    pub fn rad950_take_ft8_finish(&mut self) -> bool {
+        self.rad950d.as_deref_mut().is_some_and(|h| core::mem::take(&mut h.ft8.finish_due))
+    }
+
+    /// Take the `DspCmd::Ft8Reset` trigger after an FT8 TX slot.
+    pub fn rad950_take_ft8_reset(&mut self) -> bool {
+        self.rad950d.as_deref_mut().is_some_and(|h| core::mem::take(&mut h.ft8.reset_due))
+    }
+
+    /// Take a staged FT8 79-symbol GFSK TX burst `(pll_10hz, power, m0, tones)`.
+    pub fn rad950_take_ft8_tx(&mut self) -> Option<(Freq10, u8, u8, [u8; ferrite_core::uft8::N_SYMBOLS])> {
+        let h = self.rad950d.as_deref_mut()?;
+        let (pll_10hz, power, m0, tones) = h.ft8.pending_tx.take()?;
+        if !is_tx_allowed_dial(pll_10hz) {
+            return None;
+        }
+        h.tx_in_flight = true;
+        h.last_tx_err = 0;
+        Some((h.profile.apply_tx_ppm(pll_10hz), power, m0, tones))
+    }
+
+    /// Once DSP is in `DecoderKind::ToneCal`, arm and return the BK4829 leakage self-cal RF frequency (`dial + 1,500 Hz`).
+    pub fn rad950_take_self_cal_tx(&mut self) -> Option<Freq10> {
+        let h = self.rad950d.as_deref_mut()?;
+        if h.ft8.cal_phase != crate::ft8::SelfCalPhase::ArmDsp {
+            return None;
+        }
+        h.ft8.cal_phase = crate::ft8::SelfCalPhase::Pulsing;
+        Some(h.ft8.cal_dial.saturating_add(150)) // pure unmodulated carrier at dial + 1,500 Hz
     }
 
     /// Return from WWV/CHU Sync to Operate and display a lock confirmation toast.
@@ -2070,8 +2285,19 @@ impl App {
             return None;
         }
         let h = self.rad950d.as_deref()?;
+        if h.ft8.cal_phase != crate::ft8::SelfCalPhase::Idle {
+            return Some(20);
+        }
         if h.utc_sec == 0 {
             return Some(250);
+        }
+        if h.ft8_mode {
+            let slot_ms = (h.utc_sec % 15) * 1000 + h.utc_ms_in_sec as u32;
+            return if !(50..14_150).contains(&slot_ms) {
+                Some(10)
+            } else {
+                Some(14_150 - slot_ms)
+            };
         }
         let slot_ms = (h.utc_sec % 10) * 1000 + h.utc_ms_in_sec as u32;
         if !(50..9_420).contains(&slot_ms) {

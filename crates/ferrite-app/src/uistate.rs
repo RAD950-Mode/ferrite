@@ -1148,7 +1148,7 @@ fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
             if h.last_tx_err != 0 {
                 let _ = ufmt::uwrite!(l, " err={}", h.last_tx_err);
             }
-            if h.profile.mode60 {
+            if h.profile.mode60 && !h.ft8_mode {
                 l.push(b" m60=1");
             }
             if h.profile.rx_corr_hz != 0 || h.profile.rx_ppm != 0 || h.profile.tx_ppm != 0 || h.freq_offset_warn {
@@ -1178,6 +1178,48 @@ fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
     }
     if let Some(h) = app.rad950_host() {
         let pid = screens::rad950::page_id(&s);
+        if h.ft8_mode || h.ft8.cal_corr.is_some() || h.ft8.cal_phase != crate::ft8::SelfCalPhase::Idle {
+            if let Some(fl) = d.ln() {
+                fl.push(b"ft8");
+                if h.ft8_mode {
+                    let st_s = match h.ft8.stage {
+                        crate::ft8::Ft8Stage::Idle => "idle",
+                        crate::ft8::Ft8Stage::Cq => "cq",
+                        crate::ft8::Ft8Stage::Call => "call",
+                        crate::ft8::Ft8Stage::Report => "rpt",
+                        crate::ft8::Ft8Stage::RReport => "rrpt",
+                        crate::ft8::Ft8Stage::Rr73 => "rr73",
+                        crate::ft8::Ft8Stage::Send73 => "73",
+                    };
+                    let _ = ufmt::uwrite!(
+                        fl,
+                        " on=1 stage={} hz={} rows={} slot_ms={} tries={}",
+                        st_s,
+                        h.ft8.tx_audio_hz,
+                        h.ft8.row_count,
+                        (h.utc_sec % 15) * 1000 + h.utc_ms_in_sec as u32,
+                        h.ft8.tries
+                    );
+                }
+                if let Some((cd, corr)) = h.ft8.cal_corr {
+                    if cd == h.active_dial() {
+                        let _ = ufmt::uwrite!(fl, " cal_hz={} cal_snr={}", corr, h.ft8.cal_last_snr);
+                    }
+                }
+                if h.ft8.cal_phase != crate::ft8::SelfCalPhase::Idle {
+                    fl.push(b" cal_busy=1");
+                }
+            }
+        }
+        if h.ft8_mode && (pid == "rad950.operate" || pid == "rad950.active") {
+            for i in 0..(h.ft8.row_count as usize).min(4) {
+                let r = &h.ft8.rows[i];
+                if let Some(fl) = d.ln() {
+                    let _ = ufmt::uwrite!(fl, "ft8_row {} {}dB {}Hz ", i, r.snr_db, r.audio_hz);
+                    q(fl, r.text_bytes());
+                }
+            }
+        }
         if pid == "rad950.active" {
             if let Some(al) = d.ln() {
                 let mode_s = match h.engine.mode() {

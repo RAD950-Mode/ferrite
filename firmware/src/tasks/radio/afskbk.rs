@@ -13,12 +13,18 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as M;
 use embassy_sync::signal::Signal;
 #[cfg(feature = "bench")]
 use ferrite_core::txtest::{bk_gain, bk_tone, Arm, BkFlags, Signal as TxSig, Rad950Bk};
-use ferrite_radio::chip::Rad950Saved;
+use ferrite_radio::chip::{Ft8Saved, Rad950Saved};
 
 /// TMR5's priority: the time driver's (4), above every executor.
 const PRIO: u8 = 4;
 /// RAD950 substep rate: 64 substeps per 80 ms symbol = 800 Hz (1,500 TMR5 ticks at 1.2 MHz).
 const RAD950_STEP_HZ: u32 = 800;
+/// FT8 GFSK update rate: 80 updates per 160 ms symbol = 500 Hz (2,400 TMR5 ticks at 1.2 MHz = exact 2.000 ms).
+const FT8_STEP_HZ: u32 = 500;
+const FT8_TOTAL_STEPS: u32 = ferrite_core::uft8::N_SYMBOLS as u32 * 80; // 6,320 steps = 12.640 s
+/// `REG_40` mantissa step per 6.25 Hz FT8 tone with CDCSS all-ones gain 64 at `exp = 2`
+/// (measured on RT-950 Pro: `0.3612 Hz/LSB` -> `6.25 / 0.3612 = 17.3045 LSB/tone` -> Q8 = `4430`).
+const FT8_STEP_Q8: u64 = 4430;
 /// Short 5 ms lead (4 * 1.25 ms) after PA ramp before symbol 0 of a live RAD950 burst.
 const RAD950_LIVE_LEAD_STEPS: u32 = 4;
 
@@ -79,6 +85,12 @@ enum RunMode {
         last_step: u32,
         saved: Rad950Saved,
     },
+    Ft8Live {
+        tones: [u8; ferrite_core::uft8::N_SYMBOLS],
+        m0: u8,
+        last_m: u8,
+        saved: Ft8Saved,
+    },
 }
 
 /// `afsk-bk` or `rad950*` playing: the keyed chip, the steps processed, and steps coalesced.
@@ -113,6 +125,33 @@ impl Radio {
             mode: RunMode::Rad950Live { tones, last_step: 0, saved },
         });
         log(b"rad950 tx start", 0);
+    }
+
+    /// Start a live 79-symbol FT8 8-GFSK burst on chip `n` via DC-held Tone 1 + `REG_40` deviation
+    /// updated every exact `2.000 ms` (`FT8_STEP_HZ = 500`) by TMR5.
+    pub(super) fn ft8_live_start(
+        &mut self,
+        n: u8,
+        tones: [u8; ferrite_core::uft8::N_SYMBOLS],
+        m0: u8,
+        saved: Ft8Saved,
+    ) {
+        CHANGES.store(0, Relaxed);
+        EDGE.reset();
+        let t0 = crate::hal::edge::start(PRIO);
+        let per_step = crate::hal::edge::TICK_HZ / FT8_STEP_HZ; // exact 2,400 ticks (2.000 ms)
+        let mut sk = SchedKind::Rad950 { step: 0, per_step };
+        let first = t0.wrapping_add(sk.next_ticks() as u16);
+        critical_section::with(|cs| *SCHED.borrow_ref_mut(cs) = Some((sk, t0)));
+        crate::hal::edge::arm(first);
+        self.tx.bk = Some(BkRun {
+            chip: n,
+            sent: 0,
+            missed: 0,
+            writes: 1,
+            mode: RunMode::Ft8Live { tones, m0, last_m: m0, saved },
+        });
+        log(b"ft8 tx start", 0);
     }
 
     /// After the key-up's plan: start `afsk-bk`, `rad950`, or `rad950-cal` on chip `n`.
@@ -226,6 +265,21 @@ impl Radio {
                         }
                     }
                 }
+                RunMode::Ft8Live { tones, m0, last_m, .. } => {
+                    let step = n.saturating_sub(1);
+                    if step < FT8_TOTAL_STEPS {
+                        let tone_q16 = ferrite_core::uft8::gfsk_tone_q16(tones, step as usize) as u64;
+                        let dm = ((tone_q16 * FT8_STEP_Q8 + (1 << 23)) >> 24) as u32;
+                        let m = (*m0 as u32 + dm).min(255) as u8;
+                        if m != *last_m {
+                            *last_m = m;
+                            radio_chip::ft8_bk_set_m(&mut self.chip(chip), m);
+                            run.writes += 1;
+                        }
+                    } else {
+                        finished = true;
+                    }
+                }
             }
         }
         self.tx.bk = Some(run);
@@ -242,6 +296,7 @@ impl Radio {
                 #[cfg(feature = "bench")]
                 RunMode::Rad950 { saved, .. } => radio_chip::rad950_bk_end(&mut self.chip(chip), &saved),
                 RunMode::Rad950Live { saved, .. } => radio_chip::rad950_bk_end(&mut self.chip(chip), &saved),
+                RunMode::Ft8Live { saved, .. } => radio_chip::ft8_bk_end(&mut self.chip(chip), &saved),
             }
         }
     }

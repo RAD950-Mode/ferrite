@@ -9,6 +9,7 @@ use udsc::Receiver as Dsc;
 use uafsk::Demodulator as Afsk;
 use urad950::Receiver as Rad950;
 use urad950::CompactReceiver60 as Rad950_60;
+use uft8::{Ft8Receiver, ToneCal};
 use crate::wwv::{WwvReceiver, WwvStatus};
 
 /// Audio rate the DSP task feeds the decoders.
@@ -23,6 +24,8 @@ union DecoderInner {
     dsc: ManuallyDrop<Dsc>,
     rad950: ManuallyDrop<Rad950>,
     rad950_60: ManuallyDrop<Rad950_60>,
+    ft8: ManuallyDrop<Ft8Receiver>,
+    tone_cal: ManuallyDrop<ToneCal>,
     wwv: ManuallyDrop<WwvReceiver>,
     acars: ManuallyDrop<crate::acarsrx::Demod>,
 }
@@ -128,6 +131,18 @@ impl Decoder {
                 }
                 self.kind = DecoderKind::Rad950_60;
             }
+            DecoderKind::Ft8 => {
+                unsafe {
+                    Ft8Receiver::init_in_place(core::ptr::addr_of_mut!(self.inner.ft8) as *mut Ft8Receiver);
+                }
+                self.kind = DecoderKind::Ft8;
+            }
+            DecoderKind::ToneCal => {
+                unsafe {
+                    ToneCal::init_in_place(core::ptr::addr_of_mut!(self.inner.tone_cal) as *mut ToneCal);
+                }
+                self.kind = DecoderKind::ToneCal;
+            }
             DecoderKind::Wwv => {
                 unsafe {
                     core::ptr::addr_of_mut!(self.inner.wwv).write(ManuallyDrop::new(WwvReceiver::new()));
@@ -165,6 +180,9 @@ impl Decoder {
         } else if self.kind == DecoderKind::Rad950_60 {
             let d = unsafe { &mut *self.inner.rad950_60 };
             d.take_waterfall_col()
+        } else if self.kind == DecoderKind::Ft8 {
+            let d = unsafe { &mut *self.inner.ft8 };
+            d.take_wf_col()
         } else {
             None
         }
@@ -223,6 +241,38 @@ impl Decoder {
         self.rad950_finish_with_soft(out, None)
     }
 
+    /// Finish the current 15 s FT8 slot, write decoded messages into `out`, and reset for the next slot.
+    #[inline(never)]
+    pub fn ft8_finish(&mut self, out: &mut [uft8::Decoded; uft8::MAX_DECODED]) -> (usize, u16) {
+        if self.kind != DecoderKind::Ft8 {
+            return (0, 0);
+        }
+        let d = unsafe { &mut *self.inner.ft8 };
+        let rows = d.rows_captured();
+        let n = d.finish_slot(out);
+        d.reset();
+        (n, rows)
+    }
+
+    /// Reset the FT8 receiver cleanly for a fresh 15 s RX slot without decoding (used after TX).
+    pub fn ft8_reset(&mut self) {
+        if self.kind == DecoderKind::Ft8 {
+            unsafe { (*self.inner.ft8).reset() };
+        }
+    }
+
+    /// Finish the BK4829 -> Si4732 leakage self-calibration tone measurement and reset.
+    #[inline(never)]
+    pub fn tone_cal_finish(&mut self) -> Option<uft8::CalResult> {
+        if self.kind != DecoderKind::ToneCal {
+            return None;
+        }
+        let d = unsafe { &mut *self.inner.tone_cal };
+        let res = d.finish();
+        d.reset();
+        res
+    }
+
     pub fn sstv() -> Self {
         let mut d = Self::off();
         d.switch(DecoderKind::Sstv);
@@ -266,6 +316,8 @@ impl Decoder {
             DecoderKind::Dsc => push_dsc(unsafe { &mut *self.inner.dsc }, block, &mut found),
             DecoderKind::Rad950 => unsafe { (*self.inner.rad950).push_samples(block) },
             DecoderKind::Rad950_60 => unsafe { (*self.inner.rad950_60).push_samples(block) },
+            DecoderKind::Ft8 => unsafe { (*self.inner.ft8).push_samples(block) },
+            DecoderKind::ToneCal => unsafe { (*self.inner.tone_cal).push_samples(block) },
             DecoderKind::Wwv => {
                 let d = unsafe { &mut *self.inner.wwv };
                 if let Some(st) = d.feed(block) {

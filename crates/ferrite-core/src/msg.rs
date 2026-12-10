@@ -173,6 +173,11 @@ pub enum RadioCmd {
     /// When `hold_path` is true (`RAD950-60` sub-bursts `0..=3`), keep the HF band relay on `Rx::Bk(Sel::HfRx)`
     /// across the 0.6 s inter-burst gap so one 60 s TX minute switches the mechanical relay only twice (not 10x).
     Rad950Tx { freq: Freq10, power: u8, hold_path: bool },
+    /// FT8 BK4829 sub-Hz GFSK TX: key `freq` at `power` (0..=2) with base `REG_40` mantissa `m0` using `FT8_TX` tones.
+    Ft8Tx { freq: Freq10, power: u8, m0: u8 },
+    /// Automatic BK4829 -> Si4732 leakage self-calibration: key chip 1 at low PA drive (`0x40`) for ~900 ms at `freq`
+    /// while Si4732 remains unmuted so DSP `ToneCal` measures the exact RX/TX frequency offset to < 0.5 Hz.
+    HfSelfCal { freq: Freq10 },
     /// Abort any active RAD950 transmission cleanly and return to SI4732 RX.
     Rad950Abort,
     /// RAD950 passband speaker monitor toggle (`true` = unmute speaker during RX; always muted while TX).
@@ -333,6 +338,12 @@ pub enum DspCmd {
     /// `RAD950-60` sub-slot boundary (`:10, :20, :30, :40`): reset per-10 s sample counter inside `Receiver60`
     /// while preserving the accumulated 5-sub-burst folded spectrogram.
     Rad950Subslot,
+    /// FT8 end-of-slot decode (`+14.1 s` of a 15 s UTC slot): run Costas + LDPC(174, 91) decode and reset.
+    Ft8Finish,
+    /// FT8 post-TX reset: discard muted TX-slot audio cleanly for the next 15 s RX slot.
+    Ft8Reset,
+    /// Finish BK4829 -> Si4732 leakage self-calibration tone measurement and publish `TONE_CAL_DONE`.
+    ToneCalFinish,
     /// SSTV-1: the SSTV screen is open: the decoder slot is SSTV's, the capture runs (the other decoders wait).
     Sstv(bool),
     /// SSTV-2.5: start a mode by hand (its VIS code), or stop the picture being received (0).
@@ -355,6 +366,8 @@ pub enum DecoderKind {
     Dsc,
     Rad950,
     Rad950_60,
+    Ft8,
+    ToneCal,
     Wwv,
     Sstv,
     Acars,
