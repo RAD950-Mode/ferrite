@@ -538,6 +538,8 @@ pub struct ChatState {
     pub qsy_step: u8,
     pub chat_subch: u8,
     pending_retune: bool,
+    /// True after `accept_invite()` until `ChatCtrl::Accept` finishes TX on the calling dial.
+    pending_accept_qsy: bool,
     /// Standalone Distress alert & precise location state (takes TX priority over optional chat).
     pub distress: DistressState,
 }
@@ -592,6 +594,7 @@ impl ChatState {
             qsy_step: 1,
             chat_subch: 2,
             pending_retune: false,
+            pending_accept_qsy: false,
             distress: DistressState::new(),
         }
     }
@@ -609,9 +612,10 @@ impl ChatState {
         core::mem::take(&mut self.pending_retune)
     }
 
-    /// Active chat QSY dial (10 Hz units) while in `ChatPhase::Active`, else `None` (stay on calling dial).
+    /// Active chat QSY dial (10 Hz units) while in `ChatPhase::Active` (after `Accept` TX completes),
+    /// else `None` (stay on calling dial so `Invite`/`Accept` exchange happens on the calling dial).
     pub fn active_chat_dial(&self) -> Option<u32> {
-        (self.phase == ChatPhase::Active).then_some(self.chat_dial_hz10)
+        (self.phase == ChatPhase::Active && !self.pending_accept_qsy).then_some(self.chat_dial_hz10)
     }
 
     /// Audio subchannel center frequency (Hz) for this chat session.
@@ -635,12 +639,13 @@ impl ChatState {
         self.pending_ctrl = Some(ChatCtrl::Invite { qsy_step: self.qsy_step, subch: self.chat_subch });
     }
 
-    /// Accept an incoming invitation from `peer` and auto-QSY to the negotiated chat dial.
+    /// Accept an incoming invitation from `peer`: send `Accept` on the calling dial first, then auto-QSY
+    /// to the negotiated chat dial once `Accept` finishes transmitting (in `on_tx_done`).
     pub fn accept_invite(&mut self) {
         if self.phase == ChatPhase::IncomingInvite {
             self.phase = ChatPhase::Active;
             self.pending_ctrl = Some(ChatCtrl::Accept);
-            self.pending_retune = true;
+            self.pending_accept_qsy = true;
         }
     }
 
@@ -968,6 +973,15 @@ impl ChatState {
 
     /// Called when a chat TX burst finishes (`ok = true`) or aborts (`ok = false`).
     pub fn on_tx_done(&mut self, ok: bool) {
+        if self.pending_accept_qsy {
+            if ok {
+                self.pending_accept_qsy = false;
+                self.pending_retune = true;
+            } else {
+                self.pending_ctrl = Some(ChatCtrl::Accept);
+            }
+            return;
+        }
         let Some(frag_idx) = self.tx_inflight_idx.take() else {
             return;
         };
@@ -1160,6 +1174,7 @@ impl ChatState {
         self.rx_delivered_seq_mask = 0;
         self.pending_offer = None;
         self.active_move = None;
+        self.pending_accept_qsy = false;
         self.reasm.reset();
     }
 
@@ -1194,15 +1209,20 @@ mod tests {
         let ca = Callsign::encode(b"NQ6N").unwrap();
         let cb = Callsign::encode(b"K1ABC").unwrap();
 
-        // A invites B at slot 10 on calling dial 28.078 MHz; B receives and accepts -> both QSY to 28.082 MHz!
+        // A invites B at slot 10 on calling dial 28.078 MHz; B receives and accepts on 28.078 MHz,
+        // then BOTH QSY in lockstep to 28.082 MHz once Accept finishes TX / is decoded!
         a.invite(ca, cb, 10, 2_807_800);
         let inv = a.on_slot_start(11, true).expect("invite frame");
         assert!(b.on_rx_frame(inv, 11));
         assert_eq!(b.phase, ChatPhase::IncomingInvite);
         b.accept_invite();
+        // B stays on calling dial until Accept actually finishes TX so A hears Accept on 28.078 MHz!
+        assert!(!b.take_retune());
+        assert_eq!(b.active_chat_dial(), None);
+        let acc = b.on_slot_start(12, true).expect("accept frame");
+        b.on_tx_done(true);
         assert!(b.take_retune());
         assert_eq!(b.active_chat_dial(), Some(2_808_200));
-        let acc = b.on_slot_start(12, true).expect("accept frame");
         assert!(a.on_rx_frame(acc, 12));
         assert_eq!(a.phase, ChatPhase::Active);
         assert!(a.take_retune());

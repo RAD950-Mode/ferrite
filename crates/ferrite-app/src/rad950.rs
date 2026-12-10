@@ -1626,6 +1626,11 @@ impl Rad950Host {
             self.freq_offset_warn = false;
         }
         if self.chat.on_rx_frame(d.frame, slot) {
+            if self.chat.phase == crate::rad950_chat::ChatPhase::IncomingInvite && self.chat.peer.raw() == 0 {
+                if let Some(q) = self.last_qso {
+                    self.chat.peer = q.peer;
+                }
+            }
             return;
         }
         let mut logs = [None; 4];

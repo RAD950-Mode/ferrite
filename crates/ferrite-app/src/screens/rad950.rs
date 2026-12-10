@@ -2280,8 +2280,8 @@ impl Rad950Scr {
                 app.show_toast(b"RAD950", b"Tuned to reminder", false);
                 return;
             }
-            Key::Up if self.top > 0 => self.top -= 1,
-            Key::Down if (self.top as usize) + 3 < count => self.top += 1,
+            Key::Up if (self.top as usize) + 3 < count => self.top += 1,
+            Key::Down if self.top > 0 => self.top -= 1,
             Key::Menu => {
                 if phase == ChatPhase::IncomingInvite {
                     if let Some(h) = app.rad950_host_mut() {
@@ -2544,8 +2544,8 @@ impl Rad950Scr {
         }
         if app.dirty(R_TOP, th.get()) {
             let y0 = TOP_Y;
-            lcd.fill(0, y0, W, 184, BG);
-            redraw_box!(false, lcd, (0, y0, W, 184, BG), {
+            lcd.fill(0, y0, W, 174, BG);
+            redraw_box!(false, lcd, (0, y0, W, 174, BG), {
                 let mut cb = [0u8; 6];
                 let cn = peer.decode(&mut cb);
                 let ps = core::str::from_utf8(&cb[..cn]).unwrap_or("?");
@@ -2593,7 +2593,7 @@ impl Rad950Scr {
                 } else {
                     // Optional Rendezvous banner (offer, move countdown, or saved reminder).
                     let mut list_y = y0 + 28;
-                    let mut max_rows = 4usize;
+                    let mut max_rows = 3usize;
                     if let Some(offer) = pending_offer {
                         let mut ob = [0u8; 64];
                         let on = crate::rad950_chat::format_rendezvous_card(&offer, &mut ob);
@@ -2601,7 +2601,7 @@ impl Rad950Scr {
                         lcd.text4(8, y0 + 37, &ob[..on.min(30)], &UI_12, AMBER, LINE);
                         lcd.text4(8, y0 + 52, b"OK Accept  1 Counter  0 Decline", &UI_12, TEXT, LINE);
                         list_y = y0 + 62;
-                        max_rows = 3;
+                        max_rows = 2;
                     } else if let Some(mv) = active_move {
                         lcd.fill(0, y0 + 23, W, 22, LINE);
                         let mut mb = Buf::<34>::new();
@@ -2621,7 +2621,7 @@ impl Rad950Scr {
                         };
                         lcd.text4(8, y0 + 38, mb.as_bytes(), &UI_12, mcol, LINE);
                         list_y = y0 + 50;
-                        max_rows = 3;
+                        max_rows = 2;
                     } else if let Some(rem) = saved_rem {
                         lcd.fill(0, y0 + 23, W, 22, LINE);
                         let mut rb = Buf::<34>::new();
@@ -2630,7 +2630,7 @@ impl Rad950Scr {
                         let _ = uwrite!(rb, "Saved {}{}:{}{}Z (3 Go preset)", hh / 10, hh % 10, mm / 10, mm % 10);
                         lcd.text4(8, y0 + 38, rb.as_bytes(), &UI_12, GREEN, LINE);
                         list_y = y0 + 50;
-                        max_rows = 3;
+                        max_rows = 2;
                     }
                     if count == 0 {
                         let msg: &[u8] = if phase == ChatPhase::Inviting {
@@ -2640,7 +2640,10 @@ impl Rad950Scr {
                         };
                         lcd.text4(8, list_y + 26, msg, &UI_12, DIM, BG);
                     } else {
-                        let start = (self.top as usize).min(count.saturating_sub(1));
+                        // Auto-scroll pinned to newest messages (`self.top == 0`); Up scrolls back into history.
+                        let max_back = count.saturating_sub(max_rows);
+                        let back = (self.top as usize).min(max_back);
+                        let start = max_back - back;
                         for slot in 0..max_rows {
                             let idx = start + slot;
                             if idx >= count {
@@ -2690,7 +2693,8 @@ impl Rad950Scr {
                 }
             });
         }
-        self.draw_panafall(app, lcd);
+        // Place panafall below the chat transcript (`y = 198..274`) so it never covers messages!
+        self.draw_panafall_at(app, lcd, TOP_Y + 174);
     }
 
     fn draw_chat_reply(self, app: &mut App, lcd: &mut impl Panel) {
