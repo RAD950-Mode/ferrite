@@ -2005,9 +2005,7 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         if let Some(h) = app.rad950_host_mut() {
             if matches!(
                 h.clock_src,
-                ferrite_app::rad950::ClockSource::None
-                    | ferrite_app::rad950::ClockSource::Ota
-                    | ferrite_app::rad950::ClockSource::Manual
+                ferrite_app::rad950::ClockSource::None | ferrite_app::rad950::ClockSource::Ota
             ) {
                 let cal = h.clock_cal;
                 if h.ota_sync.on_decode(d.time_offset_ms, rx_now_tick, &cal) {
