@@ -394,7 +394,8 @@ impl Ft8State {
         if slot == self.last_slot {
             return;
         }
-        if self.last_slot != u32::MAX && self.last_slot == self.tx_slot {
+        if self.last_slot != u32::MAX {
+            // Reset FT8 capture cleanly at every :00/:15/:30/:45 boundary so rows 0..170 align to 0.00..13.76 s.
             self.reset_due = true;
         }
         self.last_slot = slot;
