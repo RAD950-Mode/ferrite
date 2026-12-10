@@ -567,7 +567,7 @@ impl View for Rad950Scr {
             PAGE_CHAT_PREVIEW => Hints::new(&[("OK", "Send"), ("BACK", "Back")]),
             PAGE_DISTRESS => Hints::new(&[(ARROWS_LR, "Change"), ("OK", "Send"), ("BACK", "Cancel")]),
             PAGE_RENDEZVOUS => Hints::new(&[("OK", "Toggle"), ("1-4", "Bands"), ("BACK", "Back")]),
-            PAGE_WWV_SYNC => Hints::new(&[("OK", "Save Cal"), ("UP/DN", "Station"), ("BACK", "Back")]),
+            PAGE_WWV_SYNC => Hints::new(&[("OK", "Freq Cal"), ("UP/DN", "Station"), ("BACK", "Back")]),
             _ => Hints::new(&[("BACK", "Back")]),
         }
     }
@@ -745,6 +745,7 @@ impl Rad950Scr {
                     if let (true, Some(rec), Some(me)) = (h.saved_ack, h.last_qso, h.profile.callsign()) {
                         let slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
                         let calling_dial = h.profile.dial();
+                        h.engine.stop_session();
                         h.chat.invite(me, rec.peer, slot, calling_dial);
                         true
                     } else {
@@ -3190,7 +3191,7 @@ impl Rad950Scr {
                     0
                 };
                 let mut pline = Buf::<32>::new();
-                let _ = uwrite!(pline, "Cal: {}ppm  Press OK to save", est_ppm);
+                let _ = uwrite!(pline, "Freq: {}ppm  OK=Save Freq", est_ppm);
                 lcd.text4(8, y0 + 146, pline.as_bytes(), &UI_12, CYAN, BG);
             } else {
                 lcd.text4(8, y0 + 122, b"Carrier: Searching...", &UI_12, DIM, BG);
@@ -3199,12 +3200,13 @@ impl Rad950Scr {
                 lcd.text4(8, y0 + 146, pline.as_bytes(), &UI_12, TEXT, BG);
             }
 
-            let sub_txt: &[u8] = if locked {
-                b"Auto-locks UTC on :00 beep"
+            let (sub_txt, sub_col): (&[u8], u16) = if locked {
+                (b"Wait for :00 beep -> UTC", AMBER)
             } else {
-                b"UP/DN: try 5/10/15 MHz"
+                (b"UTC auto-locks on :00 beep", DIM)
             };
-            lcd.text4(8, y0 + 174, sub_txt, &UI_12, DIM, BG);
+            lcd.text4(8, y0 + 174, sub_txt, &UI_12, sub_col, BG);
+            lcd.text4(8, y0 + 196, b"UP/DN: try 5/10/15 MHz", &UI_12, DIM, BG);
         });
     }
 
