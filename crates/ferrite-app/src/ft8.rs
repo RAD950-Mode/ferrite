@@ -157,7 +157,7 @@ impl Ft8State {
     pub const fn new() -> Self {
         Self {
             dial_idx: 0,
-            tx_audio_hz: 1_200,
+            tx_audio_hz: 900,
             tx_parity: 0,
             stage: Ft8Stage::Idle,
             peer: [0; 11],
@@ -202,6 +202,9 @@ impl Ft8State {
         self.pending_tx = None;
         self.tries = 0;
         self.last_tx_len = 0;
+        if self.cal_phase == SelfCalPhase::ArmDsp {
+            self.cal_phase = SelfCalPhase::Idle;
+        }
     }
 
     pub fn start_cq(&mut self, cur_slot: u32) {
