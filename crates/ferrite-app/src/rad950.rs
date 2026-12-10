@@ -339,11 +339,14 @@ pub trait Rad950Store {
 
 /// In-RAM recent-contact mirror capacity (the durable 64 KiB SPI flash journal holds the full log).
 pub const MEM_LOG_CAP: usize = 8;
+/// Durable 64 KiB SPI flash journal capacity (`16 sectors x 63 records = 1,008 contacts`).
+pub const FLASH_LOG_CAP: u16 = 1_008;
 
-/// Compact in-memory store (used as default in simulator/tests and RAM cache when flash backend isn't attached).
+/// Compact in-memory store (recent-contact RAM cache in front of the 1,008-contact SPI flash journal).
 pub struct MemRad950Store {
     rows: [SavedContact; MEM_LOG_CAP],
     len: u16,
+    total_count: u16,
     cap: u16,
     field_mask: [u32; 11],
 }
@@ -359,13 +362,20 @@ impl MemRad950Store {
         Self {
             rows: [SavedContact::EMPTY; MEM_LOG_CAP],
             len: 0,
-            cap: MEM_LOG_CAP as u16,
+            total_count: 0,
+            cap: FLASH_LOG_CAP,
             field_mask: [0; 11],
         }
     }
 
     pub fn set_capacity(&mut self, cap: u16) {
-        self.cap = cap.min(MEM_LOG_CAP as u16);
+        self.cap = cap;
+    }
+
+    /// Synchronize the true SPI flash journal count and full worked-field bitmask on mount.
+    pub fn sync_from_journal(&mut self, total_count: u16, field_mask: [u32; 11]) {
+        self.total_count = total_count.max(self.len);
+        self.field_mask = field_mask;
     }
 
     /// Classify a heard peer's worked status and New Grid / New Band Grid award against the saved log.
@@ -460,11 +470,11 @@ impl MemRad950Store {
 
 impl Rad950Store for MemRad950Store {
     fn count(&self) -> u16 {
-        self.len
+        self.total_count
     }
 
     fn is_full(&self) -> bool {
-        self.len >= self.cap
+        self.total_count >= self.cap
     }
 
     fn field_mask(&self) -> &[u32; 11] {
@@ -567,11 +577,17 @@ impl Rad950Store for MemRad950Store {
         if self.is_full() {
             return SaveOutcome::LogFull;
         }
-        let idx = self.len as usize;
+        self.total_count = self.total_count.saturating_add(1);
         let mut rec = *c;
-        rec.seq = (idx + 1) as u32;
-        self.rows[idx] = rec;
-        self.len += 1;
+        rec.seq = self.total_count as u32;
+        if (self.len as usize) < MEM_LOG_CAP {
+            self.rows[self.len as usize] = rec;
+            self.len += 1;
+        } else {
+            // Ring-evict the oldest RAM cache entry so contacts #9..1,008 keep flowing to SPI flash!
+            self.rows.copy_within(1..MEM_LOG_CAP, 0);
+            self.rows[MEM_LOG_CAP - 1] = rec;
+        }
         if let Some((f, _)) = grid4_to_field_square(&rec.peer_grid) {
             let fi = f as usize;
             self.field_mask[fi / 32] |= 1u32 << (fi % 32);
@@ -2195,5 +2211,32 @@ mod tests {
         uncal2.on_tx_done(true);
         assert!(uncal2.freq_offset_warn);
         assert_eq!(uncal2.notice_bytes(), b"No reply? #->WWV Cal");
+    }
+
+    #[test]
+    fn mem_store_ring_evicts_past_ram_cache_up_to_flash_cap() {
+        let mut s = MemRad950Store::new();
+        assert_eq!(s.cap, FLASH_LOG_CAP);
+        for i in 0..20u32 {
+            let mut c = SavedContact::EMPTY;
+            c.peer_id[..4].copy_from_slice(b"WP2Z");
+            c.peer_grid = *b"EN61";
+            c.dial_hz10 = 2_807_800;
+            c.slot = 100 + i * 40;
+            assert_eq!(s.save_contact(&c), SaveOutcome::Saved(i + 1));
+        }
+        assert_eq!(s.count(), 20);
+        assert!(!s.is_full());
+        let mut newest = [None; 2];
+        assert_eq!(s.read_newest(0, None, &mut newest), 2);
+        assert_eq!(newest[0].unwrap().seq, 20);
+        assert_eq!(newest[1].unwrap().seq, 19);
+        // Journal sync at FLASH_LOG_CAP marks full and blocks further saves.
+        s.sync_from_journal(FLASH_LOG_CAP, *s.field_mask());
+        assert!(s.is_full());
+        let mut extra = SavedContact::EMPTY;
+        extra.peer_id[..4].copy_from_slice(b"N6RO");
+        extra.slot = 5000;
+        assert_eq!(s.save_contact(&extra), SaveOutcome::LogFull);
     }
 }

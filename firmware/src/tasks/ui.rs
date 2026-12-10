@@ -1804,6 +1804,7 @@ fn rad950_mount_flash(store: &crate::store::Store, app: &mut App) -> ferrite_sto
                     };
                     let _ = h.store.save_contact(&sc);
                 }
+                h.store.sync_from_journal(journal.count, journal.field_mask);
                 h.log_full = journal.is_full();
             }
         }
