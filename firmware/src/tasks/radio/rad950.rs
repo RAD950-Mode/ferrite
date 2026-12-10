@@ -376,7 +376,6 @@ impl Radio {
             crate::chan::TERM_WAKE.signal(());
             return;
         };
-        let now = now_ms() as u32;
         if let Some(c) = crate::chan::TX_CAL.try_take() {
             (self.tx.cal, self.tx.gauge) = c;
         }

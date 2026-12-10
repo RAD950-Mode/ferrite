@@ -2269,6 +2269,8 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         let _ = crate::chan::DSP.try_send(DspCmd::Ft8Reset);
     }
     if app.rad950_take_ft8_finish() {
+        // Renew the MODE-3 lease right before synchronous DSP decode so the ~400 ms decode never trips WINDOW_MS.
+        let _ = crate::chan::RADIO.try_send(RadioCmd::Lease);
         let _ = crate::chan::DSP.try_send(DspCmd::Ft8Finish);
     }
 

@@ -384,8 +384,8 @@ impl Ft8State {
         }
         let slot = utc_sec / 15;
         let sec_in_slot = utc_sec % 15;
-        // Finish RX decode at +14.15 s (leaving ~850 ms before next 15 s boundary)
-        if sec_in_slot == 14 && ms_in_sec >= 150 && self.finish_sent_slot != slot {
+        // Finish RX decode at +13.80 s (all 170 half-symbols finish by +13.76 s, leaving ~1.2 s before :00)
+        if sec_in_slot == 13 && ms_in_sec >= 800 && self.finish_sent_slot != slot {
             self.finish_sent_slot = slot;
             if !tx_in_flight {
                 self.finish_due = true;

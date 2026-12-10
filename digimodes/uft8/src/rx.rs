@@ -368,7 +368,7 @@ impl Ft8Receiver {
             return 0;
         }
         let max_start = captured - 157;
-        const MAX_CAND: usize = 24;
+        const MAX_CAND: usize = 12;
         let mut best: [(i32, u8, u16); MAX_CAND] = [(i32::MIN, 0, 0); MAX_CAND];
         let mut n_best = 0usize;
 
@@ -409,7 +409,7 @@ impl Ft8Receiver {
         }
 
         let mut n_out = 0usize;
-        for &(score, start_row, f0) in best.iter().take(n_best) {
+        for (cand_i, &(score, start_row, f0)) in best.iter().take(n_best).enumerate() {
             if n_out >= MAX_DECODED {
                 break;
             }
@@ -419,15 +419,15 @@ impl Ft8Receiver {
             let a91_0 = {
                 let llr = &self.llr;
                 let bp = unsafe { &mut *self.scratch.bp };
-                decode_bp(llr, bp, 30)
+                decode_bp(llr, bp, 20)
             };
             if let Some(a91) = a91_0 {
                 decoded_a91 = Some(a91);
-            } else {
+            } else if cand_i < 6 {
                 self.extract_llrs(start_row as usize, f0 as usize, true);
                 let llr = &self.llr;
                 let bp = unsafe { &mut *self.scratch.bp };
-                if let Some(a91) = decode_bp(llr, bp, 30) {
+                if let Some(a91) = decode_bp(llr, bp, 20) {
                     decoded_a91 = Some(a91);
                     half_hit = true;
                 }

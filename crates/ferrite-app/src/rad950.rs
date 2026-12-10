@@ -2262,7 +2262,7 @@ impl App {
             return None;
         }
         h.ft8.cal_phase = crate::ft8::SelfCalPhase::Pulsing;
-        Some(h.ft8.cal_dial.saturating_add(150)) // pure unmodulated carrier at dial + 1,500 Hz
+        Some(h.profile.apply_tx_ppm(h.ft8.cal_dial.saturating_add(150))) // pure unmodulated carrier at dial + 1,500 Hz
     }
 
     /// Return from WWV/CHU Sync to Operate and display a lock confirmation toast.
@@ -2293,10 +2293,10 @@ impl App {
         }
         if h.ft8_mode {
             let slot_ms = (h.utc_sec % 15) * 1000 + h.utc_ms_in_sec as u32;
-            return if !(50..14_150).contains(&slot_ms) {
+            return if !(50..13_800).contains(&slot_ms) {
                 Some(10)
             } else {
-                Some(14_150 - slot_ms)
+                Some(13_800 - slot_ms)
             };
         }
         let slot_ms = (h.utc_sec % 10) * 1000 + h.utc_ms_in_sec as u32;
