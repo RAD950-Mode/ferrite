@@ -313,6 +313,7 @@ impl View for Text {
                 }
                 s.last = 0;
             }
+            (Key::Exit, Press::Long) => return app.back(),
             (Key::Exit, Press::Short) if app.text.is_empty() && after.is_empty() => return app.back(),
             (Key::Exit, Press::Short) => {
                 delete(&mut app.text); // at the start, nothing before the cursor to delete
@@ -383,10 +384,11 @@ impl View for Text {
 
     fn hints(self, app: &App) -> Hints {
         let back = if app.text.is_empty() { ("BACK", "Back") } else { ("BACK", "Delete") };
+        let ok = if self.to == TextFor::Rad950Chat { ("OK", "Preview") } else { ("OK", "Keep") };
         if self.to.kind() == Kind::Digits {
-            return Hints::new(&[("OK", "Keep"), back]);
+            return Hints::new(&[ok, back]);
         }
-        Hints::new(&[("#", MODES[self.next_mode() as usize]), ("OK", "Keep"), back])
+        Hints::new(&[("#", MODES[self.next_mode() as usize]), ok, back])
     }
 }
 

@@ -1030,7 +1030,7 @@ fn clock(app: &mut App, p: &[u8], o: &mut Out) -> Status {
             if !CLOCK_RANGE.contains(&t) {
                 return Status::BadArg;
             }
-            app.set_clock_by_hand(t);
+            app.set_clock_by_link(t);
             (t, 2)
         }
         _ => return Status::BadArg,

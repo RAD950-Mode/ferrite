@@ -110,7 +110,13 @@ pub fn latest_utc_sync() -> Option<(u32, u32)> {
     None
 }
 
-/// Read the latest manual / Ferrite Link (`CLOCK 0x63` or `0 6 6`) UTC anchor `(unix_sec, 2 kHz tick)`.
+/// Record a sub-second-aligned Ferrite Link (`CLOCK 0x63`) UTC anchor immediately on packet receipt.
+pub fn set_link_utc(u: u32) {
+    MANUAL_UTC_UNIX.store(u, Relaxed);
+    MANUAL_UTC_TICK.store(Instant::now().as_ticks() as u32, Relaxed);
+}
+
+/// Read the latest Ferrite Link (`CLOCK 0x63`) UTC anchor `(unix_sec, 2 kHz tick)`.
 pub fn latest_manual_utc() -> Option<(u32, u32)> {
     let u = MANUAL_UTC_UNIX.load(Relaxed);
     let t = MANUAL_UTC_TICK.load(Relaxed);
@@ -524,11 +530,10 @@ impl GpsUi {
         }
         dev.gps_phase = GpsPhase::unpack(GPS_PHASE.load(Relaxed));
         // GPS-23: a clock set by hand runs from now; GPS time takes over when it comes, while 0 6 6 says GPS.
+        // Note: minute-only `0 6 6` hand-set clock does NOT arm `MANUAL_UTC_*` (only sub-second `CLOCK 0x63` does).
         if let Some(u) = app.take_clock_set() {
             self.clock = Some((u, now));
             self.store_time = 0;
-            MANUAL_UTC_UNIX.store(u, Relaxed);
-            MANUAL_UTC_TICK.store(Instant::now().as_ticks() as u32, Relaxed);
         }
         let set = app.settings();
         // GPS-7: GPS time sets the clock while "from GPS" is on; the clock keeps running from it after.

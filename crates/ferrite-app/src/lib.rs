@@ -434,6 +434,9 @@ pub struct App {
     want_reset: bool,
     /// A clock set by hand (GPS-23), UTC seconds, for the clock's owner to take ([`App::take_clock_set`]).
     clock_set: Option<u32>,
+    /// Sub-second-aligned UTC clock set over Ferrite Link (`CLOCK 0x63`), taken immediately by the UI loop
+    /// so RAD950 gets sub-50 ms timing without waiting for the 1 Hz GPS poll (and distinct from minute-only `0 6 6`).
+    clock_link_set: Option<u32>,
     /// From the last snapshot: slots receiving, scanning, skipped by the relay rule.
     rx_mask: u8,
     scan_mask: u8,
@@ -594,6 +597,7 @@ impl App {
             strip_paused: false,
             want_reset: false,
             clock_set: None,
+            clock_link_set: None,
             rx_mask: 0,
             scan_mask: 0,
             update_told: false,
@@ -1141,9 +1145,21 @@ impl App {
         self.clock_set = Some(utc);
     }
 
+    /// The clock set over Ferrite Link (`CLOCK 0x63`): updates both the display clock (`clock_set`)
+    /// and the sub-second RAD950 UTC anchor (`clock_link_set`).
+    pub(crate) fn set_clock_by_link(&mut self, utc: u32) {
+        self.clock_set = Some(utc);
+        self.clock_link_set = Some(utc);
+    }
+
     /// A clock set by hand since the last call ([`App::set_clock_by_hand`]).
     pub fn take_clock_set(&mut self) -> Option<u32> {
         self.clock_set.take()
+    }
+
+    /// A clock set via Ferrite Link (`CLOCK 0x63`) since the last call.
+    pub fn take_clock_link_set(&mut self) -> Option<u32> {
+        self.clock_link_set.take()
     }
 
     /// The mail badge's count (INBOX-3.1): unread messages to us and unread pages (DEC-22).

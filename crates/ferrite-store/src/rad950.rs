@@ -227,6 +227,10 @@ pub struct Rad950Journal {
     pub torn_skipped: u16,
     /// Bitmask of worked Maidenhead fields (`18 * 18 = 324` bits in `11 * 32 = 352` bits).
     pub field_mask: [u32; 11],
+    /// Best RX / TX SNR across all valid contacts in flash.
+    pub best_rx_snr: i8,
+    pub best_tx_snr: i8,
+    pub has_snr: bool,
 }
 
 impl Default for Rad950Journal {
@@ -242,6 +246,9 @@ impl Rad950Journal {
             next_idx: 0,
             torn_skipped: 0,
             field_mask: [0; 11],
+            best_rx_snr: i8::MIN,
+            best_tx_snr: i8::MIN,
+            has_snr: false,
         }
     }
 
@@ -278,6 +285,14 @@ impl Rad950Journal {
             if let Some(c) = Rad950Contact::decode(&buf, (idx + 1) as u32) {
                 j.count = j.count.saturating_add(1);
                 j.mark_field(&c.peer_grid);
+                if !j.has_snr {
+                    j.best_rx_snr = c.rx_snr_db;
+                    j.best_tx_snr = c.tx_snr_db;
+                    j.has_snr = true;
+                } else {
+                    j.best_rx_snr = j.best_rx_snr.max(c.rx_snr_db);
+                    j.best_tx_snr = j.best_tx_snr.max(c.tx_snr_db);
+                }
             } else {
                 j.torn_skipped = j.torn_skipped.saturating_add(1);
             }
@@ -320,6 +335,14 @@ impl Rad950Journal {
         self.next_idx = (slot_idx + 1) as u16;
         self.count = self.count.saturating_add(1);
         self.mark_field(&contact.peer_grid);
+        if !self.has_snr {
+            self.best_rx_snr = contact.rx_snr_db;
+            self.best_tx_snr = contact.tx_snr_db;
+            self.has_snr = true;
+        } else {
+            self.best_rx_snr = self.best_rx_snr.max(contact.rx_snr_db);
+            self.best_tx_snr = self.best_tx_snr.max(contact.tx_snr_db);
+        }
         Ok(AppendOutcome::Saved((slot_idx + 1) as u32))
     }
 

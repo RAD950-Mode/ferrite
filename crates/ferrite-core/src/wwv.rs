@@ -97,6 +97,7 @@ pub struct WwvReceiver {
     car_idx: u16,
     car_decim: u8,
     carrier_hz_ema: u32,
+    carrier_hits: u8,
     carrier_locked: bool,
 }
 
@@ -121,6 +122,7 @@ impl WwvReceiver {
             car_idx: 0,
             car_decim: 0,
             carrier_hz_ema: 0,
+            carrier_hits: 0,
             carrier_locked: false,
         }
     }
@@ -302,6 +304,7 @@ impl WwvReceiver {
         }
         let avg_p = (sum_p - best_p).max(1.0) / (n_bins.saturating_sub(1).max(1) as f32);
         if best_p < avg_p * 10.0 || best_p < 1e6 {
+            self.carrier_hits = 0;
             return;
         }
 
@@ -324,13 +327,25 @@ impl WwvReceiver {
         let delta = if denom < -1.0 { (0.5 * (pm - pp) / denom).clamp(-0.5, 0.5) * 5.0 } else { 0.0 };
         let est_hz = (fine_hz as f32 + delta).clamp(250.0, 2150.0);
         let q4 = (est_hz * 16.0 + 0.5) as u32;
-        if !self.carrier_locked || self.carrier_hz_ema == 0 {
+        if self.carrier_hz_ema == 0 {
             self.carrier_hz_ema = q4;
+            self.carrier_hits = 1;
         } else {
-            // Smooth 75% old + 25% new (tracks gently, rejects transient voice announcements)
-            self.carrier_hz_ema = (self.carrier_hz_ema * 3 + q4 + 2) >> 2;
+            let prev_hz = (self.carrier_hz_ema + 8) >> 4;
+            let cur_hz = (q4 + 8) >> 4;
+            if prev_hz.abs_diff(cur_hz) <= 40 {
+                // Consistent carrier across consecutive seconds: smooth 75% old + 25% new.
+                self.carrier_hz_ema = (self.carrier_hz_ema * 3 + q4 + 2) >> 2;
+                self.carrier_hits = self.carrier_hits.saturating_add(1);
+                if self.carrier_hits >= 2 {
+                    self.carrier_locked = true;
+                }
+            } else {
+                // Frequency jumped (e.g. QRM spike or retune): re-seed without locking on 1 hit.
+                self.carrier_hz_ema = q4;
+                self.carrier_hits = 1;
+            }
         }
-        self.carrier_locked = true;
     }
 
     fn evaluate_comb(&mut self) -> u16 {

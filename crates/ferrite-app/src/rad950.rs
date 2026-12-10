@@ -349,6 +349,9 @@ pub struct MemRad950Store {
     total_count: u16,
     cap: u16,
     field_mask: [u32; 11],
+    journal_best_rx: i8,
+    journal_best_tx: i8,
+    journal_has_snr: bool,
 }
 
 impl Default for MemRad950Store {
@@ -365,6 +368,9 @@ impl MemRad950Store {
             total_count: 0,
             cap: FLASH_LOG_CAP,
             field_mask: [0; 11],
+            journal_best_rx: i8::MIN,
+            journal_best_tx: i8::MIN,
+            journal_has_snr: false,
         }
     }
 
@@ -372,10 +378,25 @@ impl MemRad950Store {
         self.cap = cap;
     }
 
-    /// Synchronize the true SPI flash journal count and full worked-field bitmask on mount.
-    pub fn sync_from_journal(&mut self, total_count: u16, field_mask: [u32; 11]) {
+    /// Synchronize the true SPI flash journal count, full worked-field bitmask, and all-time best SNRs on mount.
+    pub fn sync_from_journal(
+        &mut self,
+        total_count: u16,
+        field_mask: [u32; 11],
+        best_rx: i8,
+        best_tx: i8,
+        has_snr: bool,
+    ) {
         self.total_count = total_count.max(self.len);
         self.field_mask = field_mask;
+        self.journal_best_rx = best_rx;
+        self.journal_best_tx = best_tx;
+        self.journal_has_snr = has_snr;
+    }
+
+    /// Number of recent contacts cached in RAM for on-radio Log browsing.
+    pub fn cached_len(&self) -> u16 {
+        self.len
     }
 
     /// Classify a heard peer's worked status and New Grid / New Band Grid award against the saved log.
@@ -546,6 +567,21 @@ impl Rad950Store for MemRad950Store {
             }
             if !seen_grid {
                 st.unique_grids = st.unique_grids.saturating_add(1);
+            }
+        }
+        if today_utc_day.is_none() && self.total_count > st.contacts {
+            st.contacts = self.total_count;
+            let field_cnt: u16 = self.field_mask.iter().map(|w| w.count_ones() as u16).sum();
+            st.unique_grids = st.unique_grids.max(field_cnt);
+            if self.journal_has_snr {
+                if !st.has_snr {
+                    st.best_rx_snr = self.journal_best_rx;
+                    st.best_tx_snr = self.journal_best_tx;
+                    st.has_snr = true;
+                } else {
+                    st.best_rx_snr = st.best_rx_snr.max(self.journal_best_rx);
+                    st.best_tx_snr = st.best_tx_snr.max(self.journal_best_tx);
+                }
             }
         }
         if !st.has_snr {
@@ -1090,6 +1126,8 @@ pub struct Rad950Host {
     pub wwv_active: bool,
     /// Selected index into `ferrite_core::wwv::WWV_PRESETS`.
     pub wwv_preset: u8,
+    /// Incremented whenever WWV Freq Cal or preset changes so the DSP task resets `WwvReceiver` cleanly.
+    pub wwv_gen: u8,
     /// Latest 1 Hz status from `WwvReceiver`.
     pub wwv_status: Option<ferrite_core::wwv::WwvStatus>,
     /// 2 kHz HEXT tick of the locked WWV/CHU `:00` minute edge (`0` = unlocked).
@@ -1185,6 +1223,39 @@ impl Default for Rad950Host {
     }
 }
 
+/// Human-readable notice for a non-zero `RAD950_TX_DONE` completion code (`100 + Refusal` or `200 + Refusal`).
+fn tx_err_notice(code: u8) -> &'static [u8] {
+    let r = if code >= 200 {
+        Some(code - 200)
+    } else if code >= 100 {
+        Some(code - 100)
+    } else {
+        None
+    };
+    if let Some(why) = r {
+        return match why {
+            0 => b"TX: Out of band",
+            1 => b"TX: Not calibrated",
+            2 | 9 => b"TX: RX-only freq",
+            3 => b"TX: Channel busy",
+            4 => b"TX: Low battery",
+            5 => b"TX: Cal/MCU locked",
+            7 => b"TX: Set callsign",
+            8 => b"TX: RX-only build",
+            10 => b"TX: Stop repeater",
+            15 | 16 => b"TX: Release PTT",
+            17 => b"TX: Cooling down",
+            _ => b"TX refused",
+        };
+    }
+    match code {
+        4 => b"TX: Release PTT",
+        6 => b"TX: Not calibrated",
+        3 | 5 | 7 | 8 => b"TX: Radio locked",
+        _ => b"TX aborted",
+    }
+}
+
 impl Rad950Host {
     pub const fn new() -> Self {
         let profile = Rad950Profile::new();
@@ -1212,6 +1283,7 @@ impl Rad950Host {
             ota_sync: OtaSlotSync::new(),
             wwv_active: false,
             wwv_preset: 0,
+            wwv_gen: 0,
             wwv_status: None,
             wwv_anchor_tick: 0,
             wwv_anchor_sec: 60_000,
@@ -1287,6 +1359,7 @@ impl Rad950Host {
         self.freq_offset_warn = false;
         self.unacked_tx_count = 0;
         self.profile_dirty = true;
+        self.wwv_gen = self.wwv_gen.wrapping_add(1);
         Some(ppm)
     }
 
@@ -1706,6 +1779,12 @@ impl Rad950Host {
     }
 
     pub fn on_tx_done(&mut self, ok: bool) {
+        self.on_tx_done_code(if ok { 0 } else { 99 });
+    }
+
+    pub fn on_tx_done_code(&mut self, code: u8) {
+        let ok = code == 0;
+        self.last_tx_err = code;
         self.tx_in_flight = false;
         self.tx_frame_kind = 0;
         if self.last_slot != u32::MAX && self.last_slot != self.tx_slot {
@@ -1748,7 +1827,7 @@ impl Rad950Host {
             }
         } else {
             self.engine.on_tx_missed_deadline(slot);
-            self.set_notice(b"TX aborted");
+            self.set_notice(tx_err_notice(code));
         }
     }
 
@@ -2232,7 +2311,7 @@ mod tests {
         assert_eq!(newest[0].unwrap().seq, 20);
         assert_eq!(newest[1].unwrap().seq, 19);
         // Journal sync at FLASH_LOG_CAP marks full and blocks further saves.
-        s.sync_from_journal(FLASH_LOG_CAP, *s.field_mask());
+        s.sync_from_journal(FLASH_LOG_CAP, *s.field_mask(), 12, 8, true);
         assert!(s.is_full());
         let mut extra = SavedContact::EMPTY;
         extra.peer_id[..4].copy_from_slice(b"N6RO");

@@ -889,6 +889,10 @@ async fn ui_loop(lcd: &mut Screen, boot: BootOut) {
             // PWR-26.15: an idle link (no bytes, no session, nothing waiting) once a second
             if fed || house || ports.busy() || ports.live(&app, now_ms()) {
                 ports.poll(&mut app, store, &dev, &live, now_ms(), &mut Out(&TERM_OUT, cable_free), &mut Out(&BT_OUT, true));
+                // Stamp sub-second `CLOCK 0x63` anchor immediately on receipt (zero 1 Hz `GpsUi::poll` lag!).
+                if let Some(u) = app.take_clock_link_set() {
+                    crate::tasks::gps::set_link_utc(u);
+                }
             }
             if cable_free {
                 crate::hal::uart::tx_ring(crate::report::UART_CPS, &TERM_OUT); // decision 290: the interrupt sends it
@@ -1804,7 +1808,13 @@ fn rad950_mount_flash(store: &crate::store::Store, app: &mut App) -> ferrite_sto
                     };
                     let _ = h.store.save_contact(&sc);
                 }
-                h.store.sync_from_journal(journal.count, journal.field_mask);
+                h.store.sync_from_journal(
+                    journal.count,
+                    journal.field_mask,
+                    journal.best_rx_snr,
+                    journal.best_tx_snr,
+                    journal.has_snr,
+                );
                 h.log_full = journal.is_full();
             }
         }
@@ -1912,13 +1922,13 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
 
     let open = app.rad950_open();
     let mode60 = app.rad950_mode60();
-    let (wwv_on, wwv_preset) = app
+    let (wwv_on, wwv_preset, wwv_gen) = app
         .rad950_host()
-        .map_or((false, 0u8), |h| (h.wwv_active, h.wwv_preset));
+        .map_or((false, 0u8, 0u8), |h| (h.wwv_active, h.wwv_preset, h.wwv_gen));
     let dec_tag: u8 = if !open {
         0
     } else if wwv_on {
-        10 + wwv_preset
+        10u8.wrapping_add(wwv_preset & 7).wrapping_add((wwv_gen & 15) << 3)
     } else if mode60 {
         2
     } else {
@@ -1993,7 +2003,12 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
     let mut incoming_chat = false;
     while let Ok(d) = crate::chan::RAD950_RX.try_receive() {
         if let Some(h) = app.rad950_host_mut() {
-            if matches!(h.clock_src, ferrite_app::rad950::ClockSource::None | ferrite_app::rad950::ClockSource::Ota) {
+            if matches!(
+                h.clock_src,
+                ferrite_app::rad950::ClockSource::None
+                    | ferrite_app::rad950::ClockSource::Ota
+                    | ferrite_app::rad950::ClockSource::Manual
+            ) {
                 let cal = h.clock_cal;
                 if h.ota_sync.on_decode(d.time_offset_ms, rx_now_tick, &cal) {
                     h.set_notice(b"OTA clock locked");
@@ -2044,8 +2059,7 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
     #[cfg(feature = "tx")]
     if let Some(code) = crate::chan::RAD950_TX_DONE.try_take() {
         if let Some(h) = app.rad950_host_mut() {
-            h.last_tx_err = code;
-            h.on_tx_done(code == 0);
+            h.on_tx_done_code(code);
         }
     }
 

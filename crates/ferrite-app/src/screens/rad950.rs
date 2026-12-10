@@ -1,4 +1,4 @@
-//! RAD950 10 m weak-signal mode UI (`MENU 0 3 7`):
+//! RAD950 HF weak-signal mode UI (`MENU 0 3 8`):
 //! - **Operate** (`page = 0`): station header, UTC/GPS readiness, heard-stations activity list, Answer / Call CQ / Stop.
 //! - **Active** (`page = 1`): in-progress CQ or QSO with plain-language next action and `Saved` status.
 //! - **Setup** (`page = 2`): callsign, optional prefix/suffix (`1..=15`), GPS/manual grid, USB dial, signed RX offset, TX power, live preview.
@@ -7,7 +7,7 @@ use super::shared::*;
 use super::{Cx, Hints, View};
 use crate::chan::ChannelStore;
 use crate::keys::{KeyEvent, Press};
-use crate::rad950_chat::{ChatDelivery, ChatDraft, ChatPhase};
+use crate::rad950_chat::{ChatDelivery, ChatDraft, ChatEndReason, ChatPhase};
 use crate::rad950::{
     band_label, field_letters, AutoAnswer, ClockSource, CoopLink, CoopRxMode, GridSource, SavedContact, Rad950Store,
     RAD950_DIALS, WF_COLS, WF_ROWS,
@@ -53,15 +53,53 @@ const TOP_Y: i32 = w::SBAR_H;
 /// for top-encoder band switching on Operate / Active screens.
 const BAND_DIAL_INDICES: [u8; 4] = [8, 6, 4, 0];
 
-fn dial_band_slot(dial: Freq10) -> i32 {
-    if dial < 2_000_000 {
-        0 // 17m
+fn dial_band_slot(dial: Freq10) -> Option<i32> {
+    if dial < 1_800_000 {
+        None // 40m / 20m RX-only bands (not in the 4-band TX cycle)
+    } else if dial < 2_000_000 {
+        Some(0) // 17m
     } else if dial < 2_300_000 {
-        1 // 15m
+        Some(1) // 15m
     } else if dial < 2_650_000 {
-        2 // 12m
+        Some(2) // 12m
     } else {
-        3 // 10m
+        Some(3) // 10m
+    }
+}
+
+fn step_rad950_band(app: &mut App, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    if app.rad950_host().is_some_and(|h| h.chat.is_open()) {
+        app.show_toast(b"Chat active", b"End chat before QSY", false);
+        return;
+    }
+    let switched = if let Some(h) = app.rad950_host_mut() {
+        let next = match dial_band_slot(h.profile.dial()) {
+            Some(cur) => (cur + delta).rem_euclid(BAND_DIAL_INDICES.len() as i32) as usize,
+            // From RX-only 40m/20m: +1 steps up to 17m (0), -1 wraps to 10m (3).
+            None => if delta > 0 { 0 } else { BAND_DIAL_INDICES.len() - 1 },
+        };
+        let new_idx = BAND_DIAL_INDICES[next];
+        if h.profile.dial_idx != new_idx {
+            h.profile.dial_idx = new_idx;
+            h.profile_dirty = true;
+            h.sync_engine_config();
+            Some(h.profile.dial())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(dial) = switched {
+        app.rad950_retune();
+        let mut sub = Buf::<20>::new();
+        let _ = uwrite!(sub, "{} ", band_label(dial));
+        push_khz3(&mut sub, dial);
+        let _ = uwrite!(sub, " MHz");
+        app.show_toast(b"RAD950 band", sub.as_bytes(), false);
     }
 }
 
@@ -88,7 +126,7 @@ impl Rad950Scr {
     pub const CHAT_PREVIEW: Self = Self { page: PAGE_CHAT_PREVIEW, sel: 0, top: 0, field: 0, sub: 0 };
 }
 
-/// `MENU 0 3 7`: open RAD950; refused while transmitting or repeating.
+/// `MENU 0 3 8`: open RAD950; refused while transmitting or repeating.
 pub fn open(app: &mut App) -> Screen {
     if app.radio.keyed.is_some() || app.radio.mode == super::activity::Mode::Xb {
         app.show_toast(
@@ -392,29 +430,7 @@ impl View for Rad950Scr {
         }
         // On Operate / Active, turning the top encoder switches between the 4 RAD-950 bands (17m / 15m / 12m / 10m).
         if matches!(self.page, PAGE_OPERATE | PAGE_ACTIVE) {
-            let switched = if let Some(h) = app.rad950_host_mut() {
-                let cur = dial_band_slot(h.profile.dial());
-                let next = (cur + delta).rem_euclid(BAND_DIAL_INDICES.len() as i32) as usize;
-                let new_idx = BAND_DIAL_INDICES[next];
-                if h.profile.dial_idx != new_idx {
-                    h.profile.dial_idx = new_idx;
-                    h.profile_dirty = true;
-                    h.sync_engine_config();
-                    Some(h.profile.dial())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(dial) = switched {
-                app.rad950_retune();
-                let mut sub = Buf::<20>::new();
-                let _ = uwrite!(sub, "{} ", band_label(dial));
-                push_khz3(&mut sub, dial);
-                let _ = uwrite!(sub, " MHz");
-                app.show_toast(b"RAD950 band", sub.as_bytes(), false);
-            }
+            step_rad950_band(app, delta);
             return;
         }
         let k = if delta > 0 { Key::Down } else { Key::Up };
@@ -528,17 +544,40 @@ impl View for Rad950Scr {
 
     fn hints(self, app: &App) -> Hints {
         match self.page {
-            PAGE_OPERATE => Hints::new(&[("OK", "Answer"), ("1", "CQ"), ("#", "Menu")]),
+            PAGE_OPERATE => {
+                if app.rad950_host().is_some_and(|h| h.chat.is_open()) {
+                    Hints::new(&[("OK", "Chat"), ("#", "Menu"), ("0", "Stop")])
+                } else if app.rad950_host().is_some_and(|h| !matches!(h.engine.mode(), OpMode::Monitor)) {
+                    Hints::new(&[("0", "Stop"), ("#", "Menu"), (ARROWS_LR, "Band")])
+                } else {
+                    Hints::new(&[("OK", "Answer"), ("1", "CQ"), ("#", "Menu")])
+                }
+            }
             PAGE_ACTIVE => {
+                let is_mon = app.rad950_host().is_some_and(|h| matches!(h.engine.mode(), OpMode::Monitor));
                 if app.rad950_host().is_some_and(|h| h.saved_ack && h.last_qso.is_some()) {
-                    Hints::new(&[("2", "Chat"), ("0", "Stop"), ("BACK", "List")])
+                    if is_mon {
+                        Hints::new(&[("2", "Chat"), ("*", "Setup"), ("BACK", "List")])
+                    } else {
+                        Hints::new(&[("2", "Chat"), ("0", "Stop"), ("BACK", "List")])
+                    }
                 } else if app.rad950_host().is_some_and(|h| !h.utc_ready()) {
-                    Hints::new(&[("0", "Stop"), ("#", "Menu"), ("BACK", "List")])
+                    if is_mon {
+                        Hints::new(&[("#", "Menu"), ("*", "Setup"), ("BACK", "List")])
+                    } else {
+                        Hints::new(&[("0", "Stop"), ("#", "Menu"), ("BACK", "List")])
+                    }
+                } else if is_mon {
+                    Hints::new(&[("*", "Setup"), ("#", "Menu"), ("BACK", "List")])
                 } else {
                     Hints::new(&[("0", "Stop"), ("*", "Setup"), ("BACK", "List")])
                 }
             }
-            PAGE_SETUP => Hints::new(&[(ARROWS_LR, "Change"), ("BACK", "Done")]),
+            PAGE_SETUP => match self.sel {
+                0 | 1 | 4 => Hints::new(&[("OK", "Edit"), ("BACK", "Done")]),
+                17 => Hints::new(&[("OK", "Open"), ("BACK", "Done")]),
+                _ => Hints::new(&[(ARROWS_LR, "Change"), ("BACK", "Done")]),
+            },
             PAGE_LOG => Hints::new(&[("OK", "Detail"), ("BACK", "Back")]),
             PAGE_LOG_DETAIL => Hints::new(&[("BACK", "Log")]),
             PAGE_STATS => Hints::new(&[(ARROWS_LR, "Scope"), ("BACK", "Back")]),
@@ -565,9 +604,15 @@ impl View for Rad950Scr {
                 Hints::new(&[("OK", "Select"), ("BACK", "Back")])
             }
             PAGE_CHAT_PREVIEW => Hints::new(&[("OK", "Send"), ("BACK", "Back")]),
-            PAGE_DISTRESS => Hints::new(&[(ARROWS_LR, "Change"), ("OK", "Send"), ("BACK", "Cancel")]),
+            PAGE_DISTRESS => {
+                if self.field == 1 {
+                    Hints::new(&[("PTT x3", "Hold"), ("BACK", "Cancel")])
+                } else {
+                    Hints::new(&[(ARROWS_LR, "Change"), ("OK", "Confirm"), ("BACK", "Cancel")])
+                }
+            }
             PAGE_RENDEZVOUS => Hints::new(&[("OK", "Toggle"), ("1-4", "Bands"), ("BACK", "Back")]),
-            PAGE_WWV_SYNC => Hints::new(&[("OK", "Freq Cal"), ("UP/DN", "Station"), ("BACK", "Back")]),
+            PAGE_WWV_SYNC => Hints::new(&[("OK", "Freq Cal"), ("PF1", "Mon"), ("BACK", "Back")]),
             _ => Hints::new(&[("BACK", "Back")]),
         }
     }
@@ -603,7 +648,19 @@ impl Rad950Scr {
                     }
                 }
             }
+            Key::Left => {
+                step_rad950_band(app, -1);
+                return;
+            }
+            Key::Right => {
+                step_rad950_band(app, 1);
+                return;
+            }
             Key::Menu => {
+                if app.rad950_host().is_some_and(|h| h.chat.is_open()) {
+                    app.screen = Screen::Rad950(Rad950Scr::CHAT);
+                    return;
+                }
                 if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
                     app.show_toast(b"Coop Capture", b"RX only mode", false);
                     return;
@@ -611,9 +668,12 @@ impl Rad950Scr {
                 if let Some(row) = rows.get(self.sel as usize).filter(|_| (self.sel as usize) < n) {
                     let peer = row.peer;
                     let mut same_call = false;
+                    let mut rx_only_band = false;
                     let mut need_utc = false;
                     if let Some(h) = app.rad950_host_mut() {
-                        if peer == h.engine.config().my_call {
+                        if !crate::rad950::is_tx_allowed_dial(h.active_dial()) {
+                            rx_only_band = true;
+                        } else if peer == h.engine.config().my_call {
                             same_call = true;
                         } else {
                             let raw = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
@@ -624,18 +684,27 @@ impl Rad950Scr {
                             need_utc = !h.utc_ready();
                         }
                     }
+                    if rx_only_band {
+                        app.show_toast(b"RX Only Band", b"20m/40m RX-only on RT-950", false);
+                        return;
+                    }
                     if same_call {
                         app.show_toast(b"Same Callsign", b"Need 2 diff calls to QSO", false);
                         return;
                     }
                     if need_utc {
-                        app.show_toast(b"Need UTC to TX", b"GPS, OTA RX, or WWV sync", false);
+                        app.show_toast(b"Need UTC to TX", b"GPS, WWV, OTA, or Console", false);
                     }
                     app.screen = Screen::Rad950(Rad950Scr::ACTIVE);
                     return;
                 }
+                app.show_toast(b"No stations", b"Listening for CQ", false);
             }
             Key::Digit(1) => {
+                if app.rad950_host().is_some_and(|h| h.chat.is_open()) {
+                    app.show_toast(b"Chat active", b"End chat before CQ", false);
+                    return;
+                }
                 if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
                     app.show_toast(b"Coop Capture", b"RX only mode", false);
                     return;
@@ -666,13 +735,19 @@ impl Rad950Scr {
                     return;
                 }
                 if need_utc {
-                    app.show_toast(b"Need UTC to TX", b"GPS, OTA RX, or WWV sync", false);
+                    app.show_toast(b"Need UTC to TX", b"GPS, WWV, OTA, or Console", false);
                 }
                 app.screen = Screen::Rad950(Rad950Scr::ACTIVE);
                 return;
             }
             Key::Digit(0) => {
+                let mut open_ending_chat = false;
                 if let Some(h) = app.rad950_host_mut() {
+                    if h.chat.is_open() {
+                        let was_active = h.chat.phase == ChatPhase::Active && !h.chat.pending_end_qsy;
+                        h.chat.end_chat();
+                        open_ending_chat = was_active && h.chat.pending_end_qsy;
+                    }
                     h.engine.stop_session();
                     h.pending_tx = None;
                     h.tx_frame_kind = 0;
@@ -680,6 +755,10 @@ impl Rad950Scr {
                     h.auto_answer = AutoAnswer::Off;
                 }
                 app.out.push(RadioCmd::Rad950Abort);
+                if open_ending_chat {
+                    app.screen = Screen::Rad950(Rad950Scr::CHAT);
+                    return;
+                }
             }
             Key::Digit(2) => {
                 if let Some(h) = app.rad950_host_mut() {
@@ -923,10 +1002,11 @@ impl Rad950Scr {
         let mut rx_distress = None;
         let mut tx_now = tx_active;
         let mut spk_monitor = false;
+        let mut chat_open = false;
         if let Some(h) = app.rad950_host() {
             id_len = h.profile.format_identity(&mut id_buf);
             (grid_bytes, grid_src) = h.profile.effective_grid(h.gps_grid);
-            dial = h.profile.dial();
+            dial = h.active_dial();
             utc_ok = h.utc_ready();
             clock_src = h.clock_src;
             has_pnt = h.has_pnt();
@@ -935,6 +1015,7 @@ impl Rad950Scr {
             coop_link = h.profile.coop_link;
             tx_now |= h.tx_in_flight;
             spk_monitor = h.spk_monitor;
+            chat_open = h.chat.is_open();
             mode_tag = match h.engine.mode() {
                 OpMode::Monitor => 0,
                 OpMode::AutoCq { parity } => 1 + parity as u32,
@@ -958,6 +1039,7 @@ impl Rad950Scr {
             .n(rx_ready as u32)
             .n(tx_now as u32)
             .n(spk_monitor as u32)
+            .n(chat_open as u32)
             .n(rssi as u32)
             .n(loading as u32)
             .n(mode_tag)
@@ -1042,7 +1124,9 @@ impl Rad950Scr {
                     let _ = uwrite!(line2, "{}{}", st, utc_s);
                     let col = if !ssb_ok { RED } else if tx_now { AMBER } else if gps_ok && rx_ready { GREEN } else { AMBER };
                     lcd.text4(8, y0 + 35, line2.as_bytes(), &UI_12, col, BG);
-                    if coop_rx == CoopRxMode::Capture {
+                    if chat_open {
+                        lcd.text4(W - 44, y0 + 35, b"CHAT", &UI_12B, CYAN, BG);
+                    } else if coop_rx == CoopRxMode::Capture {
                         let badge: &[u8] = match coop_link {
                             CoopLink::Usb => b"COOP USB",
                             CoopLink::Bluetooth => b"COOP BT",
@@ -1176,7 +1260,7 @@ impl Rad950Scr {
         }
 
         // 3. My Activity pane (`y = 228..282`): operating status + last logged QSO.
-        let (qso_count, op_mode, target_raw, notice_buf, notice_len, last_qso) =
+        let (qso_count, op_mode, target_raw, notice_buf, notice_len, last_qso, chat_peer_raw) =
             if let Some(h) = app.rad950_host() {
                 (
                     h.store.count(),
@@ -1185,19 +1269,25 @@ impl Rad950Scr {
                     h.notice,
                     h.notice_len as usize,
                     h.last_qso,
+                    if h.chat.is_open() { h.chat.peer.raw() } else { 0 },
                 )
             } else {
-                (0, OpMode::Monitor, 0, [0; 28], 0, None)
+                (0, OpMode::Monitor, 0, [0; 28], 0, None, 0)
             };
-        let mode_tag: &[u8] = match op_mode {
-            OpMode::Monitor => b"MON",
-            OpMode::AutoCq { .. } => b"CQ",
-            OpMode::Pounce => b"QSO",
+        let mode_tag: &[u8] = if chat_open {
+            b"CHAT"
+        } else {
+            match op_mode {
+                OpMode::Monitor => b"MON",
+                OpMode::AutoCq { .. } => b"CQ",
+                OpMode::Pounce => b"QSO",
+            }
         };
         let my_h = Mix::new()
             .n(qso_count as u32)
             .b(mode_tag)
             .n(target_raw)
+            .n(chat_peer_raw)
             .n(tx_now as u32)
             .n(utc_ok as u32)
             .n(ssb_ok as u32)
@@ -1219,9 +1309,20 @@ impl Rad950Scr {
                 );
                 lcd.text4(W - 84, y + 11, mb.as_bytes(), &UI_12, if tx_now { RED } else { TEXT }, 0x18E5);
 
-                // Line 1: Active notice or current TX/CQ/Monitor state
+                // Line 1: Active notice or current Chat/TX/CQ/Monitor state
                 if notice_len > 0 {
                     lcd.text4(6, y + 30, &notice_buf[..notice_len], &UI_12, AMBER, BG);
+                } else if chat_open {
+                    let mut cl = Buf::<32>::new();
+                    if let Some(peer) = Callsign::from_raw(chat_peer_raw).filter(|_| chat_peer_raw != 0) {
+                        let mut cb = [0u8; 6];
+                        let cn = peer.decode(&mut cb);
+                        let cs = core::str::from_utf8(&cb[..cn]).unwrap_or("?");
+                        let _ = uwrite!(cl, "Chat w/ {} (OK=Return)", cs);
+                    } else {
+                        let _ = uwrite!(cl, "Chat active (OK=Return)");
+                    }
+                    lcd.text4(6, y + 30, cl.as_bytes(), &UI_12, CYAN, BG);
                 } else {
                     let mut st_line = Buf::<32>::new();
                     match op_mode {
@@ -1474,13 +1575,34 @@ impl Rad950Scr {
                 }
                 if saved_ack {
                     use crate::rad950::GridAward;
-                    let award = app.rad950_host().map_or(GridAward::None, |h| h.last_qso_award);
-                    let (msg, col): (&[u8], u16) = match award {
-                        GridAward::NewGrid => (b"Saved - NEW GRID!", AMBER),
-                        GridAward::NewBandGrid => (b"Saved - NEW BAND GRID!", CYAN),
-                        GridAward::None => (b"Saved to flash log", GREEN),
+                    let (award, q_peer) = app
+                        .rad950_host()
+                        .map_or((GridAward::None, None), |h| (h.last_qso_award, h.last_qso.map(|q| q.peer)));
+                    let mut sb = Buf::<32>::new();
+                    let col = match award {
+                        GridAward::NewGrid => AMBER,
+                        GridAward::NewBandGrid => CYAN,
+                        GridAward::None => GREEN,
                     };
-                    lcd.text4(10, y0 + 122, msg, &UI_14, col, BG);
+                    if let Some(p) = q_peer {
+                        let mut cb = [0u8; 6];
+                        let cn = p.decode(&mut cb);
+                        let cs = core::str::from_utf8(&cb[..cn]).unwrap_or("?");
+                        match award {
+                            GridAward::NewGrid => {
+                                let _ = uwrite!(sb, "NEW GRID {} (2=Chat)", cs);
+                            }
+                            GridAward::NewBandGrid => {
+                                let _ = uwrite!(sb, "NEW BND {} (2=Chat)", cs);
+                            }
+                            GridAward::None => {
+                                let _ = uwrite!(sb, "Saved {} (2=Chat)", cs);
+                            }
+                        }
+                    } else {
+                        let _ = uwrite!(sb, "Saved to flash log");
+                    }
+                    lcd.text4(10, y0 + 122, sb.as_bytes(), &UI_14, col, BG);
                 }
                 if let Some(host) = app.rad950_host() {
                     let nb = host.notice_bytes();
@@ -1652,7 +1774,17 @@ impl Rad950Scr {
                 if let Some(h) = app.rad950_host_mut() {
                     h.log_grid_filter = None;
                 }
-                app.screen = Screen::Rad950(Rad950Scr::OPERATE);
+                if (self.field & 0x8000) != 0 {
+                    app.screen = Screen::Rad950(Rad950Scr {
+                        page: PAGE_GRIDS_FIELD,
+                        field: self.field & 0x7FFF,
+                        sub: self.sub,
+                        sel: 0,
+                        top: 1,
+                    });
+                } else {
+                    app.screen = Screen::Rad950(Rad950Scr::OPERATE);
+                }
                 return;
             }
             Key::Up if total > 0 => {
@@ -1764,7 +1896,13 @@ impl Rad950Scr {
                 if let Some(h) = app.rad950_host_mut() {
                     h.log_grid_filter = Some(g4);
                 }
-                app.screen = Screen::Rad950(Rad950Scr::LOG);
+                app.screen = Screen::Rad950(Rad950Scr {
+                    page: PAGE_LOG,
+                    sel: 0,
+                    top: 0,
+                    field: self.field | 0x8000,
+                    sub: self.sub,
+                });
                 return;
             }
             _ => {}
@@ -1775,14 +1913,15 @@ impl Rad950Scr {
 
     fn draw_log(self, app: &mut App, lcd: &mut impl Panel) {
         let mut page = [None; LOG_ROWS];
-        let (n, count, full, filter) = if let Some(h) = app.rad950_host() {
+        let (n, count, cached, full, filter) = if let Some(h) = app.rad950_host() {
             let n = h.store.read_newest(self.top as u16, h.log_grid_filter, &mut page);
-            (n, h.store.count(), h.store.is_full(), h.log_grid_filter)
+            (n, h.store.count(), h.store.cached_len(), h.store.is_full(), h.log_grid_filter)
         } else {
-            (0, 0, false, None)
+            (0, 0, 0, false, None)
         };
         let th = Mix::new()
             .n(count as u32)
+            .n(cached as u32)
             .n(full as u32)
             .b(&filter.unwrap_or(*b"----"))
             .get();
@@ -1796,6 +1935,8 @@ impl Rad950Scr {
                     let _ = uwrite!(head, "Log grid {} ({})", gs, n);
                 } else if full {
                     let _ = uwrite!(head, "Log FULL ({} saved)", count);
+                } else if count > cached {
+                    let _ = uwrite!(head, "Saved: {} (latest {})", count, cached);
                 } else {
                     let _ = uwrite!(head, "Saved contacts: {}", count);
                 }
@@ -2303,7 +2444,9 @@ impl Rad950Scr {
                 app.show_toast(b"RAD950", b"Tuned to reminder", false);
                 return;
             }
-            Key::Up if (self.top as usize) + 3 < count => self.top += 1,
+            Key::Up if (self.top as usize) + (if has_offer || has_move || has_rem { 2 } else { 3 }) < count => {
+                self.top += 1;
+            }
             Key::Down if self.top > 0 => self.top -= 1,
             Key::Menu => {
                 if phase == ChatPhase::IncomingInvite {
@@ -2378,10 +2521,13 @@ impl Rad950Scr {
                         return;
                     }
                     _ => {
+                        let mut stay_for_end = false;
                         if let Some(h) = app.rad950_host_mut() {
+                            let was_active = h.chat.phase == ChatPhase::Active && !h.chat.pending_end_qsy;
                             h.chat.end_chat();
+                            stay_for_end = was_active && h.chat.pending_end_qsy;
                         }
-                        app.screen = Screen::Rad950(Rad950Scr::OPERATE);
+                        app.screen = Screen::Rad950(if stay_for_end { Rad950Scr::CHAT } else { Rad950Scr::OPERATE });
                         return;
                     }
                 }
@@ -2540,12 +2686,14 @@ impl Rad950Scr {
         let active_move = h.chat.active_move;
         let saved_rem = h.chat.saved_reminder;
         let ending = h.chat.pending_end_qsy;
+        let end_reason = h.chat.end_reason;
         let chat_dial = h.active_dial();
         let cur_slot = if h.last_slot == u32::MAX { 0 } else { h.last_slot };
 
         let mut th = Mix::new()
             .n(phase as u32)
             .n(ending as u32)
+            .n(end_reason as u32)
             .n(peer.raw())
             .n(secs as u32)
             .n(tx_active as u32)
@@ -2605,10 +2753,20 @@ impl Rad950Scr {
                             let _ = uwrite!(st, "TX in {}s", secs);
                             GREEN
                         }
-                        ChatPhase::Idle => {
-                            let _ = uwrite!(st, "Ended");
-                            DIM
-                        }
+                        ChatPhase::Idle => match end_reason {
+                            ChatEndReason::Declined => {
+                                let _ = uwrite!(st, "Declined");
+                                AMBER
+                            }
+                            ChatEndReason::NoAnswer => {
+                                let _ = uwrite!(st, "No reply");
+                                AMBER
+                            }
+                            _ => {
+                                let _ = uwrite!(st, "Ended");
+                                DIM
+                            }
+                        },
                     };
                     lcd.text4(W - 76, y0 + 16, st.as_bytes(), &UI_12, st_col, BG);
                 }
@@ -2662,12 +2820,16 @@ impl Rad950Scr {
                         max_rows = 2;
                     }
                     if count == 0 {
-                        let msg: &[u8] = if phase == ChatPhase::Inviting {
-                            b"Waiting for peer to accept..."
-                        } else {
-                            b"Connected. Press OK to reply."
+                        let (msg, col): (&[u8], u16) = match phase {
+                            ChatPhase::Inviting => (b"Waiting for peer to accept...", DIM),
+                            ChatPhase::Idle => match end_reason {
+                                ChatEndReason::Declined => (b"Peer declined chat invite.", AMBER),
+                                ChatEndReason::NoAnswer => (b"No answer (invite timed out).", AMBER),
+                                _ => (b"Chat ended.", DIM),
+                            },
+                            _ => (b"Connected. Press OK to reply.", DIM),
                         };
-                        lcd.text4(8, list_y + 26, msg, &UI_12, DIM, BG);
+                        lcd.text4(8, list_y + 26, msg, &UI_12, col, BG);
                     } else {
                         // Auto-scroll pinned to newest messages (`self.top == 0`); Up scrolls back into history.
                         let max_back = count.saturating_sub(max_rows);
@@ -2767,7 +2929,11 @@ impl Rad950Scr {
             let mut val = Buf::<16>::new();
             let label: &[u8] = match i {
                 0 => {
-                    let _ = uwrite!(val, "{} {}C", wx_cond_name(wc.cond), wc.temp_c);
+                    if wc.temp_c != i8::MIN {
+                        let _ = uwrite!(val, "{} {}C", wx_cond_name(wc.cond), wc.temp_c);
+                    } else {
+                        let _ = uwrite!(val, "{}", wx_cond_name(wc.cond));
+                    }
                     b"Weather"
                 }
                 1 => {
@@ -2780,7 +2946,7 @@ impl Rad950Scr {
                 }
                 2 => {
                     push_khz3(&mut val, offer_dial);
-                    b"Schedule QSO"
+                    b"Sked +24h"
                 }
                 3 => {
                     push_khz3(&mut val, offer_dial);
@@ -2993,47 +3159,99 @@ impl Rad950Scr {
     }
 
     fn key_operate_menu(mut self, app: &mut App, k: Key) {
-        const ITEMS: u8 = 8;
+        const MENU_VISIBLE: usize = 8;
+        let chat_open = app.rad950_host().is_some_and(|h| h.chat.is_open());
+        let total: u8 = if chat_open { 12 } else { 11 };
+        let base: u8 = if chat_open { 1 } else { 0 };
         match k {
             Key::Exit => {
                 app.screen = Screen::Rad950(Rad950Scr::OPERATE);
                 return;
             }
-            Key::Up => self.sel = if self.sel == 0 { ITEMS - 1 } else { self.sel - 1 },
-            Key::Down => self.sel = (self.sel + 1) % ITEMS,
-            Key::Menu => {
-                match self.sel {
-                    0 => app.screen = Screen::Rad950(Rad950Scr { page: PAGE_RENDEZVOUS, sel: 0, top: 0, field: 0, sub: 0 }),
-                    1 => app.screen = Screen::Rad950(Rad950Scr::ACTIVE),
-                    2 => app.screen = Screen::Rad950(Rad950Scr::SETUP),
-                    3 => {
-                        if let Some(h) = app.rad950_host_mut() {
-                            h.log_grid_filter = None;
-                        }
-                        app.screen = Screen::Rad950(Rad950Scr::LOG);
-                    }
-                    4 => app.screen = Screen::Rad950(Rad950Scr::GRIDS),
-                    5 => {
-                        if let Some(h) = app.rad950_host_mut() {
-                            h.wwv_preset = 0;
-                            h.wwv_active = true;
-                            h.wwv_status = None;
-                            let dial = h.active_dial();
-                            let corr = h.profile.effective_rx_corr_hz(dial);
-                            app.out.push(RadioCmd::Rad950Rx { dial, rx_corr_hz: corr, on: true });
-                        }
-                        app.screen = Screen::Rad950(Rad950Scr { page: PAGE_WWV_SYNC, sel: 0, top: 0, field: 0, sub: 0 });
-                    }
-                    6 => {
-                        let on = app.rad950_toggle_monitor();
-                        app.show_toast(b"RAD950 Monitor", if on { b"Speaker ON" } else { b"Speaker OFF" }, false);
-                        app.screen = Screen::Rad950(self);
-                    }
-                    _ => {
-                        app.screen = Screen::Rad950(Rad950Scr { page: PAGE_DISTRESS, sel: 0, top: 0, field: 0, sub: 0 });
-                    }
+            Key::Up => {
+                self.sel = if self.sel == 0 { total - 1 } else { self.sel - 1 };
+                if self.sel < self.top {
+                    self.top = self.sel;
+                } else if self.sel as usize >= self.top as usize + MENU_VISIBLE {
+                    self.top = (self.sel as usize + 1 - MENU_VISIBLE) as u8;
                 }
-                return;
+            }
+            Key::Down => {
+                self.sel = (self.sel + 1) % total;
+                if self.sel < self.top {
+                    self.top = self.sel;
+                } else if self.sel as usize >= self.top as usize + MENU_VISIBLE {
+                    self.top = (self.sel as usize + 1 - MENU_VISIBLE) as u8;
+                }
+            }
+            Key::Menu | Key::Left | Key::Right => {
+                if chat_open && self.sel == 0 {
+                    if k == Key::Menu {
+                        app.screen = Screen::Rad950(Rad950Scr::CHAT);
+                        return;
+                    }
+                } else {
+                    let logical = self.sel - base;
+                    // Left/Right only toggles inline settings (Auto-Answer, 60s Mode, Monitor audio).
+                    if k != Key::Menu && !matches!(logical, 6 | 7 | 9) {
+                        app.screen = Screen::Rad950(self);
+                        return;
+                    }
+                    match logical {
+                        0 => app.screen = Screen::Rad950(Rad950Scr { page: PAGE_RENDEZVOUS, sel: 0, top: 0, field: 0, sub: 0 }),
+                        1 => app.screen = Screen::Rad950(Rad950Scr::ACTIVE),
+                        2 => app.screen = Screen::Rad950(Rad950Scr::SETUP),
+                        3 => {
+                            if let Some(h) = app.rad950_host_mut() {
+                                h.log_grid_filter = None;
+                            }
+                            app.screen = Screen::Rad950(Rad950Scr::LOG);
+                        }
+                        4 => app.screen = Screen::Rad950(Rad950Scr::STATS),
+                        5 => app.screen = Screen::Rad950(Rad950Scr::GRIDS),
+                        6 => {
+                            if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
+                                app.show_toast(b"Coop Capture", b"RX only mode", false);
+                            } else if let Some(h) = app.rad950_host_mut() {
+                                h.auto_answer = h.auto_answer.next();
+                                let lbl = h.auto_answer.label();
+                                app.show_toast(b"Auto-Answer", lbl, false);
+                            }
+                            app.screen = Screen::Rad950(self);
+                        }
+                        7 => {
+                            if let Some(h) = app.rad950_host_mut() {
+                                h.profile.mode60 = !h.profile.mode60;
+                                h.engine.stop_session();
+                                h.target_peer = None;
+                                let m60 = h.profile.mode60;
+                                app.show_toast(b"RAD950 Cycle", if m60 { b"60s Weak-Sig" } else { b"10s Standard" }, false);
+                            }
+                            app.screen = Screen::Rad950(self);
+                        }
+                        8 => {
+                            if let Some(h) = app.rad950_host_mut() {
+                                h.wwv_preset = 0;
+                                h.wwv_gen = h.wwv_gen.wrapping_add(1);
+                                h.wwv_active = true;
+                                h.wwv_status = None;
+                                let dial = h.active_dial();
+                                let corr = h.profile.effective_rx_corr_hz(dial);
+                                app.out.push(RadioCmd::Rad950Rx { dial, rx_corr_hz: corr, on: true });
+                            }
+                            app.screen = Screen::Rad950(Rad950Scr { page: PAGE_WWV_SYNC, sel: 0, top: 0, field: 0, sub: 0 });
+                        }
+                        9 => {
+                            let on = app.rad950_toggle_monitor();
+                            app.show_toast(b"RAD950 Monitor", if on { b"Speaker ON" } else { b"Speaker OFF" }, false);
+                            app.screen = Screen::Rad950(self);
+                        }
+                        _ => {
+                            app.screen = Screen::Rad950(Rad950Scr { page: PAGE_DISTRESS, sel: 0, top: 0, field: 0, sub: 0 });
+                        }
+                    }
+                    return;
+                }
             }
             _ => {}
         }
@@ -3041,30 +3259,66 @@ impl Rad950Scr {
     }
 
     fn draw_operate_menu(self, app: &mut App, lcd: &mut impl Panel) {
-        let mon_on = app.rad950_host().is_some_and(|h| h.spk_monitor);
+        const MENU_VISIBLE: usize = 8;
+        let (chat_open, mon_on, auto_ans, mode60) = app.rad950_host().map_or(
+            (false, false, AutoAnswer::Off, false),
+            |h| (h.chat.is_open(), h.spk_monitor, h.auto_answer, h.profile.mode60),
+        );
         let mon_tag: &[u8] = if mon_on { b"ON" } else { b"OFF" };
-        let items: [(&[u8], &[u8]); 8] = [
+        let ans_tag: &[u8] = if auto_ans == AutoAnswer::Off { b"Off" } else { auto_ans.badge() };
+        let cyc_tag: &[u8] = if mode60 { b"60s" } else { b"10s" };
+        let base_items: [(&[u8], &[u8]); 11] = [
             (b"Rendezvous", b"5"),
             (b"Active QSO", b""),
             (b"Setup", b"*"),
             (b"Contact log", b"2"),
+            (b"Statistics", b"3"),
             (b"Worked grids", b"4"),
+            (b"Auto-Answer", ans_tag),
+            (b"Cycle mode", cyc_tag),
             (b"Sync WWV/CHU", b"RF"),
             (b"Monitor audio", mon_tag),
             (b"Send distress...", b"3x PTT"),
         ];
+        let total = if chat_open { 12usize } else { 11usize };
         let y0 = TOP_Y + 4;
         let row_h = 28;
-        for (i, &(label, tag)) in items.iter().enumerate() {
-            let selected = i == self.sel as usize;
-            let rh = Mix::new().n(selected as u32).b(label).b(tag).n(mon_on as u32).get();
-            if app.dirty(R_ROW + i, rh) {
-                let y = y0 + i as i32 * row_h;
+        for slot in 0..MENU_VISIBLE {
+            let idx = self.top as usize + slot;
+            if idx >= total {
+                break;
+            }
+            let (label, tag, is_chat, is_distress, is_on): (&[u8], &[u8], bool, bool, bool) = if chat_open && idx == 0 {
+                (b"Active Chat", b"Open", true, false, true)
+            } else {
+                let li = if chat_open { idx - 1 } else { idx };
+                let (l, t) = base_items[li];
+                let on = (li == 6 && auto_ans != AutoAnswer::Off) || (li == 7 && mode60) || (li == 9 && mon_on);
+                (l, t, false, li == 10, on)
+            };
+            let selected = idx == self.sel as usize;
+            let rh = Mix::new()
+                .n(idx as u32)
+                .n(selected as u32)
+                .b(label)
+                .b(tag)
+                .n(is_on as u32)
+                .get();
+            if app.dirty(R_ROW + slot, rh) {
+                let y = y0 + slot as i32 * row_h;
                 let bg = if selected { BLUE } else { BG };
-                let fg = if selected { BLUE_FG } else if i == 7 { AMBER } else { TEXT };
+                let fg = if selected {
+                    BLUE_FG
+                } else if is_chat {
+                    CYAN
+                } else if is_distress {
+                    AMBER
+                } else {
+                    TEXT
+                };
                 let dim = if selected {
                     BLUE_FG
-                } else if i == 6 && mon_on {
+                } else if is_on {
                     GREEN
                 } else {
                     DIM
@@ -3073,7 +3327,7 @@ impl Rad950Scr {
                 redraw_box!(false, lcd, (0, y, W, row_h, bg), {
                     lcd.text4(8, y + 19, label, &UI_14, fg, bg);
                     if !tag.is_empty() {
-                        lcd.text4(W - 60, y + 19, tag, &UI_12, dim, bg);
+                        lcd.text4(W - 64, y + 19, tag, &UI_12, dim, bg);
                     }
                 });
             }
@@ -3087,6 +3341,7 @@ impl Rad950Scr {
             Key::Exit => {
                 if let Some(h) = app.rad950_host_mut() {
                     h.wwv_active = false;
+                    h.wwv_gen = h.wwv_gen.wrapping_add(1);
                     h.wwv_status = None;
                     let dial = h.active_dial();
                     let corr = h.profile.effective_rx_corr_hz(dial);
@@ -3123,6 +3378,7 @@ impl Rad950Scr {
                     } else {
                         (h.wwv_preset + 1) % n_presets
                     };
+                    h.wwv_gen = h.wwv_gen.wrapping_add(1);
                     h.wwv_status = None;
                     let dial = h.active_dial();
                     let corr = h.profile.effective_rx_corr_hz(dial);

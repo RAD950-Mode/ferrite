@@ -203,6 +203,15 @@ pub struct ActiveMove {
     pub expired: bool,
 }
 
+/// Why the last chat session returned to `Idle` (for clear status copy on the Chat screen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatEndReason {
+    None,
+    Ended,
+    Declined,
+    NoAnswer,
+}
+
 /// Lifecycle state of a RAD950 conversation session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatPhase {
@@ -545,6 +554,8 @@ pub struct ChatState {
     /// Remaining automatic `ChatCtrl::Invite` retries while in `ChatPhase::Inviting` and next retry slot.
     invite_retries: u8,
     invite_next_slot: u32,
+    /// Why the session last transitioned to `Idle` (`Ended`, `Declined`, `NoAnswer`).
+    pub end_reason: ChatEndReason,
     /// Standalone Distress alert & precise location state (takes TX priority over optional chat).
     pub distress: DistressState,
 }
@@ -567,8 +578,18 @@ impl ChatState {
             session_ref: 0,
             my_parity: 0,
             expires_slot: 0,
-            station_card: StationCard::DEFAULT_RT950,
-            weather_card: WeatherCard::DEFAULT,
+            station_card: StationCard {
+                ant: 0,
+                height_m: 127,
+                temp_c: i8::MIN,
+                ..StationCard::DEFAULT_RT950
+            },
+            weather_card: WeatherCard {
+                cond: 1, // Clear
+                temp_c: i8::MIN,
+                wind_kph: 127,
+                wind_dir: 0,
+            },
             about_card: AboutCard::DEFAULT,
             next_seq: 0,
             last_peer_topic: None,
@@ -603,6 +624,7 @@ impl ChatState {
             pending_end_qsy: false,
             invite_retries: 0,
             invite_next_slot: 0,
+            end_reason: ChatEndReason::None,
             distress: DistressState::new(),
         }
     }
@@ -667,6 +689,7 @@ impl ChatState {
         if self.phase == ChatPhase::IncomingInvite {
             self.pending_ctrl = Some(ChatCtrl::Decline);
             self.phase = ChatPhase::Idle;
+            self.end_reason = ChatEndReason::Declined;
         }
     }
 
@@ -687,6 +710,7 @@ impl ChatState {
             self.pending_end_qsy = false;
             self.pending_accept_qsy = false;
             self.phase = ChatPhase::Idle;
+            self.end_reason = ChatEndReason::Ended;
             if was_active {
                 self.pending_retune = true;
             }
@@ -933,6 +957,11 @@ impl ChatState {
             }
         }
         if (self.phase == ChatPhase::Inviting || self.phase == ChatPhase::IncomingInvite) && slot >= self.expires_slot {
+            self.end_reason = if self.phase == ChatPhase::Inviting {
+                ChatEndReason::NoAnswer
+            } else {
+                ChatEndReason::Ended
+            };
             self.phase = ChatPhase::Idle;
             self.pending_ctrl = None;
             self.invite_retries = 0;
@@ -970,6 +999,7 @@ impl ChatState {
             // End control already sent or cleared; ensure we return to calling dial cleanly.
             self.pending_end_qsy = false;
             self.phase = ChatPhase::Idle;
+            self.end_reason = ChatEndReason::Ended;
             self.pending_retune = true;
             return None;
         }
@@ -1024,6 +1054,7 @@ impl ChatState {
             self.pending_end_qsy = false;
             self.pending_ctrl = None;
             self.phase = ChatPhase::Idle;
+            self.end_reason = ChatEndReason::Ended;
             self.pending_retune = true;
             return;
         }
@@ -1086,13 +1117,18 @@ impl ChatState {
                     self.pending_retune = true; // Auto-QSY to negotiated chat dial!
                 }
             }
-            ChatBody::Ctrl(ChatCtrl::Decline | ChatCtrl::End) if pkt.session_ref == self.session_ref => {
+            ChatBody::Ctrl(ctrl @ (ChatCtrl::Decline | ChatCtrl::End)) if pkt.session_ref == self.session_ref => {
                 let was_active = self.phase == ChatPhase::Active;
                 self.cancel_send();
                 self.pending_ctrl = None;
                 self.pending_end_qsy = false;
                 self.pending_accept_qsy = false;
                 self.phase = ChatPhase::Idle;
+                self.end_reason = if matches!(ctrl, ChatCtrl::Decline) {
+                    ChatEndReason::Declined
+                } else {
+                    ChatEndReason::Ended
+                };
                 if was_active {
                     self.pending_retune = true; // Auto-return to calling dial!
                 }
@@ -1237,6 +1273,7 @@ impl ChatState {
         self.pending_end_qsy = false;
         self.invite_retries = 0;
         self.invite_next_slot = 0;
+        self.end_reason = ChatEndReason::None;
         self.reasm.reset();
     }
 
