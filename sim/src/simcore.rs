@@ -691,7 +691,7 @@ impl SimCore {
                 }
             }
             if let Some((rf_freq, power, frame)) = app.rad950_take_tx() {
-                send(radio, ferrite_core::msg::RadioCmd::Rad950Tx { freq: rf_freq, power });
+                send(radio, ferrite_core::msg::RadioCmd::Rad950Tx { freq: rf_freq, power, hold_path: false });
                 self.rad950_tx_end_ms = Some((now.saturating_add(8_800), frame));
             }
             if let Some((end, frame)) = self.rad950_tx_end_ms {
