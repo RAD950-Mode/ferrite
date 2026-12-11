@@ -257,8 +257,8 @@ impl WsprReceiver {
         }
     }
 
-    /// Unpack 5 consecutive 3-bit cells `[bin..bin+5]` in one u32 load + shift (zero inner branches).
-    #[inline(always)]
+    /// Unpack 5 consecutive 3-bit cells `[bin..bin+5]` in one u32 load + shift.
+    #[inline]
     fn get_5_qdb(&self, row: usize, bin: usize) -> [i32; 5] {
         let bit_pos = (row * N_BINS + bin) * 3;
         let byte_i = bit_pos >> 3;
@@ -275,7 +275,7 @@ impl WsprReceiver {
     }
 
     /// Unpack 6 consecutive 3-bit cells `[bin..bin+6]` in one u32 load + shift (18 bits + <=7 shift <= 25 bits).
-    #[inline(always)]
+    #[inline]
     fn get_6_qdb(&self, row: usize, bin: usize) -> [i32; 6] {
         let bit_pos = (row * N_BINS + bin) * 3;
         let byte_i = bit_pos >> 3;
@@ -454,52 +454,21 @@ impl WsprReceiver {
         let mut sh_0 = 0i32;
         let can_half = check_half && f0 + 4 < N_BINS;
 
-        if drift_bins == 0 {
-            for (k, &sync_bit) in SYNC.iter().enumerate() {
-                let r = start_row + (k << 1);
-                let c = self.get_5_qdb(r, f0);
-                let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
-                if sync_bit != 0 {
-                    s0_1 += diff0;
-                } else {
-                    s0_0 -= diff0;
-                }
-                if can_half {
-                    let p0 = c[0] + c[1];
-                    let p1 = c[1] + c[2];
-                    let p2 = c[2] + c[3];
-                    let p3 = c[3] + c[4];
-                    let diff_h = p1.max(p3) - p0.max(p2);
-                    if sync_bit != 0 {
-                        sh_1 += diff_h;
-                    } else {
-                        sh_0 -= diff_h;
-                    }
-                }
+        for (k, &sync_bit) in SYNC.iter().enumerate() {
+            let r = start_row + (k << 1);
+            let bf = if drift_bins == 0 {
+                f0
+            } else {
+                (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize
+            };
+            let c = self.get_5_qdb(r, bf);
+            let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
+            if sync_bit != 0 {
+                s0_1 += diff0;
+            } else {
+                s0_0 -= diff0;
             }
-        } else if !can_half {
-            for (k, &sync_bit) in SYNC.iter().enumerate() {
-                let r = start_row + (k << 1);
-                let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
-                let c = self.get_5_qdb(r, bf);
-                let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
-                if sync_bit != 0 {
-                    s0_1 += diff0;
-                } else {
-                    s0_0 -= diff0;
-                }
-            }
-        } else {
-            for (k, &sync_bit) in SYNC.iter().enumerate() {
-                let r = start_row + (k << 1);
-                let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
-                let c = self.get_5_qdb(r, bf);
-                let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
-                if sync_bit != 0 {
-                    s0_1 += diff0;
-                } else {
-                    s0_0 -= diff0;
-                }
+            if can_half {
                 let p0 = c[0] + c[1];
                 let p1 = c[1] + c[2];
                 let p2 = c[2] + c[3];
@@ -523,22 +492,23 @@ impl WsprReceiver {
         (sc0, false)
     }
 
+    fn tone_energies(&self, row: usize, hp: u16) -> [i32; 4] {
+        let bf = ((hp as usize) >> 1).min(N_BINS - 5);
+        let c = self.get_5_qdb(row, bf);
+        if (hp & 1) != 0 {
+            [c[0] + c[1], c[1] + c[2], c[2] + c[3], c[3] + c[4]]
+        } else {
+            [c[0] * 2, c[1] * 2, c[2] * 2, c[3] * 2]
+        }
+    }
+
     /// Extract 162 deinterleaved soft LLRs along a per-symbol half-bin trajectory `half_pos[k]`
     /// (where `half_pos = bin * 2 + is_half`), and return `(ok, contrast)` helper for tone verification.
     fn extract_llrs_curve(&self, start_row: usize, half_pos: &[u16; N_SYMBOLS], deint: &mut [i8; N_SYMBOLS]) {
         let mut raw = [0i32; N_SYMBOLS];
         let mut sum_abs = 0i32;
         for (k, &sync_bit) in SYNC.iter().enumerate() {
-            let r = start_row + (k << 1);
-            let hp = half_pos[k] as usize;
-            let bf = (hp >> 1).min(N_BINS - 5);
-            let half = (hp & 1) != 0;
-            let c = self.get_5_qdb(r, bf);
-            let s = if half {
-                [c[0] + c[1], c[1] + c[2], c[2] + c[3], c[3] + c[4]]
-            } else {
-                [c[0] * 2, c[1] * 2, c[2] * 2, c[3] * 2]
-            };
+            let s = self.tone_energies(start_row + (k << 1), half_pos[k]);
             let v = (s[2 + sync_bit as usize] - s[sync_bit as usize]).clamp(-120, 120);
             raw[k] = v;
             sum_abs += v.abs();
@@ -556,18 +526,8 @@ impl WsprReceiver {
         let mut hits = 0i32;
         let mut contrast = 0i32;
         for (k, &tone) in tones.iter().enumerate() {
-            let r = start_row + (k << 1);
-            let hp = half_pos[k] as usize;
-            let bf = (hp >> 1).min(N_BINS - 5);
-            let half = (hp & 1) != 0;
-            let c = self.get_5_qdb(r, bf);
-            let s = if half {
-                [c[0] + c[1], c[1] + c[2], c[2] + c[3], c[3] + c[4]]
-            } else {
-                [c[0] * 2, c[1] * 2, c[2] * 2, c[3] * 2]
-            };
-            let t = tone as usize;
-            let sig = s[t];
+            let s = self.tone_energies(start_row + (k << 1), half_pos[k]);
+            let sig = s[tone as usize];
             let avg_other = (s[0] + s[1] + s[2] + s[3] - sig) / 3;
             contrast += sig - avg_other;
             if sig >= s[0] && sig >= s[1] && sig >= s[2] && sig >= s[3] && sig > avg_other {
