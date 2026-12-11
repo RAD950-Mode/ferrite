@@ -50,7 +50,7 @@ debug = true          # symbols only; not in the flashed image
 opt-level = 3
 
 [profile.release.package.uft8]
-opt-level = 2
+opt-level = "s"
 
 # The web simulator (`cargo simweb`): release without debug info, stripped.
 [profile.wasm]
