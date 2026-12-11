@@ -649,3 +649,155 @@ fn ft8_mode_self_cal_and_screen_render() {
     assert!(!t.app.rad950_host().unwrap().ft8_mode);
     assert!(!t.app.rad950_host().unwrap().profile.mode60);
 }
+
+#[test]
+fn ft8_ux_audit_screens_hints_guards_and_panafall() {
+    use crate::ft8::Ft8Stage;
+    use crate::rad950::ClockSource;
+    use ferrite_core::msg::ModeLive;
+    use ferrite_core::uft8::{pack_free_text, pack_standard, Decoded};
+
+    let mut t = T::new();
+    let host: &'static mut Rad950Host = std::boxed::Box::leak(std::boxed::Box::new(Rad950Host::new()));
+    // Start with NO callsign to verify callsign guard on CQ / Answer / Free-Text
+    host.profile.manual_grid = *b"CM87";
+    host.sync_engine_config();
+    t.app.rad950_attach(host);
+    t.app.radio.ssb_patch = true;
+    t.open(crate::screens::nav::Dest::Rad950);
+    t.live.mode = ModeLive::Rad950 { rx_ready: true, tx_active: false, rssi: -88, loading: 255 };
+
+    // Enter FT8 mode (10s -> 60s -> FT8)
+    t.tap(Key::Digit(7));
+    t.tap(Key::Digit(7));
+    assert!(t.app.rad950_ft8_mode());
+
+    // Pressing 1 (CQ) or 9 (Free-Text) with unset callsign stays on Operate (no silent arming!)
+    t.tap(Key::Digit(1));
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_OPERATE));
+    assert_eq!(t.app.rad950_host().unwrap().ft8.stage, Ft8Stage::Idle);
+    t.tap(Key::Digit(9));
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_OPERATE));
+
+    // Set callsign and populate realistic FT8 activity + waterfall columns
+    {
+        let h = t.app.rad950_host_mut().unwrap();
+        h.profile.set_base_call(b"N6RO");
+        h.profile.manual_grid = *b"CM87";
+        h.gps_grid = Some(*b"CM87");
+        h.sync_engine_config();
+        h.ft8.cal_phase = crate::ft8::SelfCalPhase::Idle;
+        h.notice_len = 0;
+        h.update_clock(1_770_000_011, 200, 10, ClockSource::Gps, None);
+        for c in 0..40u8 {
+            let mut col = [0u8; 12];
+            col[4] = 0x9E; // signal around 900 Hz
+            col[7] = 0x6B; // second signal around 1300 Hz
+            h.wf.push(col, c % 15 == 0, false);
+        }
+        // Row 2 (oldest): free-text message
+        h.on_ft8_rx(Decoded { payload: pack_free_text(b"TNX 73 QRP"), snr_db: -14, audio_hz: 700, dt_ds: 1 });
+        // Row 1: own callsign (must NOT get NEW badge!)
+        h.on_ft8_rx(Decoded { payload: pack_standard(b"CQ", b"N6RO", b"CM87").unwrap(), snr_db: -4, audio_hz: 900, dt_ds: 0 });
+        // Row 0 (newest): long CQ with NEW grid badge
+        h.on_ft8_rx(Decoded { payload: pack_standard(b"CQ", b"W1AW/P", b"FN31").unwrap(), snr_db: -18, audio_hz: 1250, dt_ds: 2 });
+    }
+    assert_eq!(t.app.rad950_host().unwrap().ft8.rows[1].award, crate::rad950::GridAward::None);
+    t.app.radio.ssb_patch = true;
+    t.app.now += 5_000; // expire toast so bottom hint bar is visible!
+
+    let mut fb = ferrite_ui::fb::FrameBuffer::new();
+    let shot_dir = std::env::var("FT8_SHOT_DIR").ok();
+    let dump = |name: &str, fb: &ferrite_ui::fb::FrameBuffer| {
+        if let Some(ref d) = shot_dir {
+            let p = std::path::Path::new(d).join(name);
+            let _ = std::fs::create_dir_all(d);
+            fb.write_ppm(&p).unwrap();
+        }
+    };
+
+    // Shot 1: FT8 Operate with rows + NEW badge + 15s panafall + TX marker
+    t.render(&mut fb);
+    dump("01_operate_activity.ppm", &fb);
+    let mut title = ferrite_ui::text::Buf::<10>::new();
+    t.app.screen().title(&t.app, &mut title);
+    assert_eq!(title.as_bytes(), b"FT8");
+
+    // Pressing OK on own callsign (row 1) or free-text (row 2) must stay on Operate (not enter Active)
+    t.tap(Key::Down); // sel=1 (own callsign)
+    t.tap(Key::Menu);
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_OPERATE));
+    t.tap(Key::Down); // sel=2 (free-text)
+    t.tap(Key::Menu);
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_OPERATE));
+
+    // Shot 2: FT8 Operate while actively calling CQ (BACK from Active keeps CQ running; hint bar shows 0 Stop!)
+    t.tap(Key::Digit(1));
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_ACTIVE));
+    t.tap(Key::Exit);
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_OPERATE));
+    t.app.radio.ssb_patch = true;
+    t.app.now += 5_000;
+    t.render(&mut fb);
+    dump("02_operate_cq_active.ppm", &fb);
+
+    // Shot 3: FT8 Active during QSO with TX message, MON badge, and live panafall below
+    {
+        let h = t.app.rad950_host_mut().unwrap();
+        h.spk_monitor = true;
+        h.ft8.peer[..4].copy_from_slice(b"WP2Z");
+        h.ft8.peer_len = 4;
+        h.ft8.stage = Ft8Stage::Report;
+        h.ft8.last_tx_text[..13].copy_from_slice(b"WP2Z N6RO -11");
+        h.ft8.last_tx_len = 13;
+        h.ft8.tx_audio_hz = 950;
+    }
+    t.tap(Key::Up);
+    t.tap(Key::Up); // sel=0 (W1AW/P)
+    // Open Active directly via # Menu -> Active QSO (or re-enter via 1 then restore QSO state)
+    t.tap(Key::Hash);
+    // Shot 5: FT8 # Operate Menu (should list "FT8 Free-Text  9" at index 0!)
+    t.render(&mut fb);
+    dump("05_operate_menu.ppm", &fb);
+    t.app.screen().title(&t.app, &mut title);
+    assert_eq!(title.as_bytes(), b"FT8 MENU");
+    // Item 0 is FT8 Free-Text -> Down to item 1 (Rendezvous) -> Down to item 2 (Active QSO) -> OK
+    t.tap(Key::Down);
+    t.tap(Key::Down);
+    t.tap(Key::Menu);
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_ACTIVE));
+    t.app.screen().title(&t.app, &mut title);
+    assert_eq!(title.as_bytes(), b"FT8 QSO");
+    // Key 2 must NOT open RAD950 Chat in FT8 mode
+    t.tap(Key::Digit(2));
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_ACTIVE));
+    t.app.radio.ssb_patch = true;
+    t.app.now += 5_000;
+    t.render(&mut fb);
+    dump("03_active_qso_panafall.ppm", &fb);
+
+    // Shot 4: FT8 Active with Need UTC warning
+    {
+        let h = t.app.rad950_host_mut().unwrap();
+        h.ft8.peer_len = 0;
+        h.ft8.last_tx_len = 0;
+        h.ft8.stage = Ft8Stage::Cq;
+        h.clock_src = ClockSource::None;
+        h.utc_uncert_ms = u16::MAX;
+    }
+    t.app.radio.ssb_patch = true;
+    t.app.now += 5_000;
+    t.render(&mut fb);
+    dump("04_active_no_utc.ppm", &fb);
+
+    // Shot 6: FT8 Distress SOS preview screen
+    t.tap(Key::Hash);
+    // Wrap up to last item (Send distress...)
+    t.tap(Key::Up);
+    t.tap(Key::Menu);
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_DISTRESS));
+    t.app.screen().title(&t.app, &mut title);
+    assert_eq!(title.as_bytes(), b"FT8 SOS");
+    t.render(&mut fb);
+    dump("06_distress_sos.ppm", &fb);
+}

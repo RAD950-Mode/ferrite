@@ -260,8 +260,13 @@ impl Ft8State {
         self.tx_parity = (cur_slot.wrapping_add(1) & 1) as u8;
     }
 
+    pub fn is_sos(&self) -> bool {
+        self.free_text_len >= 4 && self.free_text.starts_with(b"SOS ")
+    }
+
     /// Stage a 13-character standard FT8 free-text transmission (`i3=0, n3=0`, WSJT-X compatible).
-    pub fn start_free_text(&mut self, text: &[u8], cur_slot: u32) {
+    /// Returns `false` if no valid FT8 free-text characters remained after filtering.
+    pub fn start_free_text(&mut self, text: &[u8], cur_slot: u32) -> bool {
         self.free_text = [0; 13];
         let mut n = 0usize;
         for &b in text {
@@ -275,7 +280,7 @@ impl Ft8State {
             }
         }
         if n == 0 {
-            return;
+            return false;
         }
         self.free_text_len = n as u8;
         self.peer_len = 0;
@@ -283,11 +288,12 @@ impl Ft8State {
         self.logged_current = false;
         self.tx_parity = (cur_slot.wrapping_add(1) & 1) as u8;
         self.stage = Ft8Stage::FreeText;
+        true
     }
 
-    /// Format and arm a standard 13-char FT8 SOS emergency beacon (`SOS <CALL> <GRID>` or `SOS <GRID>`).
-    pub fn start_sos(&mut self, my_call: &[u8], grid: &[u8; 4], cur_slot: u32) {
-        let mut buf = [0u8; 13];
+    /// Format a standard 13-char FT8 SOS emergency beacon (`SOS <CALL> <GRID>` or `SOS <CALL>`).
+    pub fn format_sos(my_call: &[u8], grid: &[u8; 4], buf: &mut [u8; 13]) -> usize {
+        *buf = [0; 13];
         let mut n = 0usize;
         for &b in b"SOS " {
             buf[n] = b;
@@ -313,6 +319,13 @@ impl Ft8State {
                 n += 1;
             }
         }
+        n
+    }
+
+    /// Format and arm a standard 13-char FT8 SOS emergency beacon (`SOS <CALL> <GRID>` or `SOS <CALL>`).
+    pub fn start_sos(&mut self, my_call: &[u8], grid: &[u8; 4], cur_slot: u32) {
+        let mut buf = [0u8; 13];
+        let n = Self::format_sos(my_call, grid, &mut buf);
         self.start_free_text(&buf[..n], cur_slot);
     }
 

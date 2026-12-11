@@ -528,9 +528,17 @@ fn keep(to: TextFor, app: &mut App, store: &impl ChannelStore) {
             if t.as_bytes().is_empty() {
                 return app.show_toast(b"FT8 free text", b"Enter up to 13 chars", false);
             }
-            if let Some(h) = app.rad950_host_mut() {
+            let (ok, need_utc) = if let Some(h) = app.rad950_host_mut() {
                 let cur = h.utc_sec / 15;
-                h.ft8.start_free_text(t.as_bytes(), cur);
+                (h.ft8.start_free_text(t.as_bytes(), cur), !h.utc_ready())
+            } else {
+                (false, false)
+            };
+            if !ok {
+                return app.show_toast(b"FT8 free text", b"Use A-Z 0-9 + - . / ?", false);
+            }
+            if need_utc {
+                app.show_toast(b"Need UTC to TX", b"GPS, WWV, OTA, or Console", false);
             }
             app.back();
             app.screen = Screen::Rad950(super::rad950::Rad950Scr::ACTIVE);

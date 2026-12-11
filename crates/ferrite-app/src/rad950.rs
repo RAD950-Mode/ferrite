@@ -1576,25 +1576,27 @@ impl Rad950Host {
             let dial = self.ft8.dial();
             let row = self.ft8.rows[0];
             if row.peer_len > 0 {
-                let st = self.store.classify_peer(row.peer_bytes(), row.peer_grid, dial, false);
-                self.ft8.rows[0].worked = st.worked;
-                self.ft8.rows[0].award = st.award;
                 let is_self = !my_call.is_empty() && row.peer_bytes().eq_ignore_ascii_case(my_call);
-                if !is_self && row.is_cq {
-                    if self.profile.alert_tones && self.pending_chime == 0 && (!st.worked || st.award != GridAward::None) {
-                        self.pending_chime = 1;
-                    }
-                    // Hands-free FT8 Hunter (`6` / `# -> Auto-Answer`): auto-answer qualifying CQs!
-                    if self.ft8.stage == crate::ft8::Ft8Stage::Idle
-                        && self.auto_answer != AutoAnswer::Off
-                        && !self.tx_in_flight
-                        && self.utc_ready()
-                        && is_tx_allowed_dial(dial)
-                        && self.profile.coop_rx != CoopRxMode::Capture
-                        && !my_call.is_empty()
-                        && self.auto_answer.matches(st)
-                    {
-                        self.ft8.answer_row(0);
+                if !is_self {
+                    let st = self.store.classify_peer(row.peer_bytes(), row.peer_grid, dial, false);
+                    self.ft8.rows[0].worked = st.worked;
+                    self.ft8.rows[0].award = st.award;
+                    if row.is_cq {
+                        if self.profile.alert_tones && self.pending_chime == 0 && (!st.worked || st.award != GridAward::None) {
+                            self.pending_chime = 1;
+                        }
+                        // Hands-free FT8 Hunter (`6` / `# -> Auto-Answer`): auto-answer qualifying CQs!
+                        if self.ft8.stage == crate::ft8::Ft8Stage::Idle
+                            && self.auto_answer != AutoAnswer::Off
+                            && !self.tx_in_flight
+                            && self.utc_ready()
+                            && is_tx_allowed_dial(dial)
+                            && self.profile.coop_rx != CoopRxMode::Capture
+                            && !my_call.is_empty()
+                            && self.auto_answer.matches(st)
+                        {
+                            self.ft8.answer_row(0);
+                        }
                     }
                 }
             }
@@ -1628,6 +1630,18 @@ impl Rad950Host {
             slot: self.utc_sec / 15,
             seq: 0,
         };
+        if let Ok(peer_call) = Callsign::encode(&peer_id[..pn]) {
+            let peer_grid4 = ferrite_core::rad950::urad950::frame::encode_grid4(&q.peer_grid)
+                .unwrap_or(ferrite_core::rad950::urad950::GRID_UNKNOWN);
+            self.last_qso = Some(QsoRecord {
+                peer: peer_call,
+                peer_grid4,
+                window: q.dial,
+                sent_snr: q.tx_snr_db,
+                rcvd_snr: q.rx_snr_db,
+                completed_slot: self.utc_sec / 15,
+            });
+        }
         match self.store.save_contact(&sc) {
             SaveOutcome::Saved(_) => {
                 self.pending_save = Some(sc);
