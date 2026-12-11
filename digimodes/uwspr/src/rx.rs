@@ -56,7 +56,7 @@ pub struct Decoded {
     pub dt_ds: i8,
     /// Estimated SNR in dB (`-30..+10`, 2500 Hz reference).
     pub snr_db: i8,
-    /// Estimated frequency drift over the 2-minute slot in Hz (`-3..+3`).
+    /// Estimated frequency drift over the 2-minute slot in Hz (`-10..+10`).
     pub drift_hz: i8,
 }
 
@@ -336,9 +336,21 @@ impl WsprReceiver {
                 break;
             }
         }
+        // Non-linear 3-bit companding with local-peak top-down guard:
+        // - Weak/moderate signals (`lpk - floor <= 35`): pure noise-floor companding (`0.376 dB` resolution at `-26 dB`).
+        // - Strong local/bench signals (`+15..+60 dB`): top-down ceiling relative to the local `±3`-bin peak prevents
+        //   all 4 adjacent WSPR tone bins from clipping to `q=7`, while leaving distant weak DX spots untouched.
         for b in 0..N_BINS {
+            let lo = b.saturating_sub(3);
+            let hi = (b + 3).min(N_BINS - 1);
+            let mut lpk = self.cur[b];
+            for &v in &self.cur[lo..=hi] {
+                if v > lpk {
+                    lpk = v;
+                }
+            }
             let d = self.cur[b] as i32 - floor;
-            let q: u8 = if d < -2 {
+            let q_weak: u8 = if d < -2 {
                 0
             } else if d < 4 {
                 1
@@ -354,6 +366,29 @@ impl WsprReceiver {
                 6
             } else {
                 7
+            };
+            let q = if lpk as i32 - floor > 35 {
+                let below = (lpk - self.cur[b]) as i32;
+                let q_top: u8 = if below <= 4 {
+                    7
+                } else if below <= 12 {
+                    6
+                } else if below <= 22 {
+                    5
+                } else if below <= 34 {
+                    4
+                } else if below <= 50 {
+                    3
+                } else if below <= 70 {
+                    2
+                } else if below <= 95 {
+                    1
+                } else {
+                    0
+                };
+                q_weak.min(q_top)
+            } else {
+                q_weak
             };
             self.set_cell(row, b, q);
         }
@@ -382,39 +417,76 @@ impl WsprReceiver {
         }
     }
 
+    /// Branchless, division-free round-to-nearest frequency bin offset at symbol `k` for linear `drift_bins`.
+    #[inline(always)]
+    fn drift_off(drift_bins: i32, k: usize) -> i32 {
+        ((drift_bins * (k as i32 - 81) * 405) + 32_768) >> 16
+    }
+
     /// Zero-mean 162-symbol WSPR Sync correlation score at `(start_row, f0, drift_bins)`,
-    /// returning `(best_score, is_half_bin)`.
-    fn sync_score(&self, start_row: usize, f0: usize, drift_bins: i32) -> (i32, bool) {
+    /// returning `(best_score, is_half_bin)`. When `check_half` is false, skips the half-bin
+    /// accumulator for fast multi-drift coarse scanning.
+    fn sync_score(&self, start_row: usize, f0: usize, drift_bins: i32, check_half: bool) -> (i32, bool) {
+        if start_row + (N_SYMBOLS - 1) * 2 >= N_ROWS {
+            return (i32::MIN, false);
+        }
         let mut s0_1 = 0i32;
         let mut s0_0 = 0i32;
         let mut sh_1 = 0i32;
         let mut sh_0 = 0i32;
-        let can_half = f0 + 4 < N_BINS;
+        let can_half = check_half && f0 + 4 < N_BINS;
 
-        for (k, &sync_bit) in SYNC.iter().enumerate() {
-            let r = start_row + k * 2;
-            if r >= N_ROWS {
-                return (i32::MIN, false);
+        if drift_bins == 0 {
+            for (k, &sync_bit) in SYNC.iter().enumerate() {
+                let r = start_row + (k << 1);
+                let c = self.get_5_qdb(r, f0);
+                let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
+                if sync_bit != 0 {
+                    s0_1 += diff0;
+                } else {
+                    s0_0 -= diff0;
+                }
+                if can_half {
+                    let p0 = c[0] + c[1];
+                    let p1 = c[1] + c[2];
+                    let p2 = c[2] + c[3];
+                    let p3 = c[3] + c[4];
+                    let diff_h = p1.max(p3) - p0.max(p2);
+                    if sync_bit != 0 {
+                        sh_1 += diff_h;
+                    } else {
+                        sh_0 -= diff_h;
+                    }
+                }
             }
-            // Linear frequency drift across the 162 symbols (centered at symbol 81)
-            let num = drift_bins * (k as i32 - 81);
-            let df = (num + if num >= 0 { 81 } else { -81 }) / 162;
-            let bf = (f0 as i32 + df).clamp(0, (N_BINS - 5) as i32) as usize;
-            let c = self.get_5_qdb(r, bf);
-
-            // Sync bit = 1 -> tones {1, 3}; sync bit = 0 -> tones {0, 2}.
-            let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
-            if sync_bit != 0 {
-                s0_1 += diff0;
-            } else {
-                s0_0 -= diff0;
+        } else if !can_half {
+            for (k, &sync_bit) in SYNC.iter().enumerate() {
+                let r = start_row + (k << 1);
+                let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
+                let c = self.get_5_qdb(r, bf);
+                let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
+                if sync_bit != 0 {
+                    s0_1 += diff0;
+                } else {
+                    s0_0 -= diff0;
+                }
             }
-            if can_half {
+        } else {
+            for (k, &sync_bit) in SYNC.iter().enumerate() {
+                let r = start_row + (k << 1);
+                let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
+                let c = self.get_5_qdb(r, bf);
+                let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
+                if sync_bit != 0 {
+                    s0_1 += diff0;
+                } else {
+                    s0_0 -= diff0;
+                }
                 let p0 = c[0] + c[1];
                 let p1 = c[1] + c[2];
                 let p2 = c[2] + c[3];
                 let p3 = c[3] + c[4];
-                let diff_h = (p1 + p3) - (p0 + p2);
+                let diff_h = p1.max(p3) - p0.max(p2);
                 if sync_bit != 0 {
                     sh_1 += diff_h;
                 } else {
@@ -424,12 +496,13 @@ impl WsprReceiver {
         }
         // Balance 63 sync-1 symbols vs 99 sync-0 symbols (`s_1 * 99 + s_0 * 63` -> zero DC bias!)
         let sc0 = (s0_1 * 99 + s0_0 * 63) >> 6;
-        let sch = (sh_1 * 99 + sh_0 * 63) >> 7;
-        if can_half && sch > sc0 {
-            (sch, true)
-        } else {
-            (sc0, false)
+        if can_half {
+            let sch = (sh_1 * 99 + sh_0 * 63) >> 7;
+            if sch > sc0 {
+                return (sch, true);
+            }
         }
+        (sc0, false)
     }
 
     /// Extract 162 interleaved soft channel bits (`+` => bit 1, `-` => bit 0) at `(start_row, f0, drift_bins, half_bin)`,
@@ -439,10 +512,8 @@ impl WsprReceiver {
         let mut sum_abs = 0i32;
 
         for (k, &sync_bit) in SYNC.iter().enumerate() {
-            let r = start_row + k * 2;
-            let num = drift_bins * (k as i32 - 81);
-            let df = (num + if num >= 0 { 81 } else { -81 }) / 162;
-            let bf = (f0 as i32 + df).clamp(0, (N_BINS - 5) as i32) as usize;
+            let r = start_row + (k << 1);
+            let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
             let c = self.get_5_qdb(r, bf);
             let s = if half_bin {
                 [c[0] + c[1], c[1] + c[2], c[2] + c[3], c[3] + c[4]]
@@ -471,10 +542,8 @@ impl WsprReceiver {
         let mut hits = 0i32;
         let mut contrast = 0i32;
         for (k, &tone) in tones.iter().enumerate() {
-            let r = start_row + k * 2;
-            let num = drift_bins * (k as i32 - 81);
-            let df = (num + if num >= 0 { 81 } else { -81 }) / 162;
-            let bf = (f0 as i32 + df).clamp(0, (N_BINS - 5) as i32) as usize;
+            let r = start_row + (k << 1);
+            let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
             let c = self.get_5_qdb(r, bf);
             let s = if half_bin {
                 [c[0] + c[1], c[1] + c[2], c[2] + c[3], c[3] + c[4]]
@@ -496,10 +565,8 @@ impl WsprReceiver {
     /// Attenuate a decoded WSPR signal's 162-symbol tone footprint in `wf` (SIC) so weaker overlapping spots decode on Pass 2.
     fn subtract_signal(&mut self, start_row: usize, f0: usize, drift_bins: i32, half_bin: bool, tones: &[u8; N_SYMBOLS]) {
         for (k, &tone) in tones.iter().enumerate() {
-            let r = start_row + k * 2;
-            let num = drift_bins * (k as i32 - 81);
-            let df = (num + if num >= 0 { 81 } else { -81 }) / 162;
-            let b = ((f0 as i32 + df).clamp(0, (N_BINS - 5) as i32) as usize) + tone as usize;
+            let r = start_row + (k << 1);
+            let b = ((f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize) + tone as usize;
             for dr in 0..=1usize {
                 if r + dr < N_ROWS && b < N_BINS {
                     self.set_cell(r + dr, b, 1);
@@ -514,39 +581,44 @@ impl WsprReceiver {
     fn decode_pass(&mut self, max_start: usize, out: &mut [Decoded; MAX_DECODED], n_out: &mut usize, max_cand: usize) -> usize {
         const CAP: usize = 10;
         let max_cand = max_cand.min(CAP);
-        let mut best: [(i32, u8, u8, bool); CAP] = [(i32::MIN, 0, 0, false); CAP];
+        // `(score, start_row, f0, coarse_drift, is_half)`
+        let mut best: [(i32, u8, u8, i8, bool); CAP] = [(i32::MIN, 0, 0, 0, false); CAP];
         let mut n_best = 0usize;
 
-        for start_row in 0..=max_start {
-            for f0 in 0..=(N_BINS - 4) {
-                let (score, is_half) = self.sync_score(start_row, f0, 0);
-                if score <= 25 || (n_best == max_cand && score <= best[max_cand - 1].0) {
-                    continue;
-                }
-                let mut dup = None;
-                for (i, item) in best.iter().enumerate().take(n_best) {
-                    if item.1.abs_diff(start_row as u8) <= 2 && item.2.abs_diff(f0 as u8) <= 1 {
-                        dup = Some(i);
-                        break;
-                    }
-                }
-                if let Some(di) = dup {
-                    if score > best[di].0 {
-                        best[di] = (score, start_row as u8, f0 as u8, is_half);
-                    } else {
+        // Coarse search across drift = {0, -3, +3, -6, +6} bins/2min (covers ±10 Hz/2min thermal drift with zero blind spots!)
+        for &cd in &[0i32, -3, 3, -6, 6] {
+            let check_half = cd == 0;
+            for start_row in 0..=max_start {
+                for f0 in 0..=(N_BINS - 4) {
+                    let (score, is_half) = self.sync_score(start_row, f0, cd, check_half);
+                    if score <= 25 || (n_best == max_cand && score <= best[max_cand - 1].0) {
                         continue;
                     }
-                } else if n_best < max_cand {
-                    best[n_best] = (score, start_row as u8, f0 as u8, is_half);
-                    n_best += 1;
-                } else {
-                    best[max_cand - 1] = (score, start_row as u8, f0 as u8, is_half);
-                }
-                for i in 1..n_best {
-                    let mut j = i;
-                    while j > 0 && best[j].0 > best[j - 1].0 {
-                        best.swap(j, j - 1);
-                        j -= 1;
+                    let mut dup = None;
+                    for (i, item) in best.iter().enumerate().take(n_best) {
+                        if item.1.abs_diff(start_row as u8) <= 2 && item.2.abs_diff(f0 as u8) <= 1 {
+                            dup = Some(i);
+                            break;
+                        }
+                    }
+                    if let Some(di) = dup {
+                        if score > best[di].0 {
+                            best[di] = (score, start_row as u8, f0 as u8, cd as i8, is_half);
+                        } else {
+                            continue;
+                        }
+                    } else if n_best < max_cand {
+                        best[n_best] = (score, start_row as u8, f0 as u8, cd as i8, is_half);
+                        n_best += 1;
+                    } else {
+                        best[max_cand - 1] = (score, start_row as u8, f0 as u8, cd as i8, is_half);
+                    }
+                    for i in 1..n_best {
+                        let mut j = i;
+                        while j > 0 && best[j].0 > best[j - 1].0 {
+                            best.swap(j, j - 1);
+                            j -= 1;
+                        }
                     }
                 }
             }
@@ -554,33 +626,46 @@ impl WsprReceiver {
 
         let mut added = 0usize;
         let mut deint = [0i8; N_SYMBOLS];
-        for (ci, &(_sc, start_row, f0, pref_half)) in best.iter().take(n_best).enumerate() {
+        for (ci, &(_sc, raw_sr, raw_f0, coarse_d, pref_half)) in best.iter().take(n_best).enumerate() {
             if *n_out >= MAX_DECODED {
                 break;
             }
-            // Refine drift over {-2, -1, 0, +1, +2} bins/2min on top candidates!
-            let mut best_drift = 0i32;
+            // Refine start_row (±1), f0 (±1), and drift (±2 around coarse_d, clamped to ±7 bins = ±10.3 Hz/2min)
+            let mut best_sr = raw_sr as usize;
+            let mut best_f0 = raw_f0 as usize;
+            let mut best_drift = coarse_d as i32;
             let mut best_half = pref_half;
             let mut best_sc = i32::MIN;
-            let drifts: &[i32] = if ci < 4 { &[0, -1, 1, -2, 2] } else { &[0] };
-            for &d in drifts {
-                let (sc, h) = self.sync_score(start_row as usize, f0 as usize, d);
-                if sc > best_sc {
-                    best_sc = sc;
-                    best_drift = d;
-                    best_half = h;
+            let sr_lo = best_sr.saturating_sub(if ci < 6 { 1 } else { 0 });
+            let sr_hi = (best_sr + if ci < 6 { 1 } else { 0 }).min(max_start);
+            let f0_lo = best_f0.saturating_sub(if ci < 6 { 1 } else { 0 });
+            let f0_hi = (best_f0 + if ci < 6 { 1 } else { 0 }).min(N_BINS - 4);
+            let d_lo = (coarse_d as i32 - if ci < 6 { 2 } else { 0 }).max(-7);
+            let d_hi = (coarse_d as i32 + if ci < 6 { 2 } else { 0 }).min(7);
+            for sr in sr_lo..=sr_hi {
+                for f0 in f0_lo..=f0_hi {
+                    for d in d_lo..=d_hi {
+                        let (sc, h) = self.sync_score(sr, f0, d, true);
+                        if sc > best_sc {
+                            best_sc = sc;
+                            best_sr = sr;
+                            best_f0 = f0;
+                            best_drift = d;
+                            best_half = h;
+                        }
+                    }
                 }
             }
 
             let attempts: [(usize, bool); 3] = if best_half {
-                [(f0 as usize, true), (f0 as usize, false), ((f0 as usize + 1).min(N_BINS - 4), false)]
+                [(best_f0, true), (best_f0, false), ((best_f0 + 1).min(N_BINS - 4), false)]
             } else {
-                [(f0 as usize, false), (f0 as usize, true), ((f0 as usize).saturating_sub(1), true)]
+                [(best_f0, false), (best_f0, true), (best_f0.saturating_sub(1), true)]
             };
-            let n_try = if ci < 4 { 3 } else { 1 };
+            let n_try = if ci < 5 { 3 } else { 1 };
             let mut found = None;
             for &(try_f0, try_half) in &attempts[..n_try] {
-                self.extract_deint_llrs(start_row as usize, try_f0, best_drift, try_half, &mut deint);
+                self.extract_deint_llrs(best_sr, try_f0, best_drift, try_half, &mut deint);
                 let fano = unsafe { &mut *self.iq_fano.fano };
                 if let Some((bits50, _metric)) = decode_fano(&deint, fano, 20, 14, 15_000) {
                     // Unbiased check on the 62 independent zero-tail coded bits (`deint[100..162]`)
@@ -600,7 +685,7 @@ impl WsprReceiver {
                     if tail_matches >= 43 && tail_dot * 100 >= tail_abs.max(1) * 38 {
                         if let Some(msg) = unpack_wspr(bits50) {
                             let tones = encode_tones(bits50);
-                            let (ok, contrast) = self.verify_tones(start_row as usize, try_f0, best_drift, try_half, &tones);
+                            let (ok, contrast) = self.verify_tones(best_sr, try_f0, best_drift, try_half, &tones);
                             if ok {
                                 found = Some((msg, tones, try_f0, try_half, contrast));
                                 break;
@@ -618,9 +703,9 @@ impl WsprReceiver {
                 let bin_off = hit_f0 as i32 - CENTER_BIN as i32;
                 let dhz = 15_000 + (bin_off * 3750) / 256 + if hit_half { 7 } else { 0 };
                 // Row 3 ≈ +1.0 s nominal start (each half-symbol = 0.341 s = 3.41 ds)
-                let dt_ds = (((start_row as i32 - 3) * 34) / 10).clamp(-15, 35) as i8;
+                let dt_ds = (((best_sr as i32 - 3) * 34) / 10).clamp(-15, 35) as i8;
                 let snr_db = (-30 + (contrast / 130)).clamp(-30, 10) as i8;
-                let drift_hz = ((best_drift * 3) / 2).clamp(-3, 3) as i8;
+                let drift_hz = ((best_drift * 3) / 2).clamp(-10, 10) as i8;
                 out[*n_out] = Decoded {
                     msg,
                     audio_dhz: dhz.clamp(13_500, 16_500) as u16,
@@ -630,7 +715,7 @@ impl WsprReceiver {
                 };
                 *n_out += 1;
                 added += 1;
-                self.subtract_signal(start_row as usize, hit_f0, best_drift, hit_half, &tones);
+                self.subtract_signal(best_sr, hit_f0, best_drift, hit_half, &tones);
             }
         }
         added

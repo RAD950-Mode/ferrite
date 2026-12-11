@@ -386,6 +386,74 @@ mod tests {
     }
 
     #[test]
+    fn high_snr_with_6hz_drift_plus_simultaneous_weak_dx_signal() {
+        // Exact bench model: strong +35 dB close-range HT with +5.8 Hz thermal drift PLUS a simultaneous -22 dB DX spot!
+        let tones_hi = encode_wspr(b"WP2Z", b"FK77", 27).unwrap();
+        let tones_lo = encode_wspr(b"W1AW", b"FN31", 37).unwrap();
+        let mut rx = std::boxed::Box::new(WsprReceiver::new());
+
+        let fs = 24_000.0f64;
+        let sym_samps = 16_384usize;
+        let lead_samps = 24_000usize;
+        let total_samps = 115 * 24_000;
+        let mut ph_hi = 0.0f64;
+        let mut ph_lo = 0.0f64;
+        let mut rng = 0x5150_7777_1234_9999u64;
+        let next_gauss = |st: &mut u64| -> f64 {
+            let mut sum = 0.0f64;
+            for _ in 0..12 {
+                *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                sum += ((*st >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            }
+            sum - 6.0
+        };
+
+        let sigma = 200.0f64;
+        let amp_hi = 15_000.0f64; // ~+38 dB SNR in 2500 Hz BW (matches live RT-950 Pro RMS ~11,400!)
+        let amp_lo = sigma * (2.0 * 10.0f64.powf(-22.0 / 10.0) / 4.8).sqrt();
+
+        let mut blk = [0i16; 960];
+        let mut n = 0usize;
+        while n < total_samps {
+            let m = blk.len().min(total_samps - n);
+            for i in 0..m {
+                let idx = n + i;
+                let mut v = next_gauss(&mut rng) * sigma;
+                if idx >= lead_samps {
+                    let sym = (idx - lead_samps) / sym_samps;
+                    if sym < N_SYMBOLS {
+                        let t_frac = (idx - lead_samps) as f64 / (N_SYMBOLS * sym_samps) as f64;
+                        // Strong local HT drifting +5.8 Hz over 110.6 s starting at 1505.5 Hz
+                        let f_hi = 1505.5 + (tones_hi[sym] as f64) * (12000.0 / 8192.0) + 5.8 * t_frac;
+                        ph_hi += core::f64::consts::TAU * f_hi / fs;
+                        if ph_hi > core::f64::consts::TAU {
+                            ph_hi -= core::f64::consts::TAU;
+                        }
+                        v += amp_hi * ph_hi.sin();
+
+                        // Weak -22 dB DX spot at 1445.0 Hz
+                        let f_lo = 1445.0 + (tones_lo[sym] as f64) * (12000.0 / 8192.0);
+                        ph_lo += core::f64::consts::TAU * f_lo / fs;
+                        if ph_lo > core::f64::consts::TAU {
+                            ph_lo -= core::f64::consts::TAU;
+                        }
+                        v += amp_lo * ph_lo.sin();
+                    }
+                }
+                blk[i] = v.clamp(-32767.0, 32767.0) as i16;
+            }
+            rx.push_24k(&blk[..m]);
+            n += m;
+        }
+
+        let mut out = [Decoded::EMPTY; MAX_DECODED];
+        let got = rx.finish_slot(&mut out);
+        assert!(got >= 2, "expected BOTH +38dB/+5.8Hz-drift WP2Z and -22dB W1AW, got {got}: {:?}", &out[..got]);
+        assert!(out[..got].iter().any(|d| d.msg.call_bytes() == b"WP2Z"), "missing WP2Z");
+        assert!(out[..got].iter().any(|d| d.msg.call_bytes() == b"W1AW"), "missing W1AW");
+    }
+
+    #[test]
     #[ignore]
     fn awgn_wspr_sensitivity_curve() {
         std::println!("WsprReceiver size = {} B", core::mem::size_of::<WsprReceiver>());
