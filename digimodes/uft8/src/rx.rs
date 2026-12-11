@@ -117,8 +117,8 @@ pub struct Ft8Receiver {
     cur: [u8; N_BINS],
     llr: [i8; N_BITS],
     scratch: Ft8Scratch,
-    /// Packed 3-bit unsigned waterfall (`N_ROWS * N_BINS` cells, `0..=7`, `16,320 B`).
-    wf: [u8; WF_BYTES],
+    /// Packed 3-bit unsigned waterfall (`N_ROWS * N_BINS` cells, `0..=7`, `16,320 B` + `8 B` tail pad for branchless u64 slice reads).
+    wf: [u8; WF_BYTES + 8],
 }
 
 const _: () = assert!(core::mem::size_of::<Ft8Receiver>() <= 21_864);
@@ -140,7 +140,7 @@ impl Ft8Receiver {
             cur: [0; N_BINS],
             llr: [0; N_BITS],
             scratch: Ft8Scratch { fft_z: [0; FFT_N] },
-            wf: [0; WF_BYTES],
+            wf: [0; WF_BYTES + 8],
         }
     }
 
@@ -175,18 +175,34 @@ impl Ft8Receiver {
         self.rows
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_cell(&self, row: usize, bin: usize) -> u8 {
-        let bit_pos = (row * N_BINS + bin) * 3;
+        let bit_pos = ((row << 8) + bin) * 3;
         let byte_i = bit_pos >> 3;
         let shift = bit_pos & 7;
-        let lo = (self.wf[byte_i] as u16) >> shift;
-        let hi = if shift > 5 && byte_i + 1 < WF_BYTES {
-            (self.wf[byte_i + 1] as u16) << (8 - shift)
-        } else {
-            0
-        };
-        ((lo | hi) & 0x07) as u8
+        let w = u16::from_le_bytes([self.wf[byte_i], self.wf[byte_i + 1]]);
+        ((w >> shift) & 0x07) as u8
+    }
+
+    /// Unpack 9 consecutive 3-bit cells `[bin..bin+9]` in one 64-bit load + shift (zero inner branches).
+    #[inline(always)]
+    fn get_9_qdb(&self, row: usize, bin: usize) -> [i32; 9] {
+        let bit_pos = ((row << 8) + bin) * 3;
+        let byte_i = bit_pos >> 3;
+        let shift = bit_pos & 7;
+        let b = &self.wf[byte_i..byte_i + 8];
+        let raw = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) >> shift;
+        [
+            Q_DB[(raw & 7) as usize],
+            Q_DB[((raw >> 3) & 7) as usize],
+            Q_DB[((raw >> 6) & 7) as usize],
+            Q_DB[((raw >> 9) & 7) as usize],
+            Q_DB[((raw >> 12) & 7) as usize],
+            Q_DB[((raw >> 15) & 7) as usize],
+            Q_DB[((raw >> 18) & 7) as usize],
+            Q_DB[((raw >> 21) & 7) as usize],
+            Q_DB[((raw >> 24) & 7) as usize],
+        ]
     }
 
     #[inline]
@@ -326,54 +342,49 @@ impl Ft8Receiver {
                     return (i32::MIN, false);
                 }
                 let t = tone as usize;
-                let mut c = [0i32; 9];
-                for dt in 0..8usize {
-                    c[dt] = Q_DB[self.get_cell(r, f0 + dt) as usize];
-                }
-                if can_half {
-                    c[8] = Q_DB[self.get_cell(r, f0 + 8) as usize];
-                }
+                let c = self.get_9_qdb(r, f0);
+                let sum8 = c[0] + c[1] + c[2] + c[3] + c[4] + c[5] + c[6] + c[7];
+
                 // On-bin score: contrast `2*c[t]` against the 7 other tones + ±1 symbol in time
                 let sig0 = c[t] * 2;
-                let mut bg0 = 0i32;
-                let mut cnt0 = 0i32;
-                for dt in 0..8usize {
-                    if dt != t {
-                        bg0 += c[dt] * 2;
-                        cnt0 += 1;
+                let mut bg0 = (sum8 - c[t]) * 2;
+                let mut cnt0 = 7i32;
+                let mut bg_h = 0i32;
+                let mut cnt_h = 0i32;
+
+                if r >= 2 {
+                    let prev_t = Q_DB[self.get_cell(r - 2, f0 + t) as usize];
+                    bg0 += prev_t * 2;
+                    cnt0 += 1;
+                    if can_half {
+                        bg_h += prev_t + Q_DB[self.get_cell(r - 2, f0 + t + 1) as usize];
+                        cnt_h += 1;
                     }
                 }
-                if r >= 2 {
-                    bg0 += Q_DB[self.get_cell(r - 2, f0 + t) as usize] * 2;
-                    cnt0 += 1;
-                }
                 if r + 2 < N_ROWS {
-                    bg0 += Q_DB[self.get_cell(r + 2, f0 + t) as usize] * 2;
+                    let next_t = Q_DB[self.get_cell(r + 2, f0 + t) as usize];
+                    bg0 += next_t * 2;
                     cnt0 += 1;
+                    if can_half {
+                        bg_h += next_t + Q_DB[self.get_cell(r + 2, f0 + t + 1) as usize];
+                        cnt_h += 1;
+                    }
                 }
                 s0 += sig0 * cnt0 - bg0;
 
-                // Half-bin (`+3.125 Hz`) score: sum straddled bins `c[t] + c[t+1]`, excluding `dt` whose pair touches `t` or `t+1`
+                // Half-bin (`+3.125 Hz`) score: O(1) algebraic sum of non-adjacent straddled pairs `c[dt]+c[dt+1]`
                 if can_half {
                     let sig_h = c[t] + c[t + 1];
-                    let mut bg_h = 0i32;
-                    let mut cnt_h = 0i32;
-                    for dt in 0..8usize {
-                        if dt.abs_diff(t) >= 2 {
-                            bg_h += c[dt] + c[dt + 1];
-                            cnt_h += 1;
-                        }
-                    }
-                    if r >= 2 {
-                        bg_h += Q_DB[self.get_cell(r - 2, f0 + t) as usize]
-                            + Q_DB[self.get_cell(r - 2, f0 + t + 1) as usize];
-                        cnt_h += 1;
-                    }
-                    if r + 2 < N_ROWS {
-                        bg_h += Q_DB[self.get_cell(r + 2, f0 + t) as usize]
-                            + Q_DB[self.get_cell(r + 2, f0 + t + 1) as usize];
-                        cnt_h += 1;
-                    }
+                    let all_pairs = 2 * sum8 - c[0] + c[8];
+                    let (excl, n_excl) = if t == 0 {
+                        (c[0] + 2 * c[1] + c[2], 2)
+                    } else if t == 7 {
+                        (c[6] + 2 * c[7] + c[8], 2)
+                    } else {
+                        (c[t - 1] + 2 * sig_h + c[t + 2], 3)
+                    };
+                    bg_h += all_pairs - excl;
+                    cnt_h += 8 - n_excl;
                     s_half += sig_h * cnt_h - bg_h;
                 }
             }
