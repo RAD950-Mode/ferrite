@@ -2012,9 +2012,19 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         }
     }
 
-    // Drain decoded FT8 messages from the DSP task.
+    // Drain decoded FT8 messages from the DSP task (and lock OTA FT8 slot clock if unlocked!).
+    let ft8_now_tick = Instant::now().as_ticks() as u32;
     while let Ok(d) = crate::chan::FT8_RX.try_receive() {
         if let Some(h) = app.rad950_host_mut() {
+            if matches!(
+                h.clock_src,
+                ferrite_app::rad950::ClockSource::None | ferrite_app::rad950::ClockSource::Ota
+            ) {
+                let cal = h.clock_cal;
+                if h.ota_sync.on_ft8_decode(d.dt_ds, ft8_now_tick, &cal) {
+                    h.set_notice(b"OTA clock locked");
+                }
+            }
             h.on_ft8_rx(d);
         }
     }
@@ -2236,11 +2246,21 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         {
             if let Some(h) = app.rad950_host_mut() {
                 let cal = h.clock_cal;
-                let (sec, ms, unc, src) = h.ota_sync.clock(now_tick, &cal);
-                let cur_slot = sec / 10;
-                if src == ClockSource::None && h.last_slot != u32::MAX && cur_slot > h.last_slot {
-                    // Start the new 10.60 s search slot with a clean DSP capture buffer
-                    let _ = crate::chan::DSP.try_send(DspCmd::Rad950Reset);
+                let ft8_on = h.ft8_mode;
+                let (sec, ms, unc, src) = h.ota_sync.clock_for(now_tick, &cal, ft8_on);
+                if src == ClockSource::None {
+                    if ft8_on {
+                        let cur_slot = sec / 15;
+                        if h.ft8.last_slot != u32::MAX && cur_slot > h.ft8.last_slot {
+                            let _ = crate::chan::DSP.try_send(DspCmd::Ft8Reset);
+                        }
+                    } else {
+                        let cur_slot = sec / 10;
+                        if h.last_slot != u32::MAX && cur_slot > h.last_slot {
+                            // Start the new 10.35 s search slot with a clean DSP capture buffer
+                            let _ = crate::chan::DSP.try_send(DspCmd::Rad950Reset);
+                        }
+                    }
                 }
                 (sec, ms, unc, src, gps_grid)
             } else {

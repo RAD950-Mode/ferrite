@@ -57,6 +57,8 @@ pub enum TextFor {
     Rad950Prefix,
     Rad950Grid,
     Rad950Chat,
+    /// 13-character standard FT8 free-text message (`i3=0, n3=0`, WSJT-X compatible).
+    Ft8FreeText,
 }
 
 /// What a text takes: any text, a channel name (the name set, CHAN-31), capitals and digits (a callsign, a grid
@@ -92,6 +94,7 @@ impl TextFor {
             TextFor::Rad950Prefix => "RAD950 prefix",
             TextFor::Rad950Grid => "RAD950 grid",
             TextFor::Rad950Chat => "Chat message",
+            TextFor::Ft8FreeText => "FT8 free text",
         }
     }
 
@@ -105,6 +108,7 @@ impl TextFor {
             TextFor::Rad950Call => 6,
             TextFor::Rad950Prefix | TextFor::Rad950Grid => 4,
             TextFor::Rad950Chat => 40,
+            TextFor::Ft8FreeText => 13,
             TextFor::Capcode => 7,
             TextFor::Clock => 12,
             _ => 16,
@@ -139,6 +143,7 @@ impl TextFor {
             TextFor::Rad950Prefix => app.rad950_host().map_or(Buf::new(), |h| Buf::from(&h.profile.prefix[..h.profile.prefix_len as usize])),
             TextFor::Rad950Grid => app.rad950_host().map_or(Buf::new(), |h| Buf::from(&h.profile.manual_grid)),
             TextFor::Rad950Chat => Buf::new(),
+            TextFor::Ft8FreeText => app.rad950_host().map_or(Buf::new(), |h| Buf::from(&h.ft8.free_text[..h.ft8.free_text_len as usize])),
         }
     }
 
@@ -517,6 +522,18 @@ fn keep(to: TextFor, app: &mut App, store: &impl ChannelStore) {
             }
             app.back();
             app.screen = Screen::Rad950(super::rad950::Rad950Scr::CHAT_PREVIEW);
+            return;
+        }
+        TextFor::Ft8FreeText => {
+            if t.as_bytes().is_empty() {
+                return app.show_toast(b"FT8 free text", b"Enter up to 13 chars", false);
+            }
+            if let Some(h) = app.rad950_host_mut() {
+                let cur = h.utc_sec / 15;
+                h.ft8.start_free_text(t.as_bytes(), cur);
+            }
+            app.back();
+            app.screen = Screen::Rad950(super::rad950::Rad950Scr::ACTIVE);
             return;
         }
     }

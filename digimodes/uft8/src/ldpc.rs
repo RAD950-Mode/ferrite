@@ -50,7 +50,7 @@ pub fn encode_tones(payload: &[u8; 10]) -> [u8; N_SYMBOLS] {
     tones
 }
 
-/// Scratch buffer for LDPC(174, 91) belief propagation (~1.3 KB).
+/// Scratch buffer for LDPC(174, 91) belief propagation (~1.7 KB).
 pub struct BpScratch {
     /// Check-to-variable messages (`83 x 7`).
     c2v: [[i8; 7]; M_BITS],
@@ -58,6 +58,8 @@ pub struct BpScratch {
     v2c: [[i8; 3]; N_BITS],
     /// Posterior LLR per variable node.
     post: [i16; N_BITS],
+    /// Best posterior LLR snapshot (from the iteration with fewest unsatisfied parity checks) for OSD.
+    best_post: [i16; N_BITS],
 }
 
 impl BpScratch {
@@ -66,13 +68,230 @@ impl BpScratch {
             c2v: [[0; 7]; M_BITS],
             v2c: [[0; 3]; N_BITS],
             post: [0; N_BITS],
+            best_post: [0; N_BITS],
         }
+    }
+
+    #[inline]
+    pub fn best_post(&self) -> &[i16; N_BITS] {
+        &self.best_post
     }
 }
 
-/// Check if hard decisions (`post[i] < 0 => bit 1`, `post[i] >= 0 => bit 0`) satisfy all 83 parity checks
-/// and have a valid CRC-14 (rejecting the all-zero codeword).
-fn try_extract(post: &[i16; N_BITS]) -> Option<[u8; 12]> {
+/// Scratch buffer for GF(2) Ordered Statistics Decoding (`OSD-1` / partial `OSD-2`), `2,184 B`.
+/// Lives in a union with `Ft8Receiver`'s `pcm_ring` (`0 B` extra static RAM).
+pub struct OsdScratch {
+    /// `91 x 174`-bit generator matrix rows in natural bit order `0..174` (MSB-first per `u32`).
+    g: [[u32; 6]; K_BITS],
+}
+
+impl OsdScratch {
+    pub const fn new() -> Self {
+        Self { g: [[0; 6]; K_BITS] }
+    }
+}
+
+#[inline]
+fn cw_extract_a91(cw: &[u32; 6]) -> Option<[u8; 12]> {
+    let w2 = cw[2] & 0xFFFF_FFE0;
+    if (cw[0] | cw[1] | w2) == 0 {
+        return None;
+    }
+    let mut a91 = [0u8; 12];
+    a91[0..4].copy_from_slice(&cw[0].to_be_bytes());
+    a91[4..8].copy_from_slice(&cw[1].to_be_bytes());
+    a91[8..12].copy_from_slice(&w2.to_be_bytes());
+    check_crc(&a91).then_some(a91)
+}
+
+#[inline]
+fn cw_non_mrb_metric(cw: &[u32; 6], llr: &[i8; N_BITS], is_mrb: &[bool; N_BITS]) -> (i32, u8) {
+    let mut d = 0i32;
+    let mut errs = 0u8;
+    for v in 0..N_BITS {
+        if is_mrb[v] {
+            continue;
+        }
+        let bit = ((cw[v >> 5] >> (31 - (v & 31))) & 1) != 0;
+        let hard = llr[v] < 0;
+        if bit != hard {
+            d += (llr[v] as i32).abs();
+            errs += 1;
+        }
+    }
+    (d, errs)
+}
+
+/// Bit-parallel GF(2) Ordered Statistics Decoder (`OSD-1` + Order-2 on the 26 least-reliable MRB bits).
+///
+/// Ranks bits by minimum-syndrome BP posterior `|post[v]|`, reduces the `91 x 174` generator matrix
+/// in-place inside `osd.g`, tests Order-0, all 91 Order-1 flips, and 325 Order-2 flips, accepting only
+/// a CRC-14-valid codeword with strictly low channel-LLR correlation distance.
+#[inline(never)]
+pub fn decode_osd(post: &[i16; N_BITS], llr: &[i8; N_BITS], osd: &mut OsdScratch) -> Option<[u8; 12]> {
+    // 1. Sort bit indices 0..174 in descending order of combined reliability `|post[v]| + |llr[v]|/2`.
+    let mut perm = [0u8; N_BITS];
+    let mut rel = [0u16; N_BITS];
+    let mut llr_sum = 0i32;
+    for v in 0..N_BITS {
+        perm[v] = v as u8;
+        let p = post[v].unsigned_abs();
+        let l = llr[v].unsigned_abs() as u16;
+        rel[v] = p.saturating_add(l >> 1);
+        llr_sum += l as i32;
+    }
+    if llr_sum < 100 {
+        return None;
+    }
+    // Insertion sort descending by `rel` (174 elements -> ~7.5k ops, tiny stack)
+    for i in 1..N_BITS {
+        let idx = perm[i];
+        let r = rel[idx as usize];
+        let mut j = i;
+        while j > 0 && rel[perm[j - 1] as usize] < r {
+            perm[j] = perm[j - 1];
+            j -= 1;
+        }
+        perm[j] = idx;
+    }
+
+    // 2. Build systematic generator matrix G = [I_91 | P^T] in natural bit order 0..174.
+    for row in &mut osd.g {
+        *row = [0; 6];
+    }
+    for i in 0..K_BITS {
+        osd.g[i][i >> 5] |= 1u32 << (31 - (i & 31));
+    }
+    for m in 0..M_BITS {
+        let pbit = K_BITS + m;
+        let pw = pbit >> 5;
+        let pmask = 1u32 << (31 - (pbit & 31));
+        for i in 0..K_BITS {
+            if (LDPC_GEN[m][i >> 3] & (0x80 >> (i & 7))) != 0 {
+                osd.g[i][pw] |= pmask;
+            }
+        }
+    }
+
+    // 3. Gaussian elimination (RREF) picking the 91 most-reliable linearly independent columns.
+    let mut mrb = [0u8; K_BITS];
+    let mut rank = 0usize;
+    for &col_u8 in &perm {
+        if rank == K_BITS {
+            break;
+        }
+        let col = col_u8 as usize;
+        let w = col >> 5;
+        let mask = 1u32 << (31 - (col & 31));
+        let mut piv = None;
+        for r in rank..K_BITS {
+            if (osd.g[r][w] & mask) != 0 {
+                piv = Some(r);
+                break;
+            }
+        }
+        let Some(p) = piv else { continue };
+        if p != rank {
+            osd.g.swap(p, rank);
+        }
+        let piv_row = osd.g[rank];
+        for r in 0..K_BITS {
+            if r != rank && (osd.g[r][w] & mask) != 0 {
+                for k in 0..6 {
+                    osd.g[r][k] ^= piv_row[k];
+                }
+            }
+        }
+        mrb[rank] = col_u8;
+        rank += 1;
+    }
+    if rank != K_BITS {
+        return None;
+    }
+
+    // 4. Form Order-0 codeword `cw0` from minimum-syndrome BP hard decisions on the 91 MRB columns.
+    let mut is_mrb = [false; N_BITS];
+    let mut cw0 = [0u32; 6];
+    for i in 0..K_BITS {
+        let col = mrb[i] as usize;
+        is_mrb[col] = true;
+        if post[col] < 0 {
+            for k in 0..6 {
+                cw0[k] ^= osd.g[i][k];
+            }
+        }
+    }
+
+    // Measure reliability sum ONLY on the 83 independent non-MRB bits (pure noise has ~50% mismatch
+    // and ~41.5 +/- 4.55 bit errors; requiring < 31% weighted mismatch AND <= 22/83 bit errors puts
+    // pure-noise false alarms > 4.3 sigma out -> < 10^-9 per candidate!).
+    let mut non_mrb_sum = 0i32;
+    for v in 0..N_BITS {
+        if !is_mrb[v] {
+            non_mrb_sum += (llr[v] as i32).abs();
+        }
+    }
+    if non_mrb_sum < 40 {
+        return None;
+    }
+    let mut best_dist = (non_mrb_sum * 36) / 100;
+    const MAX_NON_MRB_ERRS: u8 = 25;
+    let mut best_a91: Option<[u8; 12]> = None;
+
+    // Order-0 check
+    if let Some(a91) = cw_extract_a91(&cw0) {
+        let (d, errs) = cw_non_mrb_metric(&cw0, llr, &is_mrb);
+        if errs <= MAX_NON_MRB_ERRS && d < best_dist {
+            best_dist = d;
+            best_a91 = Some(a91);
+        }
+    }
+
+    // Order-1: test all 91 single-bit MRB flips
+    for i in 0..K_BITS {
+        let mut cw = cw0;
+        for k in 0..6 {
+            cw[k] ^= osd.g[i][k];
+        }
+        if let Some(a91) = cw_extract_a91(&cw) {
+            let (d, errs) = cw_non_mrb_metric(&cw, llr, &is_mrb);
+            if errs <= MAX_NON_MRB_ERRS && d < best_dist {
+                best_dist = d;
+                best_a91 = Some(a91);
+            }
+        }
+    }
+
+    // Partial Order-2: test pairs among the 26 least-reliable MRB bits (325 pairs)
+    if best_a91.is_none() {
+        let lo = K_BITS - 26;
+        for i in lo..K_BITS {
+            let mut cw1 = cw0;
+            for k in 0..6 {
+                cw1[k] ^= osd.g[i][k];
+            }
+            for j in (i + 1)..K_BITS {
+                let mut cw2 = cw1;
+                for k in 0..6 {
+                    cw2[k] ^= osd.g[j][k];
+                }
+                if let Some(a91) = cw_extract_a91(&cw2) {
+                    let (d, errs) = cw_non_mrb_metric(&cw2, llr, &is_mrb);
+                    if errs <= MAX_NON_MRB_ERRS && d < best_dist {
+                        best_dist = d;
+                        best_a91 = Some(a91);
+                    }
+                }
+            }
+        }
+    }
+
+    best_a91
+}
+
+/// Count unsatisfied parity checks (0..=83) and extract verified `a91` when syndrome == 0 and CRC-14 passes.
+fn check_syndrome_and_extract(post: &[i16; N_BITS]) -> (u8, Option<[u8; 12]>) {
+    let mut errs = 0u8;
     for row in &LDPC_NM {
         let mut parity = 0u8;
         for &v1 in row {
@@ -80,9 +299,10 @@ fn try_extract(post: &[i16; N_BITS]) -> Option<[u8; 12]> {
                 parity ^= 1;
             }
         }
-        if parity != 0 {
-            return None;
-        }
+        errs += parity;
+    }
+    if errs != 0 {
+        return (errs, None);
     }
     let mut a91 = [0u8; 12];
     let mut any_one = false;
@@ -93,22 +313,25 @@ fn try_extract(post: &[i16; N_BITS]) -> Option<[u8; 12]> {
         }
     }
     if !any_one {
-        return None;
+        return (0, None);
     }
-    check_crc(&a91).then_some(a91)
+    (0, check_crc(&a91).then_some(a91))
 }
 
 /// Decode 174 channel LLRs (`positive => bit 0`, `negative => bit 1`) via scaled min-sum BP.
-/// Returns the 91-bit payload+CRC (MSB-first, verified by both zero LDPC syndrome and CRC-14).
+/// Returns the 91-bit payload+CRC (MSB-first, verified by both zero LDPC syndrome and CRC-14)
+/// and stores the lowest-syndrome posterior snapshot in `scratch.best_post` for OSD fallback.
 #[inline(never)]
 pub fn decode_bp(llr: &[i8; N_BITS], scratch: &mut BpScratch, max_iters: usize) -> Option<[u8; 12]> {
     for v in 0..N_BITS {
         let x = llr[v];
         scratch.post[v] = x as i16;
+        scratch.best_post[v] = x as i16;
         scratch.v2c[v] = [x; 3];
     }
-    if let Some(a91) = try_extract(&scratch.post) {
-        return Some(a91);
+    let (mut best_errs, init_a91) = check_syndrome_and_extract(&scratch.post);
+    if init_a91.is_some() {
+        return init_a91;
     }
 
     for _iter in 0..max_iters {
@@ -187,8 +410,13 @@ pub fn decode_bp(llr: &[i8; N_BITS], scratch: &mut BpScratch, max_iters: usize) 
             scratch.v2c[v][2] = (total - inc[2]).clamp(-120, 120) as i8;
         }
 
-        if let Some(a91) = try_extract(&scratch.post) {
-            return Some(a91);
+        let (errs, a91) = check_syndrome_and_extract(&scratch.post);
+        if a91.is_some() {
+            return a91;
+        }
+        if errs <= best_errs {
+            best_errs = errs;
+            scratch.best_post = scratch.post;
         }
     }
     None

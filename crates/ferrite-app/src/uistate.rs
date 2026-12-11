@@ -1190,6 +1190,7 @@ fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
                         crate::ft8::Ft8Stage::RReport => "rrpt",
                         crate::ft8::Ft8Stage::Rr73 => "rr73",
                         crate::ft8::Ft8Stage::Send73 => "73",
+                        crate::ft8::Ft8Stage::FreeText => "ftxt",
                     };
                     let _ = ufmt::uwrite!(
                         fl,

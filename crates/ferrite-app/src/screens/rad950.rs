@@ -461,8 +461,8 @@ impl View for Rad950Scr {
             return;
         }
         match self.page {
-            PAGE_OPERATE => self.key_operate(app, e.key),
-            PAGE_ACTIVE => self.key_active(app, e.key),
+            PAGE_OPERATE => self.key_operate(app, e.key, store),
+            PAGE_ACTIVE => self.key_active(app, e.key, store),
             PAGE_SETUP => self.key_setup(app, e.key, store),
             PAGE_LOG => self.key_log(app, e.key),
             PAGE_LOG_DETAIL => self.key_log_detail(app, e.key),
@@ -552,23 +552,41 @@ impl View for Rad950Scr {
         if !held_ok {
             return;
         }
-        let armed = if let Some(h) = app.rad950_host_mut() {
+        let (armed, ft8_sos) = if let Some(h) = app.rad950_host_mut() {
             h.chat.distress.ptt_hold_start_ms = None;
             if let Some(me) = h.profile.callsign() {
                 let (g4_bytes, _) = h.profile.effective_grid(h.gps_grid);
-                let g4 = encode_grid4(&g4_bytes);
-                let dial = h.profile.dial();
-                h.chat.distress.arm_tx(me, g4, dial);
-                true
+                if h.ft8_mode {
+                    let mut cb = [0u8; 6];
+                    let cn = me.decode(&mut cb);
+                    let cur = h.utc_sec / 15;
+                    h.ft8.start_sos(&cb[..cn], &g4_bytes, cur);
+                    (true, true)
+                } else {
+                    let g4 = encode_grid4(&g4_bytes);
+                    let dial = h.profile.dial();
+                    h.chat.distress.arm_tx(me, g4, dial);
+                    (true, false)
+                }
             } else {
-                false
+                (false, false)
             }
         } else {
-            false
+            (false, false)
         };
-        let ret_screen = if self.sub == 1 { Rad950Scr::CHAT } else { Rad950Scr::OPERATE };
+        let ret_screen = if ft8_sos {
+            Rad950Scr::ACTIVE
+        } else if self.sub == 1 {
+            Rad950Scr::CHAT
+        } else {
+            Rad950Scr::OPERATE
+        };
         if armed {
-            app.show_toast(b"DISTRESS", b"Alert queued next slot", false);
+            app.show_toast(
+                b"DISTRESS",
+                if ft8_sos { b"FT8 SOS beacon armed" } else { b"Alert queued next slot" },
+                false,
+            );
             app.screen = Screen::Rad950(ret_screen);
         } else {
             app.show_toast(b"DISTRESS", b"Set callsign first", false);
@@ -678,7 +696,7 @@ impl View for Rad950Scr {
 
 impl Rad950Scr {
     #[inline(never)]
-    fn key_operate(mut self, app: &mut App, k: Key) {
+    fn key_operate(mut self, app: &mut App, k: Key, store: &impl ChannelStore) {
         let ft8 = app.rad950_ft8_mode();
         let mut rows = [empty_row(); MAX_PEERS];
         let n = app.rad950_host().map_or(0, |h| {
@@ -897,6 +915,14 @@ impl Rad950Scr {
                     false,
                 );
             }
+            Key::Digit(9) if app.rad950_ft8_mode() => {
+                if app.rad950_host().is_some_and(|h| !crate::rad950::is_tx_allowed_dial(h.active_dial())) {
+                    app.show_toast(b"RX Only Band", b"20m/40m RX-only on RT-950", false);
+                    return;
+                }
+                super::text::open(app, super::text::TextFor::Ft8FreeText, store);
+                return;
+            }
             Key::Star => {
                 app.screen = Screen::Rad950(Rad950Scr::SETUP);
                 return;
@@ -910,7 +936,7 @@ impl Rad950Scr {
         app.screen = Screen::Rad950(self);
     }
 
-    fn key_active(self, app: &mut App, k: Key) {
+    fn key_active(self, app: &mut App, k: Key, store: &impl ChannelStore) {
         match k {
             Key::Exit => app.screen = Screen::Rad950(Rad950Scr::OPERATE),
             Key::Left | Key::Right if app.rad950_ft8_mode() => {
@@ -919,6 +945,18 @@ impl Rad950Scr {
                     let delta = if k == Key::Right { 50 } else { -50 };
                     h.ft8.tx_audio_hz = (cur + delta).clamp(400, 1_900) as u16;
                 }
+            }
+            Key::Up | Key::Down if app.rad950_ft8_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    let hz = h.ft8.pick_clear_tx_hz();
+                    let mut b = Buf::<16>::new();
+                    let _ = uwrite!(b, "Clear TX: {}Hz", hz);
+                    app.show_toast(b"FT8 QRM Dodge", b.as_bytes(), false);
+                }
+            }
+            Key::Digit(9) if app.rad950_ft8_mode() => {
+                super::text::open(app, super::text::TextFor::Ft8FreeText, store);
+                return;
             }
             Key::Hash => {
                 app.screen = Screen::Rad950(Rad950Scr { page: PAGE_OPERATE_MENU, sel: 0, top: 0, field: 0, sub: 0 });
@@ -1285,7 +1323,7 @@ impl Rad950Scr {
                     .flatten();
                 let mut rh = Mix::new().n(selected as u32).n(idx as u32).n(dial).n(ssb_ok as u32).n(1);
                 if let Some(r) = frow {
-                    rh = rh.b(r.text_bytes()).n(r.snr_db as u32).n(r.slot);
+                    rh = rh.b(r.text_bytes()).n(r.snr_db as u32).n(r.slot).n(r.worked as u32).n(r.award as u32);
                 }
                 if app.dirty(R_ROW + i, rh.get()) {
                     let y = list_y + i as i32 * row_h;
@@ -1299,16 +1337,27 @@ impl Rad950Scr {
                                 BLUE_FG
                             } else if r.to_me {
                                 AMBER
+                            } else if r.worked {
+                                DIM
                             } else if r.is_cq {
                                 GREEN
                             } else {
                                 fg
                             };
                             let txt = r.text_bytes();
-                            lcd.text4(6, y + 17, &txt[..txt.len().min(22)], &UI_12, col, bg);
+                            lcd.text4(6, y + 17, &txt[..txt.len().min(18)], &UI_12, col, bg);
+                            let (badge, bcol): (&[u8], u16) = match r.award {
+                                crate::rad950::GridAward::NewGrid => (b"NEW", if selected { BLUE_FG } else { GREEN }),
+                                crate::rad950::GridAward::NewBandGrid => (b"BND", if selected { BLUE_FG } else { CYAN }),
+                                crate::rad950::GridAward::None if r.worked => (b"WKD", dim),
+                                _ => (b"", dim),
+                            };
+                            if !badge.is_empty() {
+                                lcd.text4(W - 68, y + 17, badge, &UI_12, bcol, bg);
+                            }
                             let mut right = Buf::<10>::new();
                             let _ = uwrite!(right, "{}dB", r.snr_db);
-                            lcd.text4(W - 40, y + 17, right.as_bytes(), &UI_12, dim, bg);
+                            lcd.text4(W - 36, y + 17, right.as_bytes(), &UI_12, dim, bg);
                         } else if i == 0 && ft8_n == 0 {
                             if !ssb_ok {
                                 lcd.text4(8, y + 16, b"NO SSB PATCH! RX deaf", &UI_12B, RED, BG);
@@ -1686,6 +1735,7 @@ impl Rad950Scr {
                             crate::ft8::Ft8Stage::RReport => b"Tx3: Sending R+report",
                             crate::ft8::Ft8Stage::Rr73 => b"Tx4: Sending RR73",
                             crate::ft8::Ft8Stage::Send73 => b"Tx5: Sending 73",
+                            crate::ft8::Ft8Stage::FreeText => b"Tx: Free text / SOS",
                         }
                     };
                     let col = if tx_active { RED } else if saved { GREEN } else { BLUE };

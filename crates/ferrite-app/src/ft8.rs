@@ -1,7 +1,8 @@
 //! Clean-room FT8 QSO sequencer, band table, TX frequency/mantissa planner, and decoded activity ring.
 
 use ferrite_core::freq::Freq10;
-use ferrite_core::uft8::{encode_tones, pack_standard, unpack, Decoded, Ft8Msg, N_SYMBOLS};
+use ferrite_core::uft8::{encode_tones, pack_free_text, pack_standard, unpack, Decoded, Ft8Msg, N_SYMBOLS};
+use crate::rad950::GridAward;
 
 /// Standard worldwide FT8 USB dial frequencies (10 Hz units) matching Ferrite's 6 HF bands.
 pub const FT8_DIALS: [Freq10; 6] = [
@@ -31,6 +32,7 @@ pub struct Ft8Row {
     pub is_cq: bool,
     pub to_me: bool,
     pub worked: bool,
+    pub award: GridAward,
 }
 
 impl Ft8Row {
@@ -47,6 +49,7 @@ impl Ft8Row {
         is_cq: false,
         to_me: false,
         worked: false,
+        award: GridAward::None,
     };
 
     pub fn text_bytes(&self) -> &[u8] {
@@ -65,8 +68,9 @@ pub enum Ft8Stage {
     Call,    // Tx1: PEER MYCALL MYGRID
     Report,  // Tx2: PEER MYCALL -dd
     RReport, // Tx3: PEER MYCALL R-dd
-    Rr73,    // Tx4: PEER MYCALL RR73
-    Send73,  // Tx5: PEER MYCALL 73
+    Rr73,     // Tx4: PEER MYCALL RR73
+    Send73,   // Tx5: PEER MYCALL 73
+    FreeText, // 13-char FT8 free text / SOS beacon (WSJT-X compatible)
 }
 
 /// Completed FT8 QSO record ready for logging.
@@ -141,6 +145,9 @@ pub struct Ft8State {
     pub tx_slot: u32,
     pub last_tx_text: [u8; 28],
     pub last_tx_len: u8,
+    /// Staged 13-character FT8 free-text / SOS emergency message (`i3=0, n3=0`).
+    pub free_text: [u8; 13],
+    pub free_text_len: u8,
     pub finish_due: bool,
     pub reset_due: bool,
     pub pending_tx: Option<(Freq10, u8, u8, [u8; N_SYMBOLS])>, // (pll_10hz, power, m0, tones)
@@ -174,6 +181,8 @@ impl Ft8State {
             tx_slot: u32::MAX,
             last_tx_text: [0; 28],
             last_tx_len: 0,
+            free_text: [0; 13],
+            free_text_len: 0,
             finish_due: false,
             reset_due: false,
             pending_tx: None,
@@ -207,13 +216,104 @@ impl Ft8State {
         }
     }
 
+    /// Pick the clearest 50 Hz TX audio offset in `650..=1,250 Hz` maximizing minimum frequency
+    /// distance from all recently heard stations in Band Activity (QRM avoidance).
+    pub fn pick_clear_tx_hz(&mut self) -> u16 {
+        let n = self.row_count as usize;
+        if n == 0 {
+            return self.tx_audio_hz;
+        }
+        let mut best_hz = self.tx_audio_hz.clamp(650, 1_250);
+        let mut best_gap = 0u16;
+        let mut cand = 650u16;
+        while cand <= 1_250 {
+            let mut min_gap = u16::MAX;
+            for r in &self.rows[..n] {
+                if r.audio_hz != 0 {
+                    min_gap = min_gap.min(r.audio_hz.abs_diff(cand));
+                }
+            }
+            if min_gap > best_gap {
+                best_gap = min_gap;
+                best_hz = cand;
+            }
+            cand += 50;
+        }
+        self.tx_audio_hz = best_hz;
+        best_hz
+    }
+
     pub fn start_cq(&mut self, cur_slot: u32) {
+        // Auto-dodge occupied frequencies if a recently heard station sits within ±75 Hz of our TX offset
+        let cur = self.tx_audio_hz;
+        if self.rows[..self.row_count as usize]
+            .iter()
+            .any(|r| r.audio_hz != 0 && r.audio_hz.abs_diff(cur) < 75)
+        {
+            self.pick_clear_tx_hz();
+        }
         self.stage = Ft8Stage::Cq;
         self.peer_len = 0;
         self.peer_grid = *b"----";
         self.tries = 0;
         self.logged_current = false;
         self.tx_parity = (cur_slot.wrapping_add(1) & 1) as u8;
+    }
+
+    /// Stage a 13-character standard FT8 free-text transmission (`i3=0, n3=0`, WSJT-X compatible).
+    pub fn start_free_text(&mut self, text: &[u8], cur_slot: u32) {
+        self.free_text = [0; 13];
+        let mut n = 0usize;
+        for &b in text {
+            if n >= 13 {
+                break;
+            }
+            let c = b.to_ascii_uppercase();
+            if b" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-./?".contains(&c) {
+                self.free_text[n] = c;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        self.free_text_len = n as u8;
+        self.peer_len = 0;
+        self.tries = 0;
+        self.logged_current = false;
+        self.tx_parity = (cur_slot.wrapping_add(1) & 1) as u8;
+        self.stage = Ft8Stage::FreeText;
+    }
+
+    /// Format and arm a standard 13-char FT8 SOS emergency beacon (`SOS <CALL> <GRID>` or `SOS <GRID>`).
+    pub fn start_sos(&mut self, my_call: &[u8], grid: &[u8; 4], cur_slot: u32) {
+        let mut buf = [0u8; 13];
+        let mut n = 0usize;
+        for &b in b"SOS " {
+            buf[n] = b;
+            n += 1;
+        }
+        let valid_grid = (b'A'..=b'R').contains(&grid[0].to_ascii_uppercase())
+            && (b'A'..=b'R').contains(&grid[1].to_ascii_uppercase())
+            && grid[2].is_ascii_digit()
+            && grid[3].is_ascii_digit();
+        let reserve_grid = if valid_grid { 5 } else { 0 };
+        for &b in my_call {
+            if n + reserve_grid >= 13 {
+                break;
+            }
+            buf[n] = b.to_ascii_uppercase();
+            n += 1;
+        }
+        if valid_grid && n + 5 <= 13 {
+            buf[n] = b' ';
+            n += 1;
+            for &b in grid {
+                buf[n] = b.to_ascii_uppercase();
+                n += 1;
+            }
+        }
+        self.start_free_text(&buf[..n], cur_slot);
     }
 
     /// Answer a decoded Band Activity row (sets opposite parity to the row's slot and enters Tx1/Tx2).
@@ -289,6 +389,7 @@ impl Ft8State {
             is_cq,
             to_me,
             worked: false,
+            award: GridAward::None,
         };
         // Insert newest at index 0
         for i in (1..FT8_ACTIVITY_CAP).rev() {
@@ -452,6 +553,10 @@ impl Ft8State {
             }
             Ft8Stage::Rr73 => pack_standard(self.peer_bytes(), my_call, b"RR73"),
             Ft8Stage::Send73 => pack_standard(self.peer_bytes(), my_call, b"73"),
+            Ft8Stage::FreeText if self.free_text_len > 0 => {
+                Some(pack_free_text(&self.free_text[..self.free_text_len as usize]))
+            }
+            Ft8Stage::FreeText => None,
         }
     }
 
@@ -459,6 +564,9 @@ impl Ft8State {
     pub fn on_tx_done(&mut self, ok: bool) {
         if ok && matches!(self.stage, Ft8Stage::Rr73 | Ft8Stage::Send73) {
             // Final 73 / RR73 transmitted -> return cleanly to Idle (user can press 1 for next CQ).
+            self.stage = Ft8Stage::Idle;
+        } else if ok && self.stage == Ft8Stage::FreeText && !self.free_text.starts_with(b"SOS ") {
+            // Regular 13-char free text sends once; SOS beacons repeat up to MAX_TRIES (or until 0=Stop).
             self.stage = Ft8Stage::Idle;
         }
     }

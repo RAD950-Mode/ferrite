@@ -163,4 +163,66 @@ mod tests {
         assert!(err_dhz <= 5, "ToneCal error too large: got {} dHz (expected 13874)", res.freq_dhz);
         assert!(res.snr_db >= 15, "expected high SNR, got {} dB", res.snr_db);
     }
+
+    #[test]
+    #[ignore]
+    fn awgn_sensitivity_curve() {
+        let p = msg::pack_standard(b"CQ", b"N6RO", b"CM87").unwrap();
+        let tones = encode_tones(&p);
+        let sigma = 2500.0;
+        let amp_for_snr = |snr_db: f64| -> f64 {
+            let snr_lin = 10.0f64.powf(snr_db / 10.0);
+            (2.0 * snr_lin * sigma * sigma * (2500.0 / 12_000.0)).sqrt()
+        };
+        let n_samp = 24_000 * 14;
+        let mut buf = std::vec![0.0f64; n_samp];
+        let mut pcm = std::vec![0i16; n_samp];
+        let mut rng = Rng(0xA11C_E501);
+        let mut rx = Ft8Receiver::new();
+        let trials = 40usize;
+        std::eprintln!("Ft8Receiver size = {} B", core::mem::size_of::<Ft8Receiver>());
+        for snr in [-14, -15, -16, -17, -18, -19, -20, -21] {
+            let mut hits = 0usize;
+            for tr in 0..trials {
+                for x in &mut buf {
+                    *x = rng.normal() * sigma;
+                }
+                // Randomize fractional frequency (0..6.25 Hz) and DT (0.32..0.76 s)
+                let f_off = (tr as f64 / trials as f64) * 6.25;
+                let dt = 0.32 + ((tr * 7 % trials) as f64 / trials as f64) * 0.44;
+                synth_ft8_24k(&tones, 1000.0 + f_off, dt, amp_for_snr(snr as f64), &mut buf);
+                for (d, &v) in pcm.iter_mut().zip(&buf) {
+                    *d = v.clamp(-32767.0, 32767.0) as i16;
+                }
+                rx.reset();
+                for chunk in pcm.chunks(480) {
+                    rx.push_samples(chunk);
+                }
+                let mut out = [Decoded::EMPTY; MAX_DECODED];
+                let n = rx.finish_slot(&mut out);
+                if out[..n].iter().any(|d| d.payload == p) {
+                    hits += 1;
+                } else if snr == -14 {
+                    std::eprintln!("  MISS @ -14: tr={tr} f_off={f_off:.2}Hz dt={dt:.3}s n={n}");
+                }
+            }
+            std::eprintln!("SNR {:3} dB: {:2}/{} ({:5.1}%)", snr, hits, trials, 100.0 * hits as f64 / trials as f64);
+        }
+        // Pure-noise false-alarm test (40 empty noise slots)
+        let mut false_alarms = 0usize;
+        for _ in 0..40 {
+            for (d, x) in pcm.iter_mut().zip(buf.iter_mut()) {
+                *x = rng.normal() * sigma;
+                *d = x.clamp(-32767.0, 32767.0) as i16;
+            }
+            rx.reset();
+            for chunk in pcm.chunks(480) {
+                rx.push_samples(chunk);
+            }
+            let mut out = [Decoded::EMPTY; MAX_DECODED];
+            false_alarms += rx.finish_slot(&mut out);
+        }
+        std::eprintln!("Pure-noise false alarms: {false_alarms}/40 slots");
+        assert_eq!(false_alarms, 0, "OSD/BP produced false alarms on pure noise!");
+    }
 }

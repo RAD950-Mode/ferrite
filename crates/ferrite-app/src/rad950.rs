@@ -1014,11 +1014,14 @@ pub struct OtaSlotSync {
 }
 
 impl OtaSlotSync {
-    /// Synthetic non-zero epoch base (multiple of 10, clearly below Unix timestamps `> 1e9`).
-    pub const SYNTH_EPOCH: u32 = 10_000;
+    /// Synthetic non-zero epoch base (multiple of 10, 15, and 60, clearly below Unix timestamps `> 1e9`).
+    pub const SYNTH_EPOCH: u32 = 10_020;
     /// Search slot period (`10.35 s` = full `9.55 s` RX capture + `+350 ms` phase step per slot,
     /// i.e. `700 ms` per 2-slot CQ cycle so an unlocked receiver never straddles a 20 s CQ station).
     pub const SEARCH_PERIOD_MS: u32 = 10_350;
+    /// FT8 search slot period (`15.45 s` = full `13.76 s` RX capture + `+450 ms` phase step per slot
+    /// so an off-grid FT8 receiver without GPS/WWV sweeps all 15 s and locks onto any heard station).
+    pub const FT8_SEARCH_PERIOD_MS: u32 = 15_450;
     /// Ticks per `10.35 s` search slot at 2 kHz.
     const SEARCH_PERIOD_TICKS: u32 = Self::SEARCH_PERIOD_MS * 2;
     /// Ticks per `10.00 s` locked slot at 2 kHz.
@@ -1071,10 +1074,45 @@ impl OtaSlotSync {
         false
     }
 
-    /// Compute `(utc_sec, ms_in_sec, uncert_ms, clock_src)` for the current 2 kHz `now_tick`.
-    /// When unlocked, returns a free-running `10.60 s` search clock with `uncert_ms = u16::MAX`
-    /// so every RX slot gets a full `9.55 s` capture window while TX remains safely blocked.
-    pub fn clock(&mut self, now_tick: u32, cal: &CrystalClockCal) -> (u32, u16, u16, ClockSource) {
+    /// Record a decoded FT8 station's `dt_ds` (tenths of a second relative to nominal `+0.50 s` start)
+    /// at `now_tick` (2 kHz). Locks FT8's 15 s slot phase completely off-grid without GPS, WWV, or phone.
+    /// Returns `true` on initial lock transition.
+    pub fn on_ft8_decode(&mut self, dt_ds: i8, now_tick: u32, cal: &CrystalClockCal) -> bool {
+        let dt_ms = (dt_ds as i32) * 100;
+        if dt_ms.abs() > 2_000 {
+            return false;
+        }
+        if !self.locked {
+            if self.search_origin_tick == 0 {
+                self.search_origin_tick = now_tick;
+            }
+            let diff = now_tick.wrapping_sub(self.search_origin_tick);
+            let (elapsed_ms, _) = cal.holdover_elapsed_ms(diff);
+            let cur_slot = elapsed_ms / Self::FT8_SEARCH_PERIOD_MS;
+            let slot_start_tick = self
+                .search_origin_tick
+                .wrapping_add(cur_slot.wrapping_mul(Self::FT8_SEARCH_PERIOD_MS * 2));
+            // Positive dt_ms means peer arrived late -> our slot started early -> retard anchor
+            self.anchor_tick = slot_start_tick.wrapping_add((dt_ms * 2) as u32);
+            self.anchor_sec = Self::SYNTH_EPOCH.wrapping_add(cur_slot.wrapping_mul(15));
+            self.locked = true;
+            return true;
+        }
+        let diff = now_tick.wrapping_sub(self.anchor_tick);
+        let (elapsed_ms, _) = cal.holdover_elapsed_ms(diff);
+        let cur_slot = elapsed_ms / 15_000;
+        let slot_start_tick = self
+            .anchor_tick
+            .wrapping_add(cur_slot.wrapping_mul(30_000));
+        // Gentle 50% slew keeps OTA holdover tightly aligned with the band
+        let slew_ticks = (dt_ms / 2) * 2;
+        self.anchor_tick = slot_start_tick.wrapping_add(slew_ticks as u32);
+        self.anchor_sec = self.anchor_sec.wrapping_add(cur_slot.wrapping_mul(15));
+        false
+    }
+
+    /// Compute `(utc_sec, ms_in_sec, uncert_ms, clock_src)` for RAD950 (10 s search) or FT8 (15 s search).
+    pub fn clock_for(&mut self, now_tick: u32, cal: &CrystalClockCal, ft8_mode: bool) -> (u32, u16, u16, ClockSource) {
         if self.locked {
             let diff = now_tick.wrapping_sub(self.anchor_tick);
             if diff < u32::MAX / 2 {
@@ -1088,7 +1126,6 @@ impl OtaSlotSync {
                     );
                 }
             }
-            // Holdover expired after extended band silence -> resume search
             self.locked = false;
             self.search_origin_tick = now_tick;
         }
@@ -1098,16 +1135,26 @@ impl OtaSlotSync {
         }
         let diff = now_tick.wrapping_sub(self.search_origin_tick);
         let (elapsed_ms, _) = cal.holdover_elapsed_ms(diff);
-        let search_slot = elapsed_ms / Self::SEARCH_PERIOD_MS;
-        let in_slot_ms = (elapsed_ms % Self::SEARCH_PERIOD_MS).min(9_999);
+        let (period_ms, slot_s, max_ms) = if ft8_mode {
+            (Self::FT8_SEARCH_PERIOD_MS, 15u32, 14_999u32)
+        } else {
+            (Self::SEARCH_PERIOD_MS, 10u32, 9_999u32)
+        };
+        let search_slot = elapsed_ms / period_ms;
+        let in_slot_ms = (elapsed_ms % period_ms).min(max_ms);
         (
             Self::SYNTH_EPOCH
-                .wrapping_add(search_slot.wrapping_mul(10))
+                .wrapping_add(search_slot.wrapping_mul(slot_s))
                 .wrapping_add(in_slot_ms / 1000),
             (in_slot_ms % 1000) as u16,
             u16::MAX,
             ClockSource::None,
         )
+    }
+
+    /// Compute `(utc_sec, ms_in_sec, uncert_ms, clock_src)` for the current 2 kHz `now_tick` (10 s RAD950 search).
+    pub fn clock(&mut self, now_tick: u32, cal: &CrystalClockCal) -> (u32, u16, u16, ClockSource) {
+        self.clock_for(now_tick, cal, false)
     }
 }
 
@@ -1518,11 +1565,40 @@ impl Rad950Host {
         true
     }
 
-    /// Process a decoded FT8 message from DSP and persist any completed FT8 QSO to the flash journal.
+    /// Process a decoded FT8 message from DSP: classify against the unified SPI flash log (`WKD`/`NEW`/`BND`),
+    /// chime on new stations/grids, drive hands-free Hunter (`AutoAnswer`), and persist completed FT8 QSOs.
     pub fn on_ft8_rx(&mut self, d: ferrite_core::uft8::Decoded) {
         let mut cb = [0u8; 6];
         let cn = self.profile.callsign().map_or(0, |c| c.decode(&mut cb));
-        self.ft8.on_rx(d, &cb[..cn]);
+        let my_call = &cb[..cn];
+        self.ft8.on_rx(d, my_call);
+        if self.ft8.row_count > 0 {
+            let dial = self.ft8.dial();
+            let row = self.ft8.rows[0];
+            if row.peer_len > 0 {
+                let st = self.store.classify_peer(row.peer_bytes(), row.peer_grid, dial, false);
+                self.ft8.rows[0].worked = st.worked;
+                self.ft8.rows[0].award = st.award;
+                let is_self = !my_call.is_empty() && row.peer_bytes().eq_ignore_ascii_case(my_call);
+                if !is_self && row.is_cq {
+                    if self.profile.alert_tones && self.pending_chime == 0 && (!st.worked || st.award != GridAward::None) {
+                        self.pending_chime = 1;
+                    }
+                    // Hands-free FT8 Hunter (`6` / `# -> Auto-Answer`): auto-answer qualifying CQs!
+                    if self.ft8.stage == crate::ft8::Ft8Stage::Idle
+                        && self.auto_answer != AutoAnswer::Off
+                        && !self.tx_in_flight
+                        && self.utc_ready()
+                        && is_tx_allowed_dial(dial)
+                        && self.profile.coop_rx != CoopRxMode::Capture
+                        && !my_call.is_empty()
+                        && self.auto_answer.matches(st)
+                    {
+                        self.ft8.answer_row(0);
+                    }
+                }
+            }
+        }
         self.drain_ft8_log();
     }
 
@@ -2594,5 +2670,56 @@ mod tests {
         extra.peer_id[..4].copy_from_slice(b"N6RO");
         extra.slot = 5000;
         assert_eq!(s.save_contact(&extra), SaveOutcome::LogFull);
+    }
+
+    #[test]
+    fn ft8_offgrid_ota_sync_hunter_badges_qrm_dodge_and_sos() {
+        // 1. Off-grid FT8 OTA clock sync locks 15 s slot phase purely from a heard station's dt_ds
+        let cal = CrystalClockCal::new();
+        let mut ota = OtaSlotSync::new();
+        let (sec0, _, unc0, src0) = ota.clock_for(2_000, &cal, true);
+        assert_eq!(src0, ClockSource::None);
+        assert_eq!(unc0, u16::MAX);
+        assert!(sec0 >= OtaSlotSync::SYNTH_EPOCH);
+        // Station decodes at +0.3 s late (`dt_ds = 3`) during search slot 0 -> locks OTA!
+        assert!(ota.on_ft8_decode(3, 2_000 + 28_000, &cal));
+        let (sec1, ms1, unc1, src1) = ota.clock_for(2_000 + 30_600, &cal, true);
+        assert_eq!(src1, ClockSource::Ota);
+        assert!(unc1 <= MAX_TX_UNCERT_MS);
+        assert_eq!(sec1 % 15, 0);
+        assert!(ms1 < 100, "locked slot boundary should align within 100 ms, got {ms1}");
+
+        // 2. Unified NEW/BND/WKD badges + chimes + hands-free FT8 Hunter (AutoAnswer::NewGrid)
+        let mut h = make_host(b"N6RO", *b"CM87", 0);
+        h.ft8_mode = true;
+        h.auto_answer = AutoAnswer::NewGrid;
+        h.update_clock(1_760_000_010, 0, 20, ClockSource::Gps, None);
+        let p_cq = ferrite_core::uft8::pack_standard(b"CQ", b"WP2Z", b"FK77").unwrap();
+        h.on_ft8_rx(ferrite_core::uft8::Decoded { payload: p_cq, audio_hz: 900, dt_ds: 0, snr_db: -11 });
+        assert_eq!(h.ft8.rows[0].award, GridAward::NewGrid);
+        assert!(!h.ft8.rows[0].worked);
+        assert_eq!(h.pending_chime, 1, "should ding on new grid CQ");
+        assert_eq!(h.ft8.stage, crate::ft8::Ft8Stage::Call, "Hunter should auto-answer new grid CQ");
+
+        // 3. Clear-freq QRM dodge moves away from occupied 900 Hz before CQ
+        h.ft8.stop();
+        h.ft8.tx_audio_hz = 900;
+        h.ft8.start_cq(100);
+        assert!(h.ft8.tx_audio_hz.abs_diff(900) >= 150, "expected clear-freq dodge away from 900 Hz, got {}", h.ft8.tx_audio_hz);
+
+        // 4. 13-char FT8 SOS emergency beacon encodes & decodes cleanly via WSJT-X standard free-text
+        h.ft8.start_sos(b"N6RO", b"CM87", 100);
+        assert_eq!(h.ft8.stage, crate::ft8::Ft8Stage::FreeText);
+        assert_eq!(&h.ft8.free_text[..h.ft8.free_text_len as usize], b"SOS N6RO CM87");
+        h.ft8.on_clock(101 * 15, 0, true, false, true, 0, b"N6RO", b"CM87");
+        assert!(h.ft8.pending_tx.take().is_some());
+        assert_eq!(h.ft8.last_tx_bytes(), b"SOS N6RO CM87");
+        // SOS stays armed after TX completion until operator stops it
+        h.ft8.on_tx_done(true);
+        assert_eq!(h.ft8.stage, crate::ft8::Ft8Stage::FreeText);
+        // Normal free text returns to Idle after transmitting once
+        h.ft8.start_free_text(b"OK AT CAMP", 102);
+        h.ft8.on_tx_done(true);
+        assert_eq!(h.ft8.stage, crate::ft8::Ft8Stage::Idle);
     }
 }

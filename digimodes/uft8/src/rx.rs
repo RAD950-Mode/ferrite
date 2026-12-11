@@ -5,7 +5,7 @@
 //! Strictly `<= 21,864 B` so it fits inside Ferrite's shared `Decoder` union with zero extra RAM.
 
 use core::mem::ManuallyDrop;
-use crate::ldpc::{decode_bp, BpScratch, N_BITS, N_SYMBOLS};
+use crate::ldpc::{decode_bp, decode_osd, encode_tones, BpScratch, OsdScratch, N_BITS, N_SYMBOLS};
 use crate::tables::{COSTAS, POLY_24K_TO_6K4};
 use udsp::fft::{cfft, real_power};
 use udsp::log::log2_q8;
@@ -93,6 +93,12 @@ impl PolyResampler {
     }
 }
 
+/// Scratch space shared between streaming `pcm_ring` (`2,048 B`) and end-of-slot GF(2) `OsdScratch` (`2,184 B`).
+union PcmOrOsd {
+    pcm: [i16; FFT_N],
+    osd: ManuallyDrop<OsdScratch>,
+}
+
 /// Scratch space shared between streaming `on_half_symbol` FFT (`2,048 B`) and end-of-slot
 /// `finish_slot` LDPC belief propagation (`~1.4 KB`), keeping both functions' stack frames `< 300 B`.
 union Ft8Scratch {
@@ -102,7 +108,7 @@ union Ft8Scratch {
 
 pub struct Ft8Receiver {
     resamp: PolyResampler,
-    pcm_ring: [i16; FFT_N],
+    pcm_osd: PcmOrOsd,
     pcm_pos: u16,
     sample_count: u32,
     rows: u16,
@@ -117,11 +123,15 @@ pub struct Ft8Receiver {
 
 const _: () = assert!(core::mem::size_of::<Ft8Receiver>() <= 21_864);
 
+/// Inverse companding centroids (in `0.376 dB` log-power units) matching `on_half_symbol`'s
+/// non-linear 3-bit quantizer so `costas_score` and `extract_llrs` compute true dB log-likelihoods.
+const Q_DB: [i32; 8] = [0, 4, 9, 13, 18, 24, 31, 39];
+
 impl Ft8Receiver {
     pub const fn new() -> Self {
         Self {
             resamp: PolyResampler::new(),
-            pcm_ring: [0; FFT_N],
+            pcm_osd: PcmOrOsd { pcm: [0; FFT_N] },
             pcm_pos: 0,
             sample_count: 0,
             rows: 0,
@@ -144,7 +154,7 @@ impl Ft8Receiver {
 
     pub fn reset(&mut self) {
         self.resamp.reset();
-        self.pcm_ring.fill(0);
+        unsafe { self.pcm_osd.pcm.fill(0) };
         self.pcm_pos = 0;
         self.sample_count = 0;
         self.rows = 0;
@@ -197,7 +207,7 @@ impl Ft8Receiver {
     pub fn push_samples(&mut self, samples: &[i16]) {
         for &s in samples {
             if let Some(y) = self.resamp.push(s) {
-                self.pcm_ring[self.pcm_pos as usize] = y;
+                unsafe { self.pcm_osd.pcm[self.pcm_pos as usize] = y };
                 self.pcm_pos = if self.pcm_pos as usize + 1 == FFT_N {
                     0
                 } else {
@@ -219,14 +229,15 @@ impl Ft8Receiver {
 
     #[inline(never)]
     fn on_half_symbol(&mut self, row: usize) {
-        // 1024-point Hann-windowed real FFT (`6.25 Hz/bin`) inside `self.scratch.fft_z` (zero stack array!)
+        // 1024-point Sine-windowed (`sin(pi*i/1024)`, ENBW = 1.23 bins, low scalloping loss across all Hz!)
+        // real FFT (`6.25 Hz/bin`) inside `self.scratch.fft_z` (zero stack array!).
         let z = unsafe { &mut self.scratch.fft_z };
+        let pcm = unsafe { &self.pcm_osd.pcm };
         let mut idx = self.pcm_pos as usize;
         for i in 0..FFT_N {
-            // Hann window: 0.5 * (1 - cos(2*pi*i / 1024)), trig index = i * 4
-            let (c, _) = udsp::trig::cos_sin(i * 4);
-            let w = (32768 - c) >> 1;
-            z[i] = ((self.pcm_ring[idx] as i32 * w) >> 15) as i16;
+            // sin(pi * i / 1024): trig period is 4096 = 2*pi, so pi * i / 1024 -> index i * 2
+            let (_, w) = udsp::trig::cos_sin(i * 2);
+            z[i] = ((pcm[idx] as i32 * w.max(0)) >> 15) as i16;
             idx = if idx + 1 == FFT_N { 0 } else { idx + 1 };
         }
         let shift = cfft(z, FFT_M);
@@ -243,8 +254,8 @@ impl Ft8Receiver {
             out_i += 1;
         });
 
-        // Estimate noise floor as 55th percentile of passband bins
-        let target_lo = (N_BINS * 55) / 100;
+        // Estimate noise floor as 50th percentile (median) of passband bins
+        let target_lo = N_BINS / 2;
         let mut seen = 0usize;
         let mut floor = 0i32;
         for (b, &cnt) in hist.iter().enumerate() {
@@ -254,10 +265,27 @@ impl Ft8Receiver {
                 break;
             }
         }
-        // Quantize excess power into 3 bits (`0..=7`): ~2.25 dB/step -> ~16 dB above noise median
+        // Non-linear weak-signal 3-bit companding: fine ~1.3 dB steps from -1..+6 dB above noise median
+        // for -17..-21 dB weak signals, stretching up to +12 dB so strong signals never clip against noise!
         for b in 0..N_BINS {
-            let lp = self.cur[b];
-            let q = ((lp as i32 - floor).max(0) / 6).clamp(0, 7) as u8;
+            let d = self.cur[b] as i32 - floor;
+            let q: u8 = if d < -2 {
+                0
+            } else if d < 4 {
+                1
+            } else if d < 8 {
+                2
+            } else if d < 12 {
+                3
+            } else if d < 17 {
+                4
+            } else if d < 23 {
+                5
+            } else if d < 31 {
+                6
+            } else {
+                7
+            };
             self.set_cell(row, b, q);
         }
 
@@ -285,45 +313,84 @@ impl Ft8Receiver {
         }
     }
 
-    /// Costas 3x7 sync score at `(start_row, f0_bin)`.
-    /// Compares the expected Costas tone against non-adjacent tones (`|dt| >= 2`) and `±1` symbol in time
-    /// so signals up to `±3.1 Hz` off-bin (Hann mainlobe spillover into `t±1`) still peak cleanly!
-    fn costas_score(&self, start_row: usize, f0: usize) -> i32 {
-        let mut score = 0i32;
+    /// Costas 3x7 sync score at `(start_row, f0_bin)`, returning `(best_score, is_half_bin)`
+    /// so signals sitting halfway between FFT bins (`+3.125 Hz`) are detected at full sensitivity.
+    fn costas_score(&self, start_row: usize, f0: usize) -> (i32, bool) {
+        let mut s0 = 0i32;
+        let mut s_half = 0i32;
+        let can_half = f0 + 8 < N_BINS;
         for &blk in &[0usize, 36, 72] {
             for (k, &tone) in COSTAS.iter().enumerate() {
                 let r = start_row + (blk + k) * 2;
                 if r >= N_ROWS {
-                    return i32::MIN;
+                    return (i32::MIN, false);
                 }
                 let t = tone as usize;
-                let sig = self.get_cell(r, f0 + t) as i32;
-                let mut bg = 0i32;
-                let mut cnt = 0i32;
+                let mut c = [0i32; 9];
                 for dt in 0..8usize {
-                    if dt.abs_diff(t) >= 2 {
-                        bg += self.get_cell(r, f0 + dt) as i32;
-                        cnt += 1;
+                    c[dt] = Q_DB[self.get_cell(r, f0 + dt) as usize];
+                }
+                if can_half {
+                    c[8] = Q_DB[self.get_cell(r, f0 + 8) as usize];
+                }
+                // On-bin score: contrast `2*c[t]` against the 7 other tones + ±1 symbol in time
+                let sig0 = c[t] * 2;
+                let mut bg0 = 0i32;
+                let mut cnt0 = 0i32;
+                for dt in 0..8usize {
+                    if dt != t {
+                        bg0 += c[dt] * 2;
+                        cnt0 += 1;
                     }
                 }
                 if r >= 2 {
-                    bg += self.get_cell(r - 2, f0 + t) as i32;
-                    cnt += 1;
+                    bg0 += Q_DB[self.get_cell(r - 2, f0 + t) as usize] * 2;
+                    cnt0 += 1;
                 }
                 if r + 2 < N_ROWS {
-                    bg += self.get_cell(r + 2, f0 + t) as i32;
-                    cnt += 1;
+                    bg0 += Q_DB[self.get_cell(r + 2, f0 + t) as usize] * 2;
+                    cnt0 += 1;
                 }
-                score += sig * cnt - bg;
+                s0 += sig0 * cnt0 - bg0;
+
+                // Half-bin (`+3.125 Hz`) score: sum straddled bins `c[t] + c[t+1]`, excluding `dt` whose pair touches `t` or `t+1`
+                if can_half {
+                    let sig_h = c[t] + c[t + 1];
+                    let mut bg_h = 0i32;
+                    let mut cnt_h = 0i32;
+                    for dt in 0..8usize {
+                        if dt.abs_diff(t) >= 2 {
+                            bg_h += c[dt] + c[dt + 1];
+                            cnt_h += 1;
+                        }
+                    }
+                    if r >= 2 {
+                        bg_h += Q_DB[self.get_cell(r - 2, f0 + t) as usize]
+                            + Q_DB[self.get_cell(r - 2, f0 + t + 1) as usize];
+                        cnt_h += 1;
+                    }
+                    if r + 2 < N_ROWS {
+                        bg_h += Q_DB[self.get_cell(r + 2, f0 + t) as usize]
+                            + Q_DB[self.get_cell(r + 2, f0 + t + 1) as usize];
+                        cnt_h += 1;
+                    }
+                    s_half += sig_h * cnt_h - bg_h;
+                }
             }
         }
-        score
+        // Normalize half-bin (`cnt_h` ≈ 7 vs `cnt0` ≈ 9 -> `*9/8` mild boost so on-bin peaks stay accurate)
+        let s_half_norm = (s_half * 9) >> 3;
+        if can_half && s_half_norm > s0 {
+            (s_half_norm, true)
+        } else {
+            (s0, false)
+        }
     }
 
-    /// Extract normalized 174-bit soft LLRs (`positive => bit 0`, `negative => bit 1`) into `self.llr`
+    /// Extract MAD-normalized 174-bit soft LLRs (`positive => bit 0`, `negative => bit 1`) into `self.llr`
     /// for candidate `(start_row, f0)` with optional `+0.5` bin (`+3.125 Hz`) interpolation.
     fn extract_llrs(&mut self, start_row: usize, f0: usize, half_bin: bool) {
-        let mut max_abs = 1i32;
+        let mut sum_abs = 0i32;
         let mut data_sym = 0usize;
 
         for k in 0..N_SYMBOLS {
@@ -333,49 +400,61 @@ impl Ft8Receiver {
             let r = start_row + k * 2;
             let mut s = [0i32; 8];
             for t in 0..8 {
-                let a = self.get_cell(r, f0 + t) as i32;
+                let a = Q_DB[self.get_cell(r, f0 + t) as usize];
                 s[t] = if half_bin && f0 + t + 1 < N_BINS {
-                    a + self.get_cell(r, f0 + t + 1) as i32
+                    a + Q_DB[self.get_cell(r, f0 + t + 1) as usize]
                 } else {
                     a * 2
                 };
             }
             // Gray map: 000->0, 001->1, 010->3, 011->2, 100->5, 101->6, 110->4, 111->7
-            let b0 = s[0].max(s[1]).max(s[3]).max(s[2]) - s[5].max(s[6]).max(s[4]).max(s[7]);
-            let b1 = s[0].max(s[1]).max(s[5]).max(s[6]) - s[3].max(s[2]).max(s[4]).max(s[7]);
-            let b2 = s[0].max(s[3]).max(s[5]).max(s[4]) - s[1].max(s[2]).max(s[6]).max(s[7]);
+            let b0 = (s[0].max(s[1]).max(s[3]).max(s[2]) - s[5].max(s[6]).max(s[4]).max(s[7])).clamp(-120, 120);
+            let b1 = (s[0].max(s[1]).max(s[5]).max(s[6]) - s[3].max(s[2]).max(s[4]).max(s[7])).clamp(-120, 120);
+            let b2 = (s[0].max(s[3]).max(s[5]).max(s[4]) - s[1].max(s[2]).max(s[6]).max(s[7])).clamp(-120, 120);
             let base = data_sym * 3;
-            // Raw scores are bounded in [-14..+14], so they fit directly in i8 before scaling!
             self.llr[base] = b0 as i8;
             self.llr[base + 1] = b1 as i8;
             self.llr[base + 2] = b2 as i8;
-            max_abs = max_abs.max(b0.abs()).max(b1.abs()).max(b2.abs());
+            sum_abs += b0.abs() + b1.abs() + b2.abs();
             data_sym += 1;
         }
 
+        // Normalize by mean(|llr|) (immune to single-symbol QRN spikes!) targeting mean(|llr|) ≈ 28
+        let den = sum_abs.max(1);
         for i in 0..N_BITS {
-            self.llr[i] = ((self.llr[i] as i32 * 60) / max_abs).clamp(-100, 100) as i8;
+            self.llr[i] = ((self.llr[i] as i32 * (28 * N_BITS as i32)) / den).clamp(-100, 100) as i8;
         }
     }
 
-    /// Run end-of-slot Costas sync acquisition and LDPC(174, 91) + CRC-14 decoding, writing up to
-    /// `MAX_DECODED` unique messages into `out` and returning the count.
-    #[inline(never)]
-    pub fn finish_slot(&mut self, out: &mut [Decoded; MAX_DECODED]) -> usize {
-        let captured = self.rows as usize;
-        // Need at least 78 full symbols + last symbol = 157 half-symbol rows
-        if captured < 157 {
-            return 0;
+    /// Attenuate a decoded signal's 79-symbol tone footprint in `wf` (Successive Interference Cancellation)
+    /// so weaker overlapping/adjacent signals pop cleanly out on Pass 2.
+    fn subtract_signal(&mut self, start_row: usize, f0: usize, half_bin: bool, payload: &[u8; 10]) {
+        let tones = encode_tones(payload);
+        for (k, &tone) in tones.iter().enumerate() {
+            let r = start_row + k * 2;
+            let b = f0 + tone as usize;
+            for dr in 0..=1usize {
+                if r + dr < N_ROWS && b < N_BINS {
+                    self.set_cell(r + dr, b, 1);
+                    if half_bin && b + 1 < N_BINS {
+                        self.set_cell(r + dr, b + 1, 1);
+                    }
+                }
+            }
         }
-        let max_start = captured - 157;
-        const MAX_CAND: usize = 12;
-        let mut best: [(i32, u8, u16); MAX_CAND] = [(i32::MIN, 0, 0); MAX_CAND];
+    }
+
+    /// Run one Costas + LDPC(BP + OSD-1/2) decode pass, appending unique messages to `out`.
+    fn decode_pass(&mut self, max_start: usize, out: &mut [Decoded; MAX_DECODED], n_out: &mut usize, max_cand: usize, osd_limit: usize) -> usize {
+        const CAP_CAND: usize = 12;
+        let max_cand = max_cand.min(CAP_CAND);
+        let mut best: [(i32, u8, u16, bool); CAP_CAND] = [(i32::MIN, 0, 0, false); CAP_CAND];
         let mut n_best = 0usize;
 
         for start_row in 0..=max_start {
             for f0 in 0..=(N_BINS - 8) {
-                let score = self.costas_score(start_row, f0);
-                if score <= 0 || (n_best == MAX_CAND && score <= best[MAX_CAND - 1].0) {
+                let (score, is_half) = self.costas_score(start_row, f0);
+                if score <= 0 || (n_best == max_cand && score <= best[max_cand - 1].0) {
                     continue;
                 }
                 let mut dup = None;
@@ -387,17 +466,16 @@ impl Ft8Receiver {
                 }
                 if let Some(di) = dup {
                     if score > best[di].0 {
-                        best[di] = (score, start_row as u8, f0 as u16);
+                        best[di] = (score, start_row as u8, f0 as u16, is_half);
                     } else {
                         continue;
                     }
-                } else if n_best < MAX_CAND {
-                    best[n_best] = (score, start_row as u8, f0 as u16);
+                } else if n_best < max_cand {
+                    best[n_best] = (score, start_row as u8, f0 as u16, is_half);
                     n_best += 1;
                 } else {
-                    best[MAX_CAND - 1] = (score, start_row as u8, f0 as u16);
+                    best[max_cand - 1] = (score, start_row as u8, f0 as u16, is_half);
                 }
-                // Insertion sort descending by score
                 for i in 1..n_best {
                     let mut j = i;
                     while j > 0 && best[j].0 > best[j - 1].0 {
@@ -408,46 +486,77 @@ impl Ft8Receiver {
             }
         }
 
-        let mut n_out = 0usize;
-        for (cand_i, &(score, start_row, f0)) in best.iter().take(n_best).enumerate() {
-            if n_out >= MAX_DECODED {
+        let mut added = 0usize;
+        for (cand_i, &(score, start_row, f0, pref_half)) in best.iter().take(n_best).enumerate() {
+            if *n_out >= MAX_DECODED {
                 break;
             }
             let mut decoded_a91 = None;
-            let mut half_hit = false;
-            self.extract_llrs(start_row as usize, f0 as usize, false);
-            let a91_0 = {
-                let llr = &self.llr;
-                let bp = unsafe { &mut *self.scratch.bp };
-                decode_bp(llr, bp, 20)
+            let mut hit_f0 = f0 as usize;
+            let mut half_hit = pref_half;
+            // Try preferred (f0, pref_half) first, then both ±0.5-bin neighbors if needed!
+            let attempts: [(usize, bool); 3] = if pref_half {
+                [(f0 as usize, true), (f0 as usize, false), ((f0 as usize + 1).min(N_BINS - 8), false)]
+            } else {
+                [(f0 as usize, false), (f0 as usize, true), ((f0 as usize).saturating_sub(1), true)]
             };
-            if let Some(a91) = a91_0 {
-                decoded_a91 = Some(a91);
-            } else if cand_i < 6 {
-                self.extract_llrs(start_row as usize, f0 as usize, true);
+            let max_try = if cand_i < 6 { 3 } else { 1 };
+            for &(try_f0, try_half) in &attempts[..max_try] {
+                self.extract_llrs(start_row as usize, try_f0, try_half);
                 let llr = &self.llr;
                 let bp = unsafe { &mut *self.scratch.bp };
-                if let Some(a91) = decode_bp(llr, bp, 20) {
+                let r = decode_bp(llr, bp, 20);
+                let r = if r.is_some() {
+                    r
+                } else if cand_i < osd_limit {
+                    let osd = unsafe { &mut *self.pcm_osd.osd };
+                    decode_osd(bp.best_post(), llr, osd)
+                } else {
+                    None
+                };
+                if let Some(a91) = r {
                     decoded_a91 = Some(a91);
-                    half_hit = true;
+                    hit_f0 = try_f0;
+                    half_hit = try_half;
+                    break;
                 }
             }
             if let Some(a91) = decoded_a91 {
                 let mut payload = [0u8; 10];
                 payload.copy_from_slice(&a91[..10]);
                 payload[9] &= 0xF8;
-                if out[..n_out].iter().any(|d| d.payload == payload) {
+                if out[..*n_out].iter().any(|d| d.payload == payload) {
                     continue;
                 }
-                // Nominal start is row 6 (+0.48 s); each row is 0.08 s -> dt_ds = (start_row - 6) * 8 / 10
                 let dt_ds = (((start_row as i32 - 6) * 8) / 10).clamp(-15, 25) as i8;
-                let audio_hz = (((FIRST_BIN + f0 as usize) * 25) / 4 + if half_hit { 3 } else { 0 }) as u16;
-                // Empirical SNR mapping from Costas contrast score
-                let snr_db = (-24 + (score / 42)).clamp(-24, 15) as i8;
-                out[n_out] = Decoded { payload, audio_hz, dt_ds, snr_db };
-                n_out += 1;
+                let audio_hz = (((FIRST_BIN + hit_f0) * 25) / 4 + if half_hit { 3 } else { 0 }) as u16;
+                let snr_db = (-24 + (score / 640)).clamp(-24, 15) as i8;
+                out[*n_out] = Decoded { payload, audio_hz, dt_ds, snr_db };
+                *n_out += 1;
+                added += 1;
+                self.subtract_signal(start_row as usize, hit_f0, half_hit, &payload);
             }
         }
+        added
+    }
+
+    /// Run end-of-slot 2-pass Costas + LDPC(BP + OSD-1/2) + SIC decoding, writing up to
+    /// `MAX_DECODED` unique messages into `out` and returning the count.
+    #[inline(never)]
+    pub fn finish_slot(&mut self, out: &mut [Decoded; MAX_DECODED]) -> usize {
+        let captured = self.rows as usize;
+        if captured < 157 {
+            return 0;
+        }
+        let max_start = captured - 157;
+        let mut n_out = 0usize;
+        let added1 = self.decode_pass(max_start, out, &mut n_out, 12, 6);
+        // Pass 2 (SIC): if Pass 1 decoded and subtracted any strong signals, re-scan for hidden weaker ones!
+        if added1 > 0 && n_out < MAX_DECODED {
+            let _ = self.decode_pass(max_start, out, &mut n_out, 6, 3);
+        }
+        // Clear `pcm_osd` back to clean PCM zeros for the next slot's streaming capture.
+        unsafe { self.pcm_osd.pcm.fill(0) };
         n_out
     }
 }
