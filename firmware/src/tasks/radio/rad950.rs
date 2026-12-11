@@ -364,7 +364,7 @@ impl Radio {
         log(if completed { b"rad950 tx done" } else { b"rad950 tx aborted" }, 0);
     }
 
-    /// Transmit the staged `chan::FT8_TX` 79-symbol 8-GFSK burst via BK4829 DC-held Tone 1 + `REG_40` deviation.
+    /// Transmit the staged `chan::FT8_TX` 79-symbol 8-GFSK burst via BK4829 all-ones CDCSS + `REG_40` deviation.
     pub(super) async fn ft8_tx(&mut self, freq: Freq10, power: u8, m0: u8) {
         self.narrow_fsk_tx(freq, power, m0, false).await;
     }

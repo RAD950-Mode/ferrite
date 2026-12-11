@@ -257,14 +257,20 @@ impl WsprReceiver {
         }
     }
 
-    /// Unpack 5 consecutive 3-bit cells `[bin..bin+5]` in one u32 load + shift.
-    #[inline]
-    fn get_5_qdb(&self, row: usize, bin: usize) -> [i32; 5] {
+    /// Load 6 consecutive 3-bit packed waterfall cells `[bin..bin+6]` as a packed 18-bit `u32`.
+    #[inline(always)]
+    fn raw_6(&self, row: usize, bin: usize) -> u32 {
         let bit_pos = (row * N_BINS + bin) * 3;
         let byte_i = bit_pos >> 3;
         let shift = bit_pos & 7;
         let b = &self.wf[byte_i..byte_i + 4];
-        let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> shift;
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> shift
+    }
+
+    /// Unpack 5 consecutive 3-bit cells `[bin..bin+5]` in one u32 load + shift.
+    #[inline]
+    fn get_5_qdb(&self, row: usize, bin: usize) -> [i32; 5] {
+        let raw = self.raw_6(row, bin);
         [
             Q_DB[(raw & 7) as usize],
             Q_DB[((raw >> 3) & 7) as usize],
@@ -277,11 +283,7 @@ impl WsprReceiver {
     /// Unpack 6 consecutive 3-bit cells `[bin..bin+6]` in one u32 load + shift (18 bits + <=7 shift <= 25 bits).
     #[inline]
     fn get_6_qdb(&self, row: usize, bin: usize) -> [i32; 6] {
-        let bit_pos = (row * N_BINS + bin) * 3;
-        let byte_i = bit_pos >> 3;
-        let shift = bit_pos & 7;
-        let b = &self.wf[byte_i..byte_i + 4];
-        let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> shift;
+        let raw = self.raw_6(row, bin);
         [
             Q_DB[(raw & 7) as usize],
             Q_DB[((raw >> 3) & 7) as usize],
@@ -461,18 +463,23 @@ impl WsprReceiver {
             } else {
                 (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize
             };
-            let c = self.get_5_qdb(r, bf);
-            let diff0 = (c[1] + c[3]) - (c[0] + c[2]);
+            let raw = self.raw_6(r, bf);
+            let c0 = Q_DB[(raw & 7) as usize];
+            let c1 = Q_DB[((raw >> 3) & 7) as usize];
+            let c2 = Q_DB[((raw >> 6) & 7) as usize];
+            let c3 = Q_DB[((raw >> 9) & 7) as usize];
+            let diff0 = (c1 + c3) - (c0 + c2);
             if sync_bit != 0 {
                 s0_1 += diff0;
             } else {
                 s0_0 -= diff0;
             }
             if can_half {
-                let p0 = c[0] + c[1];
-                let p1 = c[1] + c[2];
-                let p2 = c[2] + c[3];
-                let p3 = c[3] + c[4];
+                let c4 = Q_DB[((raw >> 12) & 7) as usize];
+                let p0 = c0 + c1;
+                let p1 = c1 + c2;
+                let p2 = c2 + c3;
+                let p3 = c3 + c4;
                 let diff_h = p1.max(p3) - p0.max(p2);
                 if sync_bit != 0 {
                     sh_1 += diff_h;
@@ -848,16 +855,11 @@ impl WsprReceiver {
                 }
             }
             // 2. Fallback: Anti-Alias 9-segment half-bin Viterbi SYNC tracker (catches ±4.4 Hz non-linear crystal wander!)
-            if found.is_none() && (ci < 4 || ci + 1 == n_best) {
+            if found.is_none() && (ci < 2 || ci + 1 == n_best) {
                 let base_hp = (best_f0 as i32) * 2 + if best_half { 1 } else { 0 };
-                for &sr_off in &[0i32, -1, 1] {
-                    let try_sr = (best_sr as i32 + sr_off).clamp(0, max_start as i32) as usize;
-                    curve = self.track_sync_curve(try_sr, base_hp, best_drift);
-                    if let Some((msg, tones, contrast)) = self.try_fano_curve(try_sr, &curve, &mut deint) {
-                        best_sr = try_sr;
-                        found = Some((msg, tones, curve[81], contrast));
-                        break;
-                    }
+                curve = self.track_sync_curve(best_sr, base_hp, best_drift);
+                if let Some((msg, tones, contrast)) = self.try_fano_curve(best_sr, &curve, &mut deint) {
+                    found = Some((msg, tones, curve[81], contrast));
                 }
             }
 

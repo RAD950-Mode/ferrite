@@ -139,7 +139,7 @@ impl Radio {
         log(b"rad950 tx start", 0);
     }
 
-    /// Start a live 79-symbol FT8 8-GFSK burst on chip `n` via DC-held Tone 1 + `REG_40` deviation
+    /// Start a live 79-symbol FT8 8-GFSK burst on chip `n` via all-ones CDCSS + `REG_40` deviation
     /// updated every exact `2.000 ms` (`FT8_STEP_HZ = 500`) by TMR5.
     pub(super) fn ft8_live_start(
         &mut self,
