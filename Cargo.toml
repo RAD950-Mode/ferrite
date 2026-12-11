@@ -48,7 +48,7 @@ panic = "abort"       # the radio target's rustflags add -Cpanic=immediate-abort
 debug = true          # symbols only; not in the flashed image
 
 [profile.release.package.urad950]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.uft8]
 opt-level = "s"
