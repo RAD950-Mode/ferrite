@@ -274,6 +274,24 @@ impl WsprReceiver {
         ]
     }
 
+    /// Unpack 6 consecutive 3-bit cells `[bin..bin+6]` in one u32 load + shift (18 bits + <=7 shift <= 25 bits).
+    #[inline(always)]
+    fn get_6_qdb(&self, row: usize, bin: usize) -> [i32; 6] {
+        let bit_pos = (row * N_BINS + bin) * 3;
+        let byte_i = bit_pos >> 3;
+        let shift = bit_pos & 7;
+        let b = &self.wf[byte_i..byte_i + 4];
+        let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> shift;
+        [
+            Q_DB[(raw & 7) as usize],
+            Q_DB[((raw >> 3) & 7) as usize],
+            Q_DB[((raw >> 6) & 7) as usize],
+            Q_DB[((raw >> 9) & 7) as usize],
+            Q_DB[((raw >> 12) & 7) as usize],
+            Q_DB[((raw >> 15) & 7) as usize],
+        ]
+    }
+
     /// Feed a block of `24 kHz` signed 16-bit audio samples from Si4732 USB RX.
     pub fn push_24k(&mut self, samples: &[i16]) {
         for &s in samples {
@@ -505,29 +523,26 @@ impl WsprReceiver {
         (sc0, false)
     }
 
-    /// Extract 162 interleaved soft channel bits (`+` => bit 1, `-` => bit 0) at `(start_row, f0, drift_bins, half_bin)`,
-    /// normalized to `mean(|llr|) ≈ 28`, and de-interleave into `deint`.
-    fn extract_deint_llrs(&self, start_row: usize, f0: usize, drift_bins: i32, half_bin: bool, deint: &mut [i8; N_SYMBOLS]) {
+    /// Extract 162 deinterleaved soft LLRs along a per-symbol half-bin trajectory `half_pos[k]`
+    /// (where `half_pos = bin * 2 + is_half`), and return `(ok, contrast)` helper for tone verification.
+    fn extract_llrs_curve(&self, start_row: usize, half_pos: &[u16; N_SYMBOLS], deint: &mut [i8; N_SYMBOLS]) {
         let mut raw = [0i32; N_SYMBOLS];
         let mut sum_abs = 0i32;
-
         for (k, &sync_bit) in SYNC.iter().enumerate() {
             let r = start_row + (k << 1);
-            let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
+            let hp = half_pos[k] as usize;
+            let bf = (hp >> 1).min(N_BINS - 5);
+            let half = (hp & 1) != 0;
             let c = self.get_5_qdb(r, bf);
-            let s = if half_bin {
+            let s = if half {
                 [c[0] + c[1], c[1] + c[2], c[2] + c[3], c[3] + c[4]]
             } else {
                 [c[0] * 2, c[1] * 2, c[2] * 2, c[3] * 2]
             };
-            // Data bit 1 -> tone `2 + sync_bit`; Data bit 0 -> tone `0 + sync_bit`!
-            let e1 = s[2 + sync_bit as usize];
-            let e0 = s[sync_bit as usize];
-            let v = (e1 - e0).clamp(-120, 120);
+            let v = (s[2 + sync_bit as usize] - s[sync_bit as usize]).clamp(-120, 120);
             raw[k] = v;
             sum_abs += v.abs();
         }
-
         let den = sum_abs.max(1);
         let mut norm = [0i8; N_SYMBOLS];
         for k in 0..N_SYMBOLS {
@@ -536,16 +551,17 @@ impl WsprReceiver {
         deinterleave(&norm, deint);
     }
 
-    /// Verify a Fano-decoded candidate by re-encoding its 162 tones and checking matched-tone
-    /// contrast against the 3 non-transmitted tones across all 162 symbols (eliminates false decodes!).
-    fn verify_tones(&self, start_row: usize, f0: usize, drift_bins: i32, half_bin: bool, tones: &[u8; N_SYMBOLS]) -> (bool, i32) {
+    /// Verify a Fano-decoded candidate along a per-symbol half-bin trajectory `half_pos[k]`.
+    fn verify_tones_curve(&self, start_row: usize, half_pos: &[u16; N_SYMBOLS], tones: &[u8; N_SYMBOLS]) -> (bool, i32) {
         let mut hits = 0i32;
         let mut contrast = 0i32;
         for (k, &tone) in tones.iter().enumerate() {
             let r = start_row + (k << 1);
-            let bf = (f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize;
+            let hp = half_pos[k] as usize;
+            let bf = (hp >> 1).min(N_BINS - 5);
+            let half = (hp & 1) != 0;
             let c = self.get_5_qdb(r, bf);
-            let s = if half_bin {
+            let s = if half {
                 [c[0] + c[1], c[1] + c[2], c[2] + c[3], c[3] + c[4]]
             } else {
                 [c[0] * 2, c[1] * 2, c[2] * 2, c[3] * 2]
@@ -558,23 +574,162 @@ impl WsprReceiver {
                 hits += 1;
             }
         }
-        // Pure noise averages ~40/162 hits and ~0 contrast; true -28 dB signals hit >= 72/162 and contrast >= 600.
         (hits >= 72 && contrast >= 600, contrast)
     }
 
-    /// Attenuate a decoded WSPR signal's 162-symbol tone footprint in `wf` (SIC) so weaker overlapping spots decode on Pass 2.
-    fn subtract_signal(&mut self, start_row: usize, f0: usize, drift_bins: i32, half_bin: bool, tones: &[u8; N_SYMBOLS]) {
+    /// Attenuate a decoded WSPR signal along `half_pos[k]` in `wf` (SIC) so weaker spots decode on Pass 2.
+    fn subtract_curve(&mut self, start_row: usize, half_pos: &[u16; N_SYMBOLS], tones: &[u8; N_SYMBOLS]) {
         for (k, &tone) in tones.iter().enumerate() {
             let r = start_row + (k << 1);
-            let b = ((f0 as i32 + Self::drift_off(drift_bins, k)).clamp(0, (N_BINS - 5) as i32) as usize) + tone as usize;
+            let hp = half_pos[k] as usize;
+            let b = (hp >> 1).min(N_BINS - 5) + tone as usize;
+            let half = (hp & 1) != 0;
             for dr in 0..=1usize {
                 if r + dr < N_ROWS && b < N_BINS {
                     self.set_cell(r + dr, b, 1);
-                    if half_bin && b + 1 < N_BINS {
+                    if half && b + 1 < N_BINS {
                         self.set_cell(r + dr, b + 1, 1);
                     }
                 }
             }
+        }
+    }
+
+    /// 9-segment half-bin Anti-Alias Viterbi SYNC tracker (`±6` half-bins = `±4.4 Hz` S-curve wander at `0.73 Hz` precision!).
+    /// Combines zero-mean SYNC correlation with an in-band vs flanking-bin envelope term (`in_pk - out_bg`) to
+    /// prevent `+2`-tone parity aliasing on real un-TCXO'd 10m crystals.
+    #[inline(never)]
+    fn track_sync_curve(&self, start_row: usize, base_half: i32, drift_bins: i32) -> [u16; N_SYMBOLS] {
+        const N_SEG: usize = 9; // 9 × 18 = 162 symbols (12.3 s/seg)
+        const H_MIN: i32 = -6;
+        const H_MAX: i32 = 6;
+        const N_ST: usize = (H_MAX - H_MIN + 1) as usize; // 13 half-bin states
+
+        let mut dp_prev = [i32::MIN / 4; N_ST];
+        let mut dp_cur = [i32::MIN / 4; N_ST];
+        let mut back = [[0u8; N_ST]; N_SEG];
+        let max_hp = ((N_BINS - 5) * 2) as i32;
+
+        for seg in 0..N_SEG {
+            let k0 = seg * 18;
+            let k1 = k0 + 18;
+            for st in 0..N_ST {
+                let extra_h = H_MIN + st as i32;
+                let mut s1 = 0i32;
+                let mut s0 = 0i32;
+                let mut env = 0i32;
+                for k in k0..k1 {
+                    let r = start_row + (k << 1);
+                    let hp = (base_half + Self::drift_off(drift_bins, k) * 2 + extra_h).clamp(2, max_hp);
+                    let bf = (hp >> 1) as usize;
+                    let half = (hp & 1) != 0;
+                    // Single u32 load of `[bf-1, bf, bf+1, bf+2, bf+3, bf+4]`!
+                    let g = self.get_6_qdb(r, bf - 1);
+                    let (diff, in_pk, out_bg) = if half {
+                        let p0 = g[1] + g[2];
+                        let p1 = g[2] + g[3];
+                        let p2 = g[3] + g[4];
+                        let p3 = g[4] + g[5];
+                        ((p1.max(p3) - p0.max(p2)) >> 1, p0.max(p1).max(p2).max(p3) >> 1, (g[0] + g[5]) >> 1)
+                    } else {
+                        ((g[2] + g[4]) - (g[1] + g[3]), g[1].max(g[2]).max(g[3]).max(g[4]), (g[0] + g[5]) >> 1)
+                    };
+                    if SYNC[k] != 0 {
+                        s1 += diff;
+                    } else {
+                        s0 -= diff;
+                    }
+                    env += in_pk - out_bg;
+                }
+                let emit = ((s1 * 99 + s0 * 63) >> 6) + (env * 3) / 2;
+                if seg == 0 {
+                    dp_cur[st] = emit - extra_h.abs() * 6;
+                } else {
+                    let mut best_v = i32::MIN / 4;
+                    let mut best_p = st;
+                    for prev in 0..N_ST {
+                        let step = (st as i32 - prev as i32).abs();
+                        if step > 4 {
+                            continue;
+                        }
+                        let v = dp_prev[prev] + emit - step * 10;
+                        if v > best_v {
+                            best_v = v;
+                            best_p = prev;
+                        }
+                    }
+                    dp_cur[st] = best_v;
+                    back[seg][st] = best_p as u8;
+                }
+            }
+            dp_prev = dp_cur;
+        }
+
+        let mut best_end = 6usize;
+        let mut best_v = i32::MIN;
+        for st in 0..N_ST {
+            if dp_prev[st] > best_v {
+                best_v = dp_prev[st];
+                best_end = st;
+            }
+        }
+        let mut seg_h = [0i32; N_SEG];
+        let mut cur = best_end;
+        for seg in (0..N_SEG).rev() {
+            seg_h[seg] = H_MIN + cur as i32;
+            cur = back[seg][cur] as usize;
+        }
+        let mut out = [0u16; N_SYMBOLS];
+        for k in 0..N_SYMBOLS {
+            let extra_h = if k <= 9 {
+                seg_h[0]
+            } else if k >= 153 {
+                seg_h[N_SEG - 1]
+            } else {
+                let u = k - 9;
+                let s = u / 18;
+                let rem = (u % 18) as i32;
+                let num = seg_h[s] * (18 - rem) + seg_h[s + 1] * rem;
+                (num + if num >= 0 { 9 } else { -9 }) / 18
+            };
+            out[k] = (base_half + Self::drift_off(drift_bins, k) * 2 + extra_h).clamp(0, max_hp) as u16;
+        }
+        out
+    }
+
+    fn try_fano_curve(
+        &mut self,
+        start_row: usize,
+        half_pos: &[u16; N_SYMBOLS],
+        deint: &mut [i8; N_SYMBOLS],
+    ) -> Option<(WsprMsg, [u8; N_SYMBOLS], i32)> {
+        self.extract_llrs_curve(start_row, half_pos, deint);
+        let fano = unsafe { &mut *self.iq_fano.fano };
+        let (bits50, _metric) = decode_fano(deint, fano, 20, 14, 18_000)?;
+        // Unbiased check on the 62 independent zero-tail coded bits (`deint[100..162]`)
+        let conv = crate::fano::conv_encode(bits50);
+        let mut tail_matches = 0i32;
+        let mut tail_dot = 0i32;
+        let mut tail_abs = 0i32;
+        for i in 100..N_SYMBOLS {
+            let s = deint[i] as i32;
+            let signed = if conv[i] != 0 { s } else { -s };
+            if signed > 0 {
+                tail_matches += 1;
+            }
+            tail_dot += signed;
+            tail_abs += s.abs();
+        }
+        if tail_matches < 43 || tail_dot * 100 < tail_abs.max(1) * 38 {
+            return None;
+        }
+        let msg = unpack_wspr(bits50)?;
+        let tones = encode_tones(bits50);
+        let (ok, contrast) = self.verify_tones_curve(start_row, half_pos, &tones);
+        if ok {
+            Some((msg, tones, contrast))
+        } else {
+            None
         }
     }
 
@@ -585,8 +740,8 @@ impl WsprReceiver {
         let mut best: [(i32, u8, u8, i8, bool); CAP] = [(i32::MIN, 0, 0, 0, false); CAP];
         let mut n_best = 0usize;
 
-        // Coarse search across drift = {0, -3, +3, -6, +6} bins/2min (covers ±10 Hz/2min thermal drift with zero blind spots!)
-        for &cd in &[0i32, -3, 3, -6, 6] {
+        // Coarse search across drift = {0, -4, +4} bins/2min (fast <900 ms on M4F; Viterbi tracker covers ±4.4 Hz curves!)
+        for &cd in &[0i32, -4, 4] {
             let check_half = cd == 0;
             for start_row in 0..=max_start {
                 for f0 in 0..=(N_BINS - 4) {
@@ -624,24 +779,80 @@ impl WsprReceiver {
             }
         }
 
+        // Also seed the #1 time-averaged 4-bin spectral energy peak (catches curved-drift local HTs whose straight-line sync dipped!)
+        let mut top_env = (0i32, 0usize);
+        for f0 in 1..=(N_BINS - 6) {
+            let mut e = 0i32;
+            let mut r = 12usize;
+            while r < 316 {
+                let g = self.get_6_qdb(r, f0 - 1);
+                e += g[1].max(g[2]).max(g[3]).max(g[4]) - ((g[0] + g[5]) >> 1);
+                r += 6;
+            }
+            if e > top_env.0 {
+                top_env = (e, f0);
+            }
+        }
+        if top_env.0 > 300 {
+            // Find exact start_row of this strong carrier using its TX turn-on/turn-off edge + early-half SYNC!
+            let f_env = top_env.1;
+            let mut b_sr = 3usize.min(max_start);
+            let mut b_f = f_env;
+            let mut b_sc = i32::MIN;
+            for sr in 0..=max_start {
+                for f_try in f_env.saturating_sub(1)..=(f_env + 1).min(N_BINS - 5) {
+                    // First 72 symbols (49 s): short enough that slow S-curve wander is tiny, long enough for sharp SYNC!
+                    let mut s1 = 0i32;
+                    let mut s0 = 0i32;
+                    for (k, &sb) in SYNC.iter().enumerate().take(72) {
+                        let c = self.get_5_qdb(sr + (k << 1), f_try);
+                        let diff = (c[1] + c[3]) - (c[0] + c[2]);
+                        if sb != 0 {
+                            s1 += diff;
+                        } else {
+                            s0 -= diff;
+                        }
+                    }
+                    let sc = (s1 * 99 + s0 * 63) >> 6;
+                    if sc > b_sc {
+                        b_sc = sc;
+                        b_sr = sr;
+                        b_f = f_try;
+                    }
+                }
+            }
+            if !best[..n_best]
+                .iter()
+                .any(|it| it.1.abs_diff(b_sr as u8) <= 1 && it.2.abs_diff(b_f as u8) <= 1)
+            {
+                if n_best < CAP {
+                    best[n_best] = (b_sc, b_sr as u8, b_f as u8, 0, false);
+                    n_best += 1;
+                } else {
+                    best[CAP - 1] = (b_sc, b_sr as u8, b_f as u8, 0, false);
+                }
+            }
+        }
+
         let mut added = 0usize;
         let mut deint = [0i8; N_SYMBOLS];
+        let mut curve = [0u16; N_SYMBOLS];
         for (ci, &(_sc, raw_sr, raw_f0, coarse_d, pref_half)) in best.iter().take(n_best).enumerate() {
             if *n_out >= MAX_DECODED {
                 break;
             }
-            // Refine start_row (±1), f0 (±1), and drift (±2 around coarse_d, clamped to ±7 bins = ±10.3 Hz/2min)
             let mut best_sr = raw_sr as usize;
             let mut best_f0 = raw_f0 as usize;
             let mut best_drift = coarse_d as i32;
             let mut best_half = pref_half;
             let mut best_sc = i32::MIN;
-            let sr_lo = best_sr.saturating_sub(if ci < 6 { 1 } else { 0 });
-            let sr_hi = (best_sr + if ci < 6 { 1 } else { 0 }).min(max_start);
-            let f0_lo = best_f0.saturating_sub(if ci < 6 { 1 } else { 0 });
-            let f0_hi = (best_f0 + if ci < 6 { 1 } else { 0 }).min(N_BINS - 4);
-            let d_lo = (coarse_d as i32 - if ci < 6 { 2 } else { 0 }).max(-7);
-            let d_hi = (coarse_d as i32 + if ci < 6 { 2 } else { 0 }).min(7);
+            let refine = ci < 6 || ci + 1 == n_best;
+            let sr_lo = best_sr.saturating_sub(if refine { 1 } else { 0 });
+            let sr_hi = (best_sr + if refine { 1 } else { 0 }).min(max_start);
+            let f0_lo = best_f0.saturating_sub(if refine { 1 } else { 0 });
+            let f0_hi = (best_f0 + if refine { 1 } else { 0 }).min(N_BINS - 4);
+            let d_lo = (coarse_d as i32 - if refine { 2 } else { 0 }).max(-7);
+            let d_hi = (coarse_d as i32 + if refine { 2 } else { 0 }).min(7);
             for sr in sr_lo..=sr_hi {
                 for f0 in f0_lo..=f0_hi {
                     for d in d_lo..=d_hi {
@@ -662,50 +873,45 @@ impl WsprReceiver {
             } else {
                 [(best_f0, false), (best_f0, true), (best_f0.saturating_sub(1), true)]
             };
-            let n_try = if ci < 5 { 3 } else { 1 };
+            let n_try = if refine { 3 } else { 1 };
             let mut found = None;
+            let max_hp = ((N_BINS - 5) * 2) as i32;
+            // 1. Try straight-line linear drift (optimal for weak -25..-26 dB DX spots!)
             for &(try_f0, try_half) in &attempts[..n_try] {
-                self.extract_deint_llrs(best_sr, try_f0, best_drift, try_half, &mut deint);
-                let fano = unsafe { &mut *self.iq_fano.fano };
-                if let Some((bits50, _metric)) = decode_fano(&deint, fano, 20, 14, 15_000) {
-                    // Unbiased check on the 62 independent zero-tail coded bits (`deint[100..162]`)
-                    let conv = crate::fano::conv_encode(bits50);
-                    let mut tail_matches = 0i32;
-                    let mut tail_dot = 0i32;
-                    let mut tail_abs = 0i32;
-                    for i in 100..N_SYMBOLS {
-                        let s = deint[i] as i32;
-                        let signed = if conv[i] != 0 { s } else { -s };
-                        if signed > 0 {
-                            tail_matches += 1;
-                        }
-                        tail_dot += signed;
-                        tail_abs += s.abs();
-                    }
-                    if tail_matches >= 43 && tail_dot * 100 >= tail_abs.max(1) * 38 {
-                        if let Some(msg) = unpack_wspr(bits50) {
-                            let tones = encode_tones(bits50);
-                            let (ok, contrast) = self.verify_tones(best_sr, try_f0, best_drift, try_half, &tones);
-                            if ok {
-                                found = Some((msg, tones, try_f0, try_half, contrast));
-                                break;
-                            }
-                        }
+                let base_hp = (try_f0 as i32) * 2 + if try_half { 1 } else { 0 };
+                for k in 0..N_SYMBOLS {
+                    curve[k] = (base_hp + Self::drift_off(best_drift, k) * 2).clamp(0, max_hp) as u16;
+                }
+                if let Some((msg, tones, contrast)) = self.try_fano_curve(best_sr, &curve, &mut deint) {
+                    found = Some((msg, tones, curve[81], contrast));
+                    break;
+                }
+            }
+            // 2. Fallback: Anti-Alias 9-segment half-bin Viterbi SYNC tracker (catches ±4.4 Hz non-linear crystal wander!)
+            if found.is_none() && (ci < 4 || ci + 1 == n_best) {
+                let base_hp = (best_f0 as i32) * 2 + if best_half { 1 } else { 0 };
+                for &sr_off in &[0i32, -1, 1] {
+                    let try_sr = (best_sr as i32 + sr_off).clamp(0, max_start as i32) as usize;
+                    curve = self.track_sync_curve(try_sr, base_hp, best_drift);
+                    if let Some((msg, tones, contrast)) = self.try_fano_curve(try_sr, &curve, &mut deint) {
+                        best_sr = try_sr;
+                        found = Some((msg, tones, curve[81], contrast));
+                        break;
                     }
                 }
             }
 
-            if let Some((msg, tones, hit_f0, hit_half, contrast)) = found {
+            if let Some((msg, tones, mid_hp, contrast)) = found {
                 if out[..*n_out].iter().any(|d| d.msg == msg) {
                     continue;
                 }
-                // Bin `CENTER_BIN` (80) = 1,500.0 Hz (`15,000` dHz); 1 bin = `14.6484375` dHz
-                let bin_off = hit_f0 as i32 - CENTER_BIN as i32;
-                let dhz = 15_000 + (bin_off * 3750) / 256 + if hit_half { 7 } else { 0 };
-                // Row 3 ≈ +1.0 s nominal start (each half-symbol = 0.341 s = 3.41 ds)
+                // Half-bin `CENTER_BIN * 2` (160) = 1,500.0 Hz (`15,000` dHz); 1 half-bin = `7.3242 dHz`
+                let h_off = mid_hp as i32 - (CENTER_BIN as i32 * 2);
+                let dhz = 15_000 + (h_off * 1875) / 256;
                 let dt_ds = (((best_sr as i32 - 3) * 34) / 10).clamp(-15, 35) as i8;
                 let snr_db = (-30 + (contrast / 130)).clamp(-30, 10) as i8;
-                let drift_hz = ((best_drift * 3) / 2).clamp(-10, 10) as i8;
+                let est_drift = ((curve[161] as i32 - curve[0] as i32) * 3) / 4;
+                let drift_hz = est_drift.clamp(-10, 10) as i8;
                 out[*n_out] = Decoded {
                     msg,
                     audio_dhz: dhz.clamp(13_500, 16_500) as u16,
@@ -715,7 +921,7 @@ impl WsprReceiver {
                 };
                 *n_out += 1;
                 added += 1;
-                self.subtract_signal(best_sr, hit_f0, best_drift, hit_half, &tones);
+                self.subtract_curve(best_sr, &curve, &tones);
             }
         }
         added
