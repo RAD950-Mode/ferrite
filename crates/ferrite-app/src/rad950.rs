@@ -2310,6 +2310,7 @@ impl App {
         if let Some(h) = self.rad950d.as_deref_mut() {
             h.engine.stop_session();
             h.ft8.stop();
+            h.wspr.stop();
             h.ft8.cal_phase = crate::ft8::SelfCalPhase::Idle;
             h.pending_tx = None;
             h.tx_in_flight = false;
