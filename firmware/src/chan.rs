@@ -60,6 +60,11 @@ pub static RAD950_TX_DONE: Signal<M, u8> = Signal::new();
 pub static FT8_TX: Signal<M, [u8; ferrite_core::uft8::N_SYMBOLS]> = Signal::new();
 /// FT8 decoded frames from the DSP task (`DspCmd::Ft8Finish`) to the UI task.
 pub static FT8_RX: Channel<M, ferrite_core::uft8::Decoded, 8> = Channel::new();
+/// WSPR-2 162-symbol tone sequence staged by the UI task before sending `RadioCmd::WsprTx`.
+#[cfg(feature = "tx")]
+pub static WSPR_TX: Signal<M, [u8; ferrite_core::uwspr::N_SYMBOLS]> = Signal::new();
+/// WSPR-2 decoded spots from the DSP task (`DspCmd::WsprFinish`) to the UI task.
+pub static WSPR_RX: Channel<M, ferrite_core::uwspr::Decoded, 8> = Channel::new();
 /// Latest BK4829 -> Si4732 leakage self-calibration tone result (`DspCmd::ToneCalFinish`) from DSP to UI.
 pub static TONE_CAL_DONE: Signal<M, Option<ferrite_core::uft8::CalResult>> = Signal::new();
 /// Radio task signals `true`/`false` when the 900 ms low-drive `RadioCmd::HfSelfCal` leakage pulse completes.

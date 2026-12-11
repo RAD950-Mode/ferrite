@@ -10,6 +10,7 @@ use uafsk::Demodulator as Afsk;
 use urad950::Receiver as Rad950;
 use urad950::CompactReceiver60 as Rad950_60;
 use uft8::{Ft8Receiver, ToneCal};
+use uwspr::WsprReceiver;
 use crate::wwv::{WwvReceiver, WwvStatus};
 
 /// Audio rate the DSP task feeds the decoders.
@@ -25,6 +26,7 @@ union DecoderInner {
     rad950: ManuallyDrop<Rad950>,
     rad950_60: ManuallyDrop<Rad950_60>,
     ft8: ManuallyDrop<Ft8Receiver>,
+    wspr: ManuallyDrop<WsprReceiver>,
     tone_cal: ManuallyDrop<ToneCal>,
     wwv: ManuallyDrop<WwvReceiver>,
     acars: ManuallyDrop<crate::acarsrx::Demod>,
@@ -137,6 +139,12 @@ impl Decoder {
                 }
                 self.kind = DecoderKind::Ft8;
             }
+            DecoderKind::Wspr => {
+                unsafe {
+                    WsprReceiver::init_in_place(core::ptr::addr_of_mut!(self.inner.wspr) as *mut WsprReceiver);
+                }
+                self.kind = DecoderKind::Wspr;
+            }
             DecoderKind::ToneCal => {
                 unsafe {
                     ToneCal::init_in_place(core::ptr::addr_of_mut!(self.inner.tone_cal) as *mut ToneCal);
@@ -182,6 +190,9 @@ impl Decoder {
             d.take_waterfall_col()
         } else if self.kind == DecoderKind::Ft8 {
             let d = unsafe { &mut *self.inner.ft8 };
+            d.take_wf_col()
+        } else if self.kind == DecoderKind::Wspr {
+            let d = unsafe { &mut *self.inner.wspr };
             d.take_wf_col()
         } else {
             None
@@ -261,6 +272,24 @@ impl Decoder {
         }
     }
 
+    #[inline(never)]
+    pub fn wspr_finish(&mut self, out: &mut [uwspr::Decoded; uwspr::MAX_DECODED]) -> (usize, u16) {
+        if self.kind != DecoderKind::Wspr {
+            return (0, 0);
+        }
+        let d = unsafe { &mut *self.inner.wspr };
+        let rows = d.rows_captured();
+        let n = d.finish_slot(out);
+        d.reset();
+        (n, rows)
+    }
+
+    pub fn wspr_reset(&mut self) {
+        if self.kind == DecoderKind::Wspr {
+            unsafe { (*self.inner.wspr).reset() };
+        }
+    }
+
     /// Finish the BK4829 -> Si4732 leakage self-calibration tone measurement and reset.
     #[inline(never)]
     pub fn tone_cal_finish(&mut self) -> Option<uft8::CalResult> {
@@ -317,6 +346,7 @@ impl Decoder {
             DecoderKind::Rad950 => unsafe { (*self.inner.rad950).push_samples(block) },
             DecoderKind::Rad950_60 => unsafe { (*self.inner.rad950_60).push_samples(block) },
             DecoderKind::Ft8 => unsafe { (*self.inner.ft8).push_samples(block) },
+            DecoderKind::Wspr => unsafe { (*self.inner.wspr).push_24k(block) },
             DecoderKind::ToneCal => unsafe { (*self.inner.tone_cal).push_samples(block) },
             DecoderKind::Wwv => {
                 let d = unsafe { &mut *self.inner.wwv };

@@ -1221,6 +1221,48 @@ fn rad950_lines(app: &App, s: screens::rad950::Rad950Scr, d: &mut Desc) {
                 }
             }
         }
+        if h.wspr_mode {
+            if let Some(wl) = d.ln() {
+                let _ = ufmt::uwrite!(
+                    wl,
+                    "wspr on=1 bcn={} hz={} dbm={} duty={} rows={} slot_ms={} tx_n={}",
+                    h.wspr.beacon_on as u8,
+                    h.wspr.tx_audio_hz,
+                    h.wspr.tx_dbm,
+                    h.wspr.duty.label(),
+                    h.wspr.row_count,
+                    (h.utc_sec % 120) * 1000 + h.utc_ms_in_sec as u32,
+                    h.wspr.tx_count
+                );
+                if let Some((cd, corr)) = h.ft8.cal_corr {
+                    if cd == h.active_dial() {
+                        let _ = ufmt::uwrite!(wl, " cal_hz={} cal_snr={}", corr, h.ft8.cal_last_snr);
+                    }
+                }
+                if h.ft8.cal_phase != crate::ft8::SelfCalPhase::Idle {
+                    wl.push(b" cal_busy=1");
+                }
+            }
+            if pid == "rad950.operate" || pid == "rad950.active" {
+                for i in 0..(h.wspr.row_count as usize).min(4) {
+                    let r = &h.wspr.rows[i];
+                    if let Some(wl) = d.ln() {
+                        let cs = core::str::from_utf8(r.call_bytes()).unwrap_or("?");
+                        let gs = core::str::from_utf8(&r.grid).unwrap_or("----");
+                        let _ = ufmt::uwrite!(
+                            wl,
+                            "wspr_row {} {} {} {}dBm {}dB {}Hz",
+                            i,
+                            cs,
+                            gs,
+                            r.dbm,
+                            r.snr_db,
+                            r.audio_dhz / 10
+                        );
+                    }
+                }
+            }
+        }
         if pid == "rad950.active" {
             if let Some(al) = d.ln() {
                 let mode_s = match h.engine.mode() {

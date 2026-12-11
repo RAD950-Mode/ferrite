@@ -366,11 +366,21 @@ impl Radio {
 
     /// Transmit the staged `chan::FT8_TX` 79-symbol 8-GFSK burst via BK4829 DC-held Tone 1 + `REG_40` deviation.
     pub(super) async fn ft8_tx(&mut self, freq: Freq10, power: u8, m0: u8) {
-        let Some(tones) = crate::chan::FT8_TX.try_take() else {
+        self.narrow_fsk_tx(freq, power, m0, false).await;
+    }
+
+    pub(super) async fn wspr_tx(&mut self, freq: Freq10, power: u8, m0: u8) {
+        self.narrow_fsk_tx(freq, power, m0, true).await;
+    }
+
+    async fn narrow_fsk_tx(&mut self, freq: Freq10, power: u8, m0: u8, is_wspr: bool) {
+        let ft8_tones = if !is_wspr { crate::chan::FT8_TX.try_take() } else { None };
+        let wspr_tones = if is_wspr { crate::chan::WSPR_TX.try_take() } else { None };
+        if ft8_tones.is_none() && wspr_tones.is_none() {
             crate::chan::RAD950_TX_DONE.signal(1);
             crate::chan::TERM_WAKE.signal(());
             return;
-        };
+        }
         let Some(run) = self.rad950 else {
             crate::chan::RAD950_TX_DONE.signal(2);
             crate::chan::TERM_WAKE.signal(());
@@ -406,8 +416,8 @@ impl Radio {
             crate::chan::TERM_WAKE.signal(());
             return;
         };
-        // Nominal FT8 symbol 0 starts at +500 ms: sleep 450 ms + ~45 ms RF path/relay setup = +495 ms!
-        Timer::after_millis(450).await;
+        // FT8 starts at +500 ms (450 ms + ~45 ms setup); WSPR starts at +1000 ms (950 ms + ~45 ms setup)!
+        Timer::after_millis(if is_wspr { 950 } else { 450 }).await;
         let _ = self.si.mute(true, &mut BusyDelay);
         let mut st = Steps::default();
         if self.path.rx(Rx::Bk(Sel::HfRx), Cause::HfReceiver, now_ms() as u32, &mut st).is_err() {
@@ -495,9 +505,15 @@ impl Radio {
             r.path_held_bk = false;
         }
         let narrow = self.tx.narrow;
-        let init_m = (m0 as u32 + ((tones[0] as u32 * 4430) >> 8)).min(255) as u8;
-        let saved = radio_chip::ft8_bk_prime(&mut self.chip(n), init_m, narrow);
-        self.ft8_live_start(n, tones, m0, saved);
+        if let Some(tones) = wspr_tones {
+            let init_m = (m0 as u32 + (((tones[0] as u32) * 1038 + 128) >> 8)).min(255) as u8;
+            let saved = radio_chip::ft8_bk_prime(&mut self.chip(n), init_m, narrow);
+            self.wspr_live_start(n, tones, m0, saved);
+        } else if let Some(tones) = ft8_tones {
+            let init_m = (m0 as u32 + ((tones[0] as u32 * 4430) >> 8)).min(255) as u8;
+            let saved = radio_chip::ft8_bk_prime(&mut self.chip(n), init_m, narrow);
+            self.ft8_live_start(n, tones, m0, saved);
+        }
         self.rad950_poll();
     }
 

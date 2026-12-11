@@ -76,8 +76,19 @@ fn step_rad950_band(app: &mut App, delta: i32) {
         return;
     }
     let ft8 = app.rad950_ft8_mode();
+    let wspr = app.rad950_wspr_mode();
     let switched = if let Some(h) = app.rad950_host_mut() {
-        if ft8 {
+        if wspr {
+            let n = crate::wspr::WSPR_DIALS.len() as i32;
+            let next = (h.wspr.dial_idx as i32 + delta).rem_euclid(n) as u8;
+            if next != h.wspr.dial_idx {
+                h.wspr.dial_idx = next;
+                h.wspr.stop();
+                Some(h.wspr.dial())
+            } else {
+                None
+            }
+        } else if ft8 {
             let n = crate::ft8::FT8_DIALS.len() as i32;
             let next = (h.ft8.dial_idx as i32 + delta).rem_euclid(n) as u8;
             if next != h.ft8.dial_idx {
@@ -108,7 +119,7 @@ fn step_rad950_band(app: &mut App, delta: i32) {
     };
     if let Some(dial) = switched {
         app.rad950_retune();
-        if ft8 {
+        if ft8 || wspr {
             if let Some(h) = app.rad950_host_mut() {
                 if h.ft8.cal_corr.is_none_or(|(d, _)| d != dial) {
                     let _ = h.start_self_cal();
@@ -119,7 +130,8 @@ fn step_rad950_band(app: &mut App, delta: i32) {
         let _ = uwrite!(sub, "{} ", band_label(dial));
         push_khz3(&mut sub, dial);
         let _ = uwrite!(sub, " MHz");
-        app.show_toast(if ft8 { b"FT8 band" } else { b"RAD950 band" }, sub.as_bytes(), false);
+        let title: &[u8] = if wspr { b"WSPR band" } else if ft8 { b"FT8 band" } else { b"RAD950 band" };
+        app.show_toast(title, sub.as_bytes(), false);
     }
 }
 
@@ -129,17 +141,23 @@ fn cycle_hf_mode(app: &mut App) {
         h.engine.stop_session();
         h.clear_tx60();
         h.ft8.stop();
+        h.wspr.stop();
         h.target_peer = None;
-        if !h.ft8_mode && !h.profile.mode60 {
+        if !h.ft8_mode && !h.wspr_mode && !h.profile.mode60 {
             h.profile.mode60 = true;
             b"60s Weak-Sig"
-        } else if !h.ft8_mode && h.profile.mode60 {
+        } else if !h.ft8_mode && !h.wspr_mode && h.profile.mode60 {
             h.profile.mode60 = false;
             h.ft8_mode = true;
             need_retune = true;
             b"FT8 (15s GFSK)"
-        } else {
+        } else if h.ft8_mode {
             h.ft8_mode = false;
+            h.wspr_mode = true;
+            need_retune = true;
+            b"WSPR (2m 4-FSK)"
+        } else {
+            h.wspr_mode = false;
             h.profile.mode60 = false;
             need_retune = true;
             b"10s RAD950"
@@ -149,7 +167,7 @@ fn cycle_hf_mode(app: &mut App) {
     };
     if need_retune {
         app.rad950_retune();
-        if app.rad950_ft8_mode() {
+        if app.rad950_ft8_mode() || app.rad950_wspr_mode() {
             if let Some(h) = app.rad950_host_mut() {
                 let d = h.active_dial();
                 if h.ft8.cal_corr.is_none_or(|(cd, _)| cd != d) {
@@ -159,6 +177,43 @@ fn cycle_hf_mode(app: &mut App) {
         }
     }
     app.show_toast(b"Digital Mode", label, false);
+}
+
+fn start_wspr_beacon(app: &mut App) -> bool {
+    if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
+        app.show_toast(b"Coop Capture", b"RX only mode", false);
+        return false;
+    }
+    let mut err = 0u8; // 1=no call, 2=rx-only, 3=no grid
+    let mut need_utc = false;
+    if let Some(h) = app.rad950_host_mut() {
+        let (g, _) = h.profile.effective_grid(h.gps_grid);
+        let grid_ok = (b'A'..=b'R').contains(&g[0].to_ascii_uppercase())
+            && (b'A'..=b'R').contains(&g[1].to_ascii_uppercase())
+            && g[2].is_ascii_digit()
+            && g[3].is_ascii_digit();
+        if h.profile.call_len == 0 {
+            err = 1;
+        } else if !crate::rad950::is_tx_allowed_dial(h.active_dial()) {
+            err = 2;
+        } else if !grid_ok {
+            err = 3;
+        } else {
+            h.wspr.start_beacon();
+            need_utc = !h.utc_ready();
+        }
+    }
+    match err {
+        1 => { app.show_toast(b"Set callsign", b"Press * -> Setup", false); false }
+        2 => { app.show_toast(b"RX Only Band", b"10m-17m TX only on RT-950", false); false }
+        3 => { app.show_toast(b"Set grid", b"GPS or * -> Setup grid", false); false }
+        _ => {
+            if need_utc {
+                app.show_toast(b"Need UTC to TX", b"GPS, WWV, OTA, or Console", false);
+            }
+            true
+        }
+    }
 }
 
 fn open_ft8_free_text(app: &mut App, store: &impl ChannelStore) {
@@ -438,8 +493,9 @@ impl View for Rad950Scr {
 
     fn title(self, app: &App, b: &mut Buf<10>) {
         let ft8 = app.rad950_ft8_mode();
+        let wspr = app.rad950_wspr_mode();
         let t: &[u8] = match self.page {
-            PAGE_ACTIVE => if ft8 { b"FT8 QSO" } else { b"RAD QSO" },
+            PAGE_ACTIVE => if wspr { b"WSPR TX" } else if ft8 { b"FT8 QSO" } else { b"RAD QSO" },
             PAGE_SETUP => b"RAD SET",
             PAGE_LOG | PAGE_LOG_DETAIL => b"RAD LOG",
             PAGE_STATS => b"RAD STAT",
@@ -450,10 +506,10 @@ impl View for Rad950Scr {
             PAGE_CHAT_PREVIEW => b"SEND",
             PAGE_CHAT_MORE => b"MORE",
             PAGE_DISTRESS => if ft8 { b"FT8 SOS" } else { b"DISTRESS" },
-            PAGE_OPERATE_MENU => if ft8 { b"FT8 MENU" } else { b"RAD MENU" },
+            PAGE_OPERATE_MENU => if wspr { b"WSPR MENU" } else if ft8 { b"FT8 MENU" } else { b"RAD MENU" },
             PAGE_RENDEZVOUS => b"RENDEZV",
             PAGE_WWV_SYNC => b"WWV SYNC",
-            _ => if ft8 { b"FT8" } else { b"RAD950" },
+            _ => if wspr { b"WSPR" } else if ft8 { b"FT8" } else { b"RAD950" },
         };
         b.set(t);
     }
@@ -638,8 +694,11 @@ impl View for Rad950Scr {
     fn hints(self, app: &App) -> Hints {
         match self.page {
             PAGE_OPERATE => {
+                let wspr_on = app.rad950_wspr_mode();
                 let tx_busy = app.rad950_host().is_some_and(|h| {
-                    if h.ft8_mode {
+                    if h.wspr_mode {
+                        h.wspr.beacon_on
+                    } else if h.ft8_mode {
                         h.ft8.stage != crate::ft8::Ft8Stage::Idle
                     } else {
                         !matches!(h.engine.mode(), OpMode::Monitor)
@@ -649,12 +708,21 @@ impl View for Rad950Scr {
                     Hints::new(&[("OK", "Chat"), ("#", "Menu"), ("0", "Stop")])
                 } else if tx_busy {
                     Hints::new(&[("0", "Stop"), ("#", "Menu"), (ARROWS_LR, "Band")])
+                } else if wspr_on {
+                    Hints::new(&[("1", "Bcn"), ("6", "Duty"), ("#", "Menu")])
                 } else {
                     Hints::new(&[("OK", "Answer"), ("1", "CQ"), ("#", "Menu")])
                 }
             }
             PAGE_ACTIVE => {
-                if app.rad950_ft8_mode() {
+                if app.rad950_wspr_mode() {
+                    let bcn = app.rad950_host().is_some_and(|h| h.wspr.beacon_on);
+                    if bcn {
+                        Hints::new(&[("0", "Stop"), ("6", "Duty"), ("BACK", "List")])
+                    } else {
+                        Hints::new(&[("1", "Bcn"), ("6", "Duty"), ("BACK", "List")])
+                    }
+                } else if app.rad950_ft8_mode() {
                     let ft8_idle = app.rad950_host().is_some_and(|h| h.ft8.stage == crate::ft8::Ft8Stage::Idle);
                     if ft8_idle {
                         Hints::new(&[("1", "CQ"), ("9", "Txt"), ("BACK", "List")])
@@ -731,9 +799,12 @@ impl Rad950Scr {
     #[inline(never)]
     fn key_operate(mut self, app: &mut App, k: Key, store: &impl ChannelStore) {
         let ft8 = app.rad950_ft8_mode();
+        let wspr = app.rad950_wspr_mode();
         let mut rows = [empty_row(); MAX_PEERS];
         let n = app.rad950_host().map_or(0, |h| {
-            if ft8 {
+            if wspr {
+                h.wspr.row_count as usize
+            } else if ft8 {
                 h.ft8.row_count as usize
             } else {
                 h.engine.activity_rows(&mut rows)
@@ -779,6 +850,20 @@ impl Rad950Scr {
                 }
                 if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
                     app.show_toast(b"Coop Capture", b"RX only mode", false);
+                    return;
+                }
+                if wspr {
+                    if let Some(r) = app.rad950_host().and_then(|h| ((self.sel as usize) < n).then(|| h.wspr.rows[self.sel as usize])) {
+                        let mut head = Buf::<16>::new();
+                        let cs = core::str::from_utf8(r.call_bytes()).unwrap_or("?");
+                        let gs = core::str::from_utf8(&r.grid).unwrap_or("----");
+                        let _ = uwrite!(head, "{} {}", cs, gs);
+                        let mut sub = Buf::<26>::new();
+                        let _ = uwrite!(sub, "{}Hz {}dBm {}dB", r.audio_dhz / 10, r.dbm, r.snr_db);
+                        app.show_toast(head.as_bytes(), sub.as_bytes(), false);
+                    } else {
+                        app.show_toast(b"No WSPR spots", b"Listening on 2m slots", false);
+                    }
                     return;
                 }
                 if ft8 {
@@ -855,6 +940,12 @@ impl Rad950Scr {
                 app.show_toast(b"No stations", b"Listening for CQ", false);
             }
             Key::Digit(1) => {
+                if wspr {
+                    if start_wspr_beacon(app) {
+                        app.screen = Screen::Rad950(Rad950Scr::ACTIVE);
+                    }
+                    return;
+                }
                 if app.rad950_host().is_some_and(|h| h.chat.is_open()) {
                     app.show_toast(b"Chat active", b"End chat before CQ", false);
                     return;
@@ -913,6 +1004,7 @@ impl Rad950Scr {
                     h.engine.stop_session();
                     h.clear_tx60();
                     h.ft8.stop();
+                    h.wspr.stop();
                     h.pending_tx = None;
                     h.tx_frame_kind = 0;
                     h.target_peer = None;
@@ -944,6 +1036,15 @@ impl Rad950Scr {
                 return;
             }
             Key::Digit(6) => {
+                if wspr {
+                    if let Some(h) = app.rad950_host_mut() {
+                        h.wspr.duty = h.wspr.duty.next();
+                        let lbl = h.wspr.duty.label();
+                        app.show_toast(b"WSPR Duty", lbl.as_bytes(), false);
+                    }
+                    app.screen = Screen::Rad950(self);
+                    return;
+                }
                 if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
                     app.show_toast(b"Coop Capture", b"RX only mode", false);
                     return;
@@ -967,6 +1068,14 @@ impl Rad950Scr {
                     false,
                 );
             }
+            Key::Digit(9) if app.rad950_wspr_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    let dbm = h.wspr.cycle_dbm();
+                    let mut b = Buf::<12>::new();
+                    let _ = uwrite!(b, "{} dBm", dbm);
+                    app.show_toast(b"WSPR Power", b.as_bytes(), false);
+                }
+            }
             Key::Digit(9) if app.rad950_ft8_mode() => {
                 open_ft8_free_text(app, store);
                 return;
@@ -987,6 +1096,39 @@ impl Rad950Scr {
     fn key_active(self, app: &mut App, k: Key, store: &impl ChannelStore) {
         match k {
             Key::Exit => app.screen = Screen::Rad950(Rad950Scr::OPERATE),
+            Key::Left | Key::Right if app.rad950_wspr_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    let cur = h.wspr.tx_audio_hz as i32;
+                    let delta = if k == Key::Right { 10 } else { -10 };
+                    h.wspr.tx_audio_hz = (cur + delta).clamp(1_420, 1_580) as u16;
+                }
+            }
+            Key::Up | Key::Down if app.rad950_wspr_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    let hz = h.wspr.pick_clear_tx_hz();
+                    let mut b = Buf::<16>::new();
+                    let _ = uwrite!(b, "Clear TX: {}Hz", hz);
+                    app.show_toast(b"WSPR QRM Dodge", b.as_bytes(), false);
+                }
+            }
+            Key::Digit(1) if app.rad950_wspr_mode() => {
+                let _ = start_wspr_beacon(app);
+            }
+            Key::Digit(6) if app.rad950_wspr_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    h.wspr.duty = h.wspr.duty.next();
+                    let lbl = h.wspr.duty.label();
+                    app.show_toast(b"WSPR Duty", lbl.as_bytes(), false);
+                }
+            }
+            Key::Digit(9) if app.rad950_wspr_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    let dbm = h.wspr.cycle_dbm();
+                    let mut b = Buf::<12>::new();
+                    let _ = uwrite!(b, "{} dBm", dbm);
+                    app.show_toast(b"WSPR Power", b.as_bytes(), false);
+                }
+            }
             Key::Left | Key::Right if app.rad950_ft8_mode() => {
                 if let Some(h) = app.rad950_host_mut() {
                     let cur = h.ft8.tx_audio_hz as i32;
@@ -1028,6 +1170,14 @@ impl Rad950Scr {
                     _ => {}
                 }
             }
+            Key::Digit(9) if app.rad950_wspr_mode() => {
+                if let Some(h) = app.rad950_host_mut() {
+                    let dbm = h.wspr.cycle_dbm();
+                    let mut b = Buf::<12>::new();
+                    let _ = uwrite!(b, "{} dBm", dbm);
+                    app.show_toast(b"WSPR Power", b.as_bytes(), false);
+                }
+            }
             Key::Digit(9) if app.rad950_ft8_mode() => {
                 open_ft8_free_text(app, store);
                 return;
@@ -1035,7 +1185,7 @@ impl Rad950Scr {
             Key::Hash => {
                 app.screen = Screen::Rad950(Rad950Scr { page: PAGE_OPERATE_MENU, sel: 0, top: 0, field: 0, sub: 0 });
             }
-            Key::Digit(2) if !app.rad950_ft8_mode() => {
+            Key::Digit(2) if !app.rad950_ft8_mode() && !app.rad950_wspr_mode() => {
                 // Invite the completed QSO peer to continue in RAD950 Chat.
                 let invited = if let Some(h) = app.rad950_host_mut() {
                     if let (true, Some(rec), Some(me)) = (h.saved_ack, h.last_qso, h.profile.callsign()) {
@@ -1060,6 +1210,7 @@ impl Rad950Scr {
                     h.engine.stop_session();
                     h.clear_tx60();
                     h.ft8.stop();
+                    h.wspr.stop();
                     h.pending_tx = None;
                     h.tx_frame_kind = 0;
                     h.target_peer = None;
@@ -1240,7 +1391,9 @@ impl Rad950Scr {
                 OpMode::Monitor => 0,
                 OpMode::AutoCq { parity } => 1 + parity as u32,
                 OpMode::Pounce => 3,
-            };
+            } | ((h.ft8_mode as u32) << 4)
+              | ((h.wspr_mode as u32) << 5)
+              | ((h.profile.mode60 as u32) << 6);
             n_rows = h.engine.activity_rows(&mut rows);
             rx_distress = h.chat.distress.rx;
         }
@@ -1352,6 +1505,8 @@ impl Rad950Scr {
                             CoopLink::Bluetooth => b"COOP BT",
                         };
                         lcd.text4(W - 64, y0 + 35, badge, &UI_12, BLUE, BG);
+                    } else if app.rad950_wspr_mode() {
+                        lcd.text4(W - 60, y0 + 35, b"WSPR 2m", &UI_12B, CYAN, BG);
                     } else if auto_answer != AutoAnswer::Off {
                         lcd.text4(W - 68, y0 + 35, auto_answer.badge(), &UI_12, CYAN, BG);
                     } else if app.rad950_ft8_mode() {
@@ -1368,27 +1523,85 @@ impl Rad950Scr {
         self.draw_panafall(app, lcd);
 
         let ft8_mode = app.rad950_ft8_mode();
-        let ft8_n = if ft8_mode {
+        let wspr_mode = app.rad950_wspr_mode();
+        let act_n = if wspr_mode {
+            app.rad950_host().map_or(0, |h| h.wspr.row_count as usize)
+        } else if ft8_mode {
             app.rad950_host().map_or(0, |h| h.ft8.row_count as usize)
         } else {
             n_rows
         };
         // 2. Band Activity pane header (`y = 144..158`) + 3 heard peer rows (`y = 158..227`).
-        let ba_h = Mix::new().n(ft8_n as u32).n(dial).n(ft8_mode as u32).get();
+        let ba_h = Mix::new().n(act_n as u32).n(dial).n(ft8_mode as u32).n(wspr_mode as u32).get();
         if app.dirty(R_HELP, ba_h) {
             let y = 144i32;
             lcd.fill(0, y, W, 14, 0x18E5);
             redraw_box!(false, lcd, (0, y, W, 14, 0x18E5), {
-                lcd.text4(6, y + 11, if ft8_mode { b"FT8 ACTIVITY" } else { b"BAND ACTIVITY" }, &UI_12, CYAN, 0x18E5);
+                let hdr: &[u8] = if wspr_mode {
+                    b"WSPR SPOTS"
+                } else if ft8_mode {
+                    b"FT8 ACTIVITY"
+                } else {
+                    b"BAND ACTIVITY"
+                };
+                lcd.text4(6, y + 11, hdr, &UI_12, CYAN, 0x18E5);
                 let mut rb = Buf::<10>::new();
-                let _ = uwrite!(rb, "RX:{}", ft8_n);
+                let _ = uwrite!(rb, "RX:{}", act_n);
                 lcd.text4(W - 42, y + 11, rb.as_bytes(), &UI_12, DIM, 0x18E5);
             });
         }
 
         let list_y = 158i32;
         let row_h = 23i32;
-        if ft8_mode {
+        if wspr_mode {
+            for i in 0..OPERATE_ROWS {
+                let idx = self.top as usize + i;
+                let selected = idx == self.sel as usize && idx < act_n;
+                let wrow = (idx < act_n)
+                    .then(|| app.rad950_host().map(|h| h.wspr.rows[idx]))
+                    .flatten();
+                let mut rh = Mix::new().n(selected as u32).n(idx as u32).n(dial).n(ssb_ok as u32).n(2);
+                if let Some(r) = wrow {
+                    rh = rh.b(r.call_bytes()).b(&r.grid).n(r.dbm as u32).n(r.snr_db as u32).n(r.slot).n(r.award as u32);
+                }
+                if app.dirty(R_ROW + i, rh.get()) {
+                    let y = list_y + i as i32 * row_h;
+                    let bg = if selected { BLUE } else { BG };
+                    let fg = if selected { BLUE_FG } else { TEXT };
+                    let dim = if selected { BLUE_FG } else { DIM };
+                    lcd.fill(0, y, W, row_h, bg);
+                    redraw_box!(false, lcd, (0, y, W, row_h, bg), {
+                        if let Some(r) = wrow {
+                            let mut left = Buf::<20>::new();
+                            let cs = core::str::from_utf8(r.call_bytes()).unwrap_or("?");
+                            let gs = core::str::from_utf8(&r.grid).unwrap_or("----");
+                            let _ = uwrite!(left, "{} {} {}dBm", cs, gs, r.dbm);
+                            let (badge, bcol): (&[u8], u16) = match r.award {
+                                crate::rad950::GridAward::NewGrid => (b"NEW", if selected { BLUE_FG } else { GREEN }),
+                                crate::rad950::GridAward::NewBandGrid => (b"BND", if selected { BLUE_FG } else { CYAN }),
+                                _ => (b"", dim),
+                            };
+                            lcd.text4(6, y + 17, left.as_bytes(), &UI_12, fg, bg);
+                            if !badge.is_empty() {
+                                lcd.text4(W - 72, y + 17, badge, &UI_12, bcol, bg);
+                            }
+                            let mut right = Buf::<10>::new();
+                            let _ = uwrite!(right, "{}dB", r.snr_db);
+                            lcd.text4(W - 38, y + 17, right.as_bytes(), &UI_12, dim, bg);
+                        } else if i == 0 && act_n == 0 {
+                            if !ssb_ok {
+                                lcd.text4(8, y + 16, b"NO SSB PATCH! RX deaf", &UI_12B, RED, BG);
+                            } else {
+                                let mut empty = Buf::<28>::new();
+                                let _ = uwrite!(empty, "Listening WSPR {} USB...", band_label(dial));
+                                lcd.text4(8, y + 16, empty.as_bytes(), &UI_12, DIM, BG);
+                            }
+                        }
+                    });
+                }
+            }
+        } else if ft8_mode {
+            let ft8_n = act_n;
             for i in 0..OPERATE_ROWS {
                 let idx = self.top as usize + i;
                 let selected = idx == self.sel as usize && idx < ft8_n;
@@ -1580,8 +1793,14 @@ impl Rad950Scr {
         } else {
             (0, OpMode::Monitor, 0, [0; 28], 0, None, 0, crate::ft8::Ft8Stage::Idle, 900, 0, [0; 11], 0, false)
         };
+        let (wspr_bcn, wspr_hz, wspr_dbm, wspr_duty, wspr_tx_n) = app.rad950_host().map_or(
+            (false, 1_500u16, 27u8, crate::wspr::WsprDuty::Pct50, 0u16),
+            |h| (h.wspr.beacon_on, h.wspr.tx_audio_hz, h.wspr.tx_dbm, h.wspr.duty, h.wspr.tx_count),
+        );
         let mode_tag: &[u8] = if chat_open {
             b"CHAT"
+        } else if wspr_mode {
+            if wspr_bcn { b"BCN" } else { b"MON" }
         } else if ft8_mode {
             match ft8_stage {
                 crate::ft8::Ft8Stage::Idle => b"MON",
@@ -1605,6 +1824,12 @@ impl Rad950Scr {
             .n(utc_ok as u32)
             .n(ssb_ok as u32)
             .n(ft8_mode as u32)
+            .n(wspr_mode as u32)
+            .n(wspr_bcn as u32)
+            .n(wspr_hz as u32)
+            .n(wspr_dbm as u32)
+            .n(wspr_duty as u32)
+            .n(wspr_tx_n as u32)
             .n(ft8_stage as u32)
             .n(ft8_hz as u32)
             .n(ft8_parity as u32)
@@ -1619,12 +1844,21 @@ impl Rad950Scr {
                 lcd.fill(0, y, W, 14, 0x18E5);
                 lcd.text4(6, y + 11, b"MY ACTIVITY", &UI_12, AMBER, 0x18E5);
                 let mut mb = Buf::<18>::new();
-                let _ = uwrite!(
-                    mb,
-                    "QSO:{} {}",
-                    qso_count,
-                    core::str::from_utf8(mode_tag).unwrap_or("MON")
-                );
+                if wspr_mode {
+                    let _ = uwrite!(
+                        mb,
+                        "TX:{} {}",
+                        wspr_tx_n,
+                        core::str::from_utf8(mode_tag).unwrap_or("MON")
+                    );
+                } else {
+                    let _ = uwrite!(
+                        mb,
+                        "QSO:{} {}",
+                        qso_count,
+                        core::str::from_utf8(mode_tag).unwrap_or("MON")
+                    );
+                }
                 lcd.text4(W - 84, y + 11, mb.as_bytes(), &UI_12, if tx_now { RED } else { TEXT }, 0x18E5);
 
                 // Line 1: Active notice or current Chat/TX/CQ/Monitor state
@@ -1641,6 +1875,14 @@ impl Rad950Scr {
                         let _ = uwrite!(cl, "Chat active (OK=Return)");
                     }
                     lcd.text4(6, y + 30, cl.as_bytes(), &UI_12, CYAN, BG);
+                } else if wspr_mode {
+                    let mut st_line = Buf::<32>::new();
+                    if wspr_bcn {
+                        let _ = uwrite!(st_line, "WSPR TX {}Hz {} (0=Stop)", wspr_hz, wspr_duty.label());
+                    } else {
+                        let _ = uwrite!(st_line, "Monitor WSPR {} (1=Beacon)", band_label(dial));
+                    }
+                    lcd.text4(6, y + 30, st_line.as_bytes(), &UI_12, if tx_now { AMBER } else { TEXT }, BG);
                 } else if ft8_mode {
                     let mut st_line = Buf::<32>::new();
                     let par = if ft8_parity == 0 { "EVEN" } else { "ODD" };
@@ -1687,6 +1929,14 @@ impl Rad950Scr {
                 // Line 2: Most recent logged QSO or quick tip
                 if !ssb_ok {
                     lcd.text4(6, y + 48, b"Install SSB patch (Console)", &UI_12, RED, BG);
+                } else if wspr_mode {
+                    if !utc_ok {
+                        lcd.text4(6, y + 48, b"Need UTC: GPS/WWV/1st RX OTA", &UI_12, AMBER, BG);
+                    } else {
+                        let mut wl = Buf::<32>::new();
+                        let _ = uwrite!(wl, "6:Duty {}  9:{}dBm  #:Menu", wspr_duty.label(), wspr_dbm);
+                        lcd.text4(6, y + 48, wl.as_bytes(), &UI_12, DIM, BG);
+                    }
                 } else if let Some(q) = last_qso {
                     let mut cb = [0u8; 6];
                     let cn = q.peer.decode(&mut cb);
@@ -1740,9 +1990,18 @@ impl Rad950Scr {
         let seq = h.wf.seq;
         let tx_now = h.tx_in_flight;
         let ft8_mode = h.ft8_mode;
-        let ft8_tx_hz = if ft8_mode { h.ft8.tx_audio_hz } else { 0 };
+        let wspr_mode = h.wspr_mode;
+        let marker_hz = if wspr_mode {
+            h.wspr.tx_audio_hz
+        } else if ft8_mode {
+            h.ft8.tx_audio_hz
+        } else {
+            0
+        };
         let slot_sec = if h.utc_sec == 0 {
             0
+        } else if wspr_mode {
+            (h.utc_sec % 120) as u8
         } else if ft8_mode {
             (h.utc_sec % 15) as u8
         } else {
@@ -1754,7 +2013,8 @@ impl Rad950Scr {
             .n(tx_now as u32)
             .n(y0 as u32)
             .n(ft8_mode as u32)
-            .n(ft8_tx_hz as u32)
+            .n(wspr_mode as u32)
+            .n(marker_hz as u32)
             .get();
         if app.dirty(R_NOTE, wf_h) {
             let wf_x = 12i32;
@@ -1797,15 +2057,23 @@ impl Rad950Scr {
                     lcd.fill(bx + 1, by, (BIN_W - 2) as i32, bar_h, fill_col);
                     lcd.fill(bx + 1, by, (BIN_W - 2) as i32, 2.min(bar_h), cap_col);
                 }
-                // FT8 TX frequency marker tick + hairline on the 300..1,900 Hz spectrum
-                if ft8_mode {
-                    let tx_x = wf_x + (((ft8_tx_hz.clamp(300, 1_900) - 300) as i32 * WF_W as i32) / 1_600);
+                // FT8 / WSPR TX frequency marker tick + hairline on the spectrum
+                if ft8_mode || wspr_mode {
+                    let tx_x = if wspr_mode {
+                        wf_x + (((marker_hz.clamp(1_383, 1_617) - 1_383) as i32 * WF_W as i32) / 234)
+                    } else {
+                        wf_x + (((marker_hz.clamp(300, 1_900) - 300) as i32 * WF_W as i32) / 1_600)
+                    };
                     lcd.fill((tx_x - 2).max(wf_x), spec_y, 5, 3, RED);
                     lcd.fill(tx_x.clamp(wf_x, wf_x + WF_W as i32 - 1), spec_y, 1, SPEC_H, RED);
                 }
                 // Frequency axis labels + slot countdown
                 lcd.fill(0, axis_y, W, AXIS_H, BG);
-                if ft8_mode {
+                if wspr_mode {
+                    lcd.text4(wf_x, axis_y + 10, b"1.4k", &UI_12, DIM, BG);
+                    lcd.text4(wf_x + 76, axis_y + 10, b"1.5k", &UI_12, DIM, BG);
+                    lcd.text4(wf_x + 140, axis_y + 10, b"1.6k", &UI_12, DIM, BG);
+                } else if ft8_mode {
                     lcd.text4(wf_x, axis_y + 10, b"300", &UI_12, DIM, BG);
                     lcd.text4(wf_x + 70, axis_y + 10, b"900", &UI_12, DIM, BG);
                     lcd.text4(wf_x + 142, axis_y + 10, b"1.5k", &UI_12, DIM, BG);
@@ -1816,7 +2084,8 @@ impl Rad950Scr {
                 }
                 let mut tr = Buf::<8>::new();
                 let _ = uwrite!(tr, "T+{}s", slot_sec);
-                lcd.text4(W - 42, axis_y + 10, tr.as_bytes(), &UI_12, if tx_now { RED } else { AMBER }, BG);
+                let tx_lbl_x = if slot_sec >= 100 { W - 48 } else { W - 42 };
+                lcd.text4(tx_lbl_x, axis_y + 10, tr.as_bytes(), &UI_12, if tx_now { RED } else { AMBER }, BG);
             });
 
             // Stream the 216 x 40 downward-scrolling waterfall in one SPI window (newest row at top!).
@@ -1850,6 +2119,99 @@ impl Rad950Scr {
     }
 
     fn draw_active(self, app: &mut App, lcd: &mut impl Panel, live: &LiveAll) {
+        if app.rad950_wspr_mode() {
+            let ssb_ok = app.radio.ssb_patch;
+            let Some(h) = app.rad950_host() else { return };
+            let bcn = h.wspr.beacon_on;
+            let tx_hz = h.wspr.tx_audio_hz;
+            let dbm = h.wspr.tx_dbm;
+            let duty = h.wspr.duty;
+            let wait_slots = h.wspr.slots_until_tx;
+            let tx_n = h.wspr.tx_count;
+            let tx_active = matches!(live.mode, ModeLive::Rad950 { tx_active: true, .. }) || h.tx_in_flight;
+            let spk_monitor = h.spk_monitor;
+            let utc_ok = h.utc_ready();
+            let slot_sec = if h.utc_sec == 0 { 0 } else { (h.utc_sec % 120) as u8 };
+            let call = h.profile.base_call;
+            let call_n = h.profile.call_len as usize;
+            let (grid, _) = h.profile.effective_grid(h.gps_grid);
+            let notice = h.notice;
+            let notice_n = h.notice_len as usize;
+            let waiting_utc = !utc_ok && bcn;
+            let wh = Mix::new()
+                .n(bcn as u32)
+                .n(tx_hz as u32)
+                .n(dbm as u32)
+                .n(duty as u32)
+                .n(wait_slots as u32)
+                .n(tx_n as u32)
+                .n(tx_active as u32)
+                .n(spk_monitor as u32)
+                .n(utc_ok as u32)
+                .n(ssb_ok as u32)
+                .n(slot_sec as u32)
+                .b(&call[..call_n])
+                .b(&grid)
+                .b(&notice[..notice_n])
+                .get();
+            if app.dirty(R_TOP, wh) {
+                let y0 = TOP_Y;
+                lcd.fill(0, y0, W, 174, BG);
+                redraw_box!(false, lcd, (0, y0, W, 174, BG), {
+                    let (hdr, hdr_col): (&[u8], u16) = if waiting_utc {
+                        (b"WSPR - Need UTC", AMBER)
+                    } else if bcn {
+                        (b"WSPR Beacon: ON", CYAN)
+                    } else {
+                        (b"WSPR Monitoring", TEXT)
+                    };
+                    lcd.text4(10, y0 + 24, hdr, &UI_15B, hdr_col, BG);
+                    if tx_active {
+                        draw_tx_flag(lcd, W - 36, y0 + 10);
+                    } else if spk_monitor {
+                        draw_mon_flag(lcd, W - 44, y0 + 10);
+                    }
+                    let mut st_buf = Buf::<28>::new();
+                    let st_col = if waiting_utc {
+                        let _ = uwrite!(st_buf, "TX paused: Need UTC");
+                        AMBER
+                    } else if tx_active {
+                        let _ = uwrite!(st_buf, "Transmitting WSPR...");
+                        RED
+                    } else if !bcn {
+                        let _ = uwrite!(st_buf, "Beacon OFF (1=Start)");
+                        DIM
+                    } else if wait_slots == 0 {
+                        let _ = uwrite!(st_buf, "Armed: next even min");
+                        GREEN
+                    } else {
+                        let _ = uwrite!(st_buf, "Cooling: {} slot(s)", wait_slots);
+                        BLUE
+                    };
+                    lcd.text4(10, y0 + 50, st_buf.as_bytes(), &UI_14, st_col, BG);
+                    if !ssb_ok {
+                        lcd.text4(10, y0 + 74, b"NO SSB PATCH! RX deaf", &UI_12B, RED, BG);
+                    } else if waiting_utc {
+                        lcd.text4(10, y0 + 74, b"GPS, #:WWV, or 1st RX OTA", &UI_12, AMBER, BG);
+                    } else {
+                        let mut pl = Buf::<30>::new();
+                        let cs = core::str::from_utf8(&call[..call_n]).unwrap_or("-");
+                        let gs = core::str::from_utf8(&grid).unwrap_or("----");
+                        let _ = uwrite!(pl, "TX: {} {} {}dBm (#{})", cs, gs, dbm, tx_n);
+                        lcd.text4(10, y0 + 74, pl.as_bytes(), &UI_12, TEXT, BG);
+                    }
+                    let mut info = Buf::<30>::new();
+                    let _ = uwrite!(info, "TX {}Hz {}  T+{}/120s", tx_hz, duty.label(), slot_sec);
+                    lcd.text4(10, y0 + 98, info.as_bytes(), &UI_12, CYAN, BG);
+                    lcd.text4(10, y0 + 120, b"<> +-10Hz  ^v Clear  9 dBm", &UI_12, DIM, BG);
+                    if notice_n > 0 {
+                        lcd.text4(10, y0 + 148, &notice[..notice_n], &UI_12, AMBER, BG);
+                    }
+                });
+            }
+            self.draw_panafall_at(app, lcd, TOP_Y + 174);
+            return;
+        }
         if app.rad950_ft8_mode() {
             let ssb_ok = app.radio.ssb_patch;
             let Some(h) = app.rad950_host() else { return };
@@ -3743,7 +4105,13 @@ impl Rad950Scr {
                         4 => app.screen = Screen::Rad950(Rad950Scr::STATS),
                         5 => app.screen = Screen::Rad950(Rad950Scr::GRIDS),
                         6 => {
-                            if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
+                            if app.rad950_wspr_mode() {
+                                if let Some(h) = app.rad950_host_mut() {
+                                    h.wspr.duty = h.wspr.duty.next();
+                                    let lbl = h.wspr.duty.label();
+                                    app.show_toast(b"WSPR Duty", lbl.as_bytes(), false);
+                                }
+                            } else if app.rad950_host().is_some_and(|h| h.profile.coop_rx == CoopRxMode::Capture) {
                                 app.show_toast(b"Coop Capture", b"RX only mode", false);
                             } else if let Some(h) = app.rad950_host_mut() {
                                 h.auto_answer = h.auto_answer.next();
@@ -3796,8 +4164,8 @@ impl Rad950Scr {
 
     fn draw_operate_menu(self, app: &mut App, lcd: &mut impl Panel) {
         const MENU_VISIBLE: usize = 8;
-        let (chat_open, mon_on, auto_ans, mode60, ft8_on, cal_done) = app.rad950_host().map_or(
-            (false, false, AutoAnswer::Off, false, false, false),
+        let (chat_open, mon_on, auto_ans, mode60, ft8_on, wspr_on, wspr_duty, cal_done) = app.rad950_host().map_or(
+            (false, false, AutoAnswer::Off, false, false, false, crate::wspr::WsprDuty::Pct50, false),
             |h| {
                 let d = h.active_dial();
                 (
@@ -3806,13 +4174,22 @@ impl Rad950Scr {
                     h.auto_answer,
                     h.profile.mode60,
                     h.ft8_mode,
+                    h.wspr_mode,
+                    h.wspr.duty,
                     h.ft8.cal_corr.is_some_and(|(cd, _)| cd == d),
                 )
             },
         );
         let mon_tag: &[u8] = if mon_on { b"ON" } else { b"OFF" };
-        let ans_tag: &[u8] = if auto_ans == AutoAnswer::Off { b"Off" } else { auto_ans.badge() };
-        let cyc_tag: &[u8] = if ft8_on { b"FT8" } else if mode60 { b"60s" } else { b"10s" };
+        let ans_lbl: &[u8] = if wspr_on { b"WSPR Duty" } else { b"Auto-Answer" };
+        let ans_tag: &[u8] = if wspr_on {
+            wspr_duty.label().as_bytes()
+        } else if auto_ans == AutoAnswer::Off {
+            b"Off"
+        } else {
+            auto_ans.badge()
+        };
+        let cyc_tag: &[u8] = if wspr_on { b"WSPR" } else if ft8_on { b"FT8" } else if mode60 { b"60s" } else { b"10s" };
         let cal_tag: &[u8] = if cal_done { b"OK" } else { b"8" };
         let base_items: [(&[u8], &[u8]); 12] = [
             (b"Rendezvous", b"5"),
@@ -3821,7 +4198,7 @@ impl Rad950Scr {
             (b"Contact log", b"2"),
             (b"Statistics", b"3"),
             (b"Worked grids", b"4"),
-            (b"Auto-Answer", ans_tag),
+            (ans_lbl, ans_tag),
             (b"Cycle mode", cyc_tag),
             (b"Self-Calibrate", cal_tag),
             (b"Sync WWV/CHU", b"RF"),
@@ -3844,8 +4221,8 @@ impl Rad950Scr {
             } else {
                 let li = idx - top_extra;
                 let (l, t) = base_items[li];
-                let on = (li == 6 && auto_ans != AutoAnswer::Off)
-                    || (li == 7 && (mode60 || ft8_on))
+                let on = (li == 6 && (wspr_on || auto_ans != AutoAnswer::Off))
+                    || (li == 7 && (mode60 || ft8_on || wspr_on))
                     || (li == 8 && cal_done)
                     || (li == 10 && mon_on);
                 (l, t, false, li == 11, on)

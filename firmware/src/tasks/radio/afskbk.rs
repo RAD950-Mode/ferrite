@@ -25,6 +25,12 @@ const FT8_TOTAL_STEPS: u32 = ferrite_core::uft8::N_SYMBOLS as u32 * 80; // 6,320
 /// `REG_40` mantissa step per 6.25 Hz FT8 tone with CDCSS all-ones gain 64 at `exp = 2`
 /// (measured on RT-950 Pro: `0.3612 Hz/LSB` -> `6.25 / 0.3612 = 17.3045 LSB/tone` -> Q8 = `4430`).
 const FT8_STEP_Q8: u64 = 4430;
+/// WSPR-2 timing: exact `8192/12000 s` per symbol = `819,200` TMR5 ticks (`32` steps × `25,600` ticks = `110.592000 s`).
+const WSPR_SUBSTEPS: u32 = 32;
+const WSPR_STEP_TICKS: u32 = 25_600;
+const WSPR_TOTAL_STEPS: u32 = ferrite_core::uwspr::N_SYMBOLS as u32 * WSPR_SUBSTEPS;
+/// `REG_40` mantissa step per `1.46484375 Hz` WSPR tone (`1.46484375 / 0.36118 * 256 = 1038`).
+const WSPR_STEP_Q8: u32 = 1038;
 /// Short 5 ms lead (4 * 1.25 ms) after PA ramp before symbol 0 of a live RAD950 burst.
 const RAD950_LIVE_LEAD_STEPS: u32 = 4;
 
@@ -91,6 +97,12 @@ enum RunMode {
         last_m: u8,
         saved: Ft8Saved,
     },
+    WsprLive {
+        tones: [u8; ferrite_core::uwspr::N_SYMBOLS],
+        m0: u8,
+        last_m: u8,
+        saved: Ft8Saved,
+    },
 }
 
 /// `afsk-bk` or `rad950*` playing: the keyed chip, the steps processed, and steps coalesced.
@@ -152,6 +164,31 @@ impl Radio {
             mode: RunMode::Ft8Live { tones, m0, last_m: m0, saved },
         });
         log(b"ft8 tx start", 0);
+    }
+
+    /// Start live WSPR-2 4-FSK transmit on chip `n` (`162` symbols × `8192/12000 s` = `110.592 s`).
+    pub(super) fn wspr_live_start(
+        &mut self,
+        n: u8,
+        tones: [u8; ferrite_core::uwspr::N_SYMBOLS],
+        m0: u8,
+        saved: Ft8Saved,
+    ) {
+        CHANGES.store(0, Relaxed);
+        EDGE.reset();
+        let t0 = crate::hal::edge::start(PRIO);
+        let mut sk = SchedKind::Rad950 { step: 0, per_step: WSPR_STEP_TICKS };
+        let first = t0.wrapping_add(sk.next_ticks() as u16);
+        critical_section::with(|cs| *SCHED.borrow_ref_mut(cs) = Some((sk, t0)));
+        crate::hal::edge::arm(first);
+        self.tx.bk = Some(BkRun {
+            chip: n,
+            sent: 0,
+            missed: 0,
+            writes: 1,
+            mode: RunMode::WsprLive { tones, m0, last_m: m0, saved },
+        });
+        log(b"wspr tx start", 0);
     }
 
     /// After the key-up's plan: start `afsk-bk`, `rad950`, or `rad950-cal` on chip `n`.
@@ -280,6 +317,21 @@ impl Radio {
                         finished = true;
                     }
                 }
+                RunMode::WsprLive { tones, m0, last_m, .. } => {
+                    let step = n.saturating_sub(1);
+                    if step < WSPR_TOTAL_STEPS {
+                        let sym = (step / WSPR_SUBSTEPS) as usize;
+                        let dm = ((tones[sym] as u32) * WSPR_STEP_Q8 + 128) >> 8;
+                        let m = (*m0 as u32 + dm).min(255) as u8;
+                        if m != *last_m {
+                            *last_m = m;
+                            radio_chip::ft8_bk_set_m(&mut self.chip(chip), m);
+                            run.writes += 1;
+                        }
+                    } else {
+                        finished = true;
+                    }
+                }
             }
         }
         self.tx.bk = Some(run);
@@ -296,7 +348,9 @@ impl Radio {
                 #[cfg(feature = "bench")]
                 RunMode::Rad950 { saved, .. } => radio_chip::rad950_bk_end(&mut self.chip(chip), &saved),
                 RunMode::Rad950Live { saved, .. } => radio_chip::rad950_bk_end(&mut self.chip(chip), &saved),
-                RunMode::Ft8Live { saved, .. } => radio_chip::ft8_bk_end(&mut self.chip(chip), &saved),
+                RunMode::Ft8Live { saved, .. } | RunMode::WsprLive { saved, .. } => {
+                    radio_chip::ft8_bk_end(&mut self.chip(chip), &saved)
+                }
             }
         }
     }

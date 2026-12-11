@@ -1923,6 +1923,7 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
     let open = app.rad950_open();
     let mode60 = app.rad950_mode60();
     let ft8_on = app.rad950_ft8_mode();
+    let wspr_on = app.rad950_wspr_mode();
     let cal_on = app.rad950_tone_cal_active();
     let (wwv_on, wwv_preset, wwv_gen) = app
         .rad950_host()
@@ -1933,6 +1934,8 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         4
     } else if wwv_on {
         10u8.wrapping_add(wwv_preset & 7).wrapping_add((wwv_gen & 15) << 3)
+    } else if wspr_on {
+        5
     } else if ft8_on {
         3
     } else if mode60 {
@@ -1955,6 +1958,8 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
                 DecoderKind::ToneCal
             } else if wwv_on {
                 DecoderKind::Wwv
+            } else if wspr_on {
+                DecoderKind::Wspr
             } else if ft8_on {
                 DecoderKind::Ft8
             } else if mode60 {
@@ -2026,6 +2031,17 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
                 }
             }
             h.on_ft8_rx(d);
+        }
+    }
+    while let Ok(d) = crate::chan::WSPR_RX.try_receive() {
+        if let Some(h) = app.rad950_host_mut() {
+            if matches!(h.clock_src, ferrite_app::rad950::ClockSource::None | ferrite_app::rad950::ClockSource::Ota) {
+                let cal = h.clock_cal;
+                if h.ota_sync.on_wspr_decode(d.dt_ds, ft8_now_tick, &cal) {
+                    h.set_notice(b"OTA clock locked");
+                }
+            }
+            h.on_wspr_rx(d);
         }
     }
 
@@ -2247,9 +2263,15 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
             if let Some(h) = app.rad950_host_mut() {
                 let cal = h.clock_cal;
                 let ft8_on = h.ft8_mode;
-                let (sec, ms, unc, src) = h.ota_sync.clock_for(now_tick, &cal, ft8_on);
+                let wspr_on = h.wspr_mode;
+                let (sec, ms, unc, src) = h.ota_sync.clock_for_mode(now_tick, &cal, ft8_on, wspr_on);
                 if src == ClockSource::None {
-                    if ft8_on {
+                    if wspr_on {
+                        let cur_slot = sec / 120;
+                        if h.wspr.last_slot != u32::MAX && cur_slot > h.wspr.last_slot {
+                            let _ = crate::chan::DSP.try_send(DspCmd::WsprReset);
+                        }
+                    } else if ft8_on {
                         let cur_slot = sec / 15;
                         if h.ft8.last_slot != u32::MAX && cur_slot > h.ft8.last_slot {
                             let _ = crate::chan::DSP.try_send(DspCmd::Ft8Reset);
@@ -2289,9 +2311,15 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         let _ = crate::chan::DSP.try_send(DspCmd::Ft8Reset);
     }
     if app.rad950_take_ft8_finish() {
-        // Renew the MODE-3 lease right before synchronous DSP decode so the ~400 ms decode never trips WINDOW_MS.
         let _ = crate::chan::RADIO.try_send(RadioCmd::Lease);
         let _ = crate::chan::DSP.try_send(DspCmd::Ft8Finish);
+    }
+    if app.rad950_take_wspr_reset() {
+        let _ = crate::chan::DSP.try_send(DspCmd::WsprReset);
+    }
+    if app.rad950_take_wspr_finish() {
+        let _ = crate::chan::RADIO.try_send(RadioCmd::Lease);
+        let _ = crate::chan::DSP.try_send(DspCmd::WsprFinish);
     }
 
     #[cfg(feature = "tx")]
@@ -2309,6 +2337,14 @@ fn rad950_sync_step(app: &mut App, store: &crate::store::Store, dec_on: &mut boo
         crate::chan::FT8_TX.signal(tones);
         let _ = crate::chan::RADIO.try_send(RadioCmd::TxPlan { tx: pll_freq, region, extend, confirmed: false });
         let _ = crate::chan::RADIO.try_send(RadioCmd::Ft8Tx { freq: pll_freq, power, m0 });
+    }
+    #[cfg(feature = "tx")]
+    if let Some((pll_freq, power, m0, tones)) = app.rad950_take_wspr_tx() {
+        let region = app.settings().region;
+        let extend = app.settings().extend_tx;
+        crate::chan::WSPR_TX.signal(tones);
+        let _ = crate::chan::RADIO.try_send(RadioCmd::TxPlan { tx: pll_freq, region, extend, confirmed: false });
+        let _ = crate::chan::RADIO.try_send(RadioCmd::WsprTx { freq: pll_freq, power, m0 });
     }
 }
 

@@ -642,12 +642,123 @@ fn ft8_mode_self_cal_and_screen_render() {
     assert_eq!(t.app.rad950_host().unwrap().ft8.tx_audio_hz, hz0 + 50);
     t.render(&mut fb);
 
-    // 5. Key '0' stops QSO and returns to Operate; Key '7' cycles back to 10s RAD950
+    // 5. Key '0' stops QSO and returns to Operate; Key '7' cycles FT8 -> WSPR -> 10s RAD950
     t.tap(Key::Digit(0));
     assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_OPERATE));
     t.tap(Key::Digit(7));
     assert!(!t.app.rad950_host().unwrap().ft8_mode);
+    assert!(t.app.rad950_host().unwrap().wspr_mode);
+    t.tap(Key::Digit(7));
+    assert!(!t.app.rad950_host().unwrap().wspr_mode);
+    assert!(!t.app.rad950_host().unwrap().ft8_mode);
     assert!(!t.app.rad950_host().unwrap().profile.mode60);
+}
+
+#[test]
+fn wspr_mode_beacon_spots_qrm_dodge_and_screens() {
+    use crate::rad950::ClockSource;
+    use crate::wspr::{WsprDuty, WSPR_DIALS};
+    use ferrite_core::msg::ModeLive;
+    use ferrite_core::uwspr::{Decoded, WsprMsg};
+
+    let mut t = T::new();
+    let host: &'static mut Rad950Host = std::boxed::Box::leak(std::boxed::Box::new(Rad950Host::new()));
+    host.profile.set_base_call(b"N6RO");
+    host.profile.manual_grid = *b"CM87";
+    host.gps_grid = Some(*b"CM87");
+    host.sync_engine_config();
+    t.app.rad950_attach(host);
+    t.app.radio.ssb_patch = true;
+    t.open(crate::screens::nav::Dest::Rad950);
+    t.live.mode = ModeLive::Rad950 { rx_ready: true, tx_active: false, rssi: -92, loading: 255 };
+
+    // Cycle 10s -> 60s -> FT8 -> WSPR
+    t.tap(Key::Digit(7));
+    t.tap(Key::Digit(7));
+    t.tap(Key::Digit(7));
+    assert!(t.app.rad950_wspr_mode());
+    assert_eq!(t.app.rad950_host().unwrap().active_dial(), WSPR_DIALS[0]);
+
+    // Populate WSPR clock, panafall, and spots
+    {
+        let h = t.app.rad950_host_mut().unwrap();
+        h.ft8.cal_phase = crate::ft8::SelfCalPhase::Idle;
+        h.notice_len = 0;
+        h.update_clock(1_770_000_105, 200, 10, ClockSource::Gps, Some(*b"CM87"));
+        for c in 0..40u8 {
+            let mut col = [0u8; 12];
+            col[5] = 0xAE; // strong WSPR spot near 1,500 Hz
+            col[8] = 0x7C; // second spot near 1,560 Hz
+            h.wf.push(col, c % 20 == 0, false);
+        }
+        let mut c1 = [0u8; 6];
+        c1[..4].copy_from_slice(b"WP2Z");
+        h.on_wspr_rx(Decoded {
+            msg: WsprMsg { call: c1, call_len: 4, grid: *b"FK77", dbm: 27 },
+            audio_dhz: 15_020,
+            dt_ds: 2,
+            snr_db: -18,
+            drift_hz: 0,
+        });
+        let mut c2 = [0u8; 6];
+        c2[..4].copy_from_slice(b"W1AW");
+        h.on_wspr_rx(Decoded {
+            msg: WsprMsg { call: c2, call_len: 4, grid: *b"FN31", dbm: 37 },
+            audio_dhz: 15_580,
+            dt_ds: -1,
+            snr_db: -24,
+            drift_hz: 1,
+        });
+    }
+
+    let mut fb = ferrite_ui::fb::FrameBuffer::new();
+    let shot_dir = std::env::var("WSPR_SHOT_DIR").ok();
+    let dump = |name: &str, fb: &ferrite_ui::fb::FrameBuffer| {
+        if let Some(ref d) = shot_dir {
+            let _ = std::fs::create_dir_all(d);
+            fb.write_ppm(&std::path::Path::new(d).join(name)).unwrap();
+        }
+    };
+
+    // Shot 1: WSPR Operate screen with spots + 2m panafall + TX marker
+    t.app.radio.ssb_patch = true;
+    t.app.now += 5_000;
+    t.render(&mut fb);
+    dump("01_wspr_operate.ppm", &fb);
+    let mut title = ferrite_ui::text::Buf::<10>::new();
+    t.app.screen().title(&t.app, &mut title);
+    assert_eq!(title.as_bytes(), b"WSPR");
+
+    // Key 6 cycles duty (50% -> 100%); Key 9 cycles dBm (27 -> 30)
+    t.tap(Key::Digit(6));
+    assert_eq!(t.app.rad950_host().unwrap().wspr.duty, WsprDuty::Pct100);
+    t.tap(Key::Digit(9));
+    assert_eq!(t.app.rad950_host().unwrap().wspr.tx_dbm, 30);
+
+    // Key 1 arms WSPR Beacon (auto-dodges away from 1502 Hz spot!) -> WSPR TX Active screen
+    t.tap(Key::Digit(1));
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_ACTIVE));
+    assert!(t.app.rad950_host().unwrap().wspr.beacon_on);
+    assert_ne!(t.app.rad950_host().unwrap().wspr.tx_audio_hz, 1_500);
+    t.app.screen().title(&t.app, &mut title);
+    assert_eq!(title.as_bytes(), b"WSPR TX");
+
+    // Advance to next even minute boundary -> stages 162-symbol WSPR TX burst!
+    {
+        let h = t.app.rad950_host_mut().unwrap();
+        h.update_clock(1_770_000_120, 10, 10, ClockSource::Gps, Some(*b"CM87"));
+    }
+    let tx = t.app.rad950_take_wspr_tx().expect("should stage 162-tone WSPR TX on even UTC minute");
+    assert_eq!(tx.3.len(), 162);
+    t.app.radio.ssb_patch = true;
+    t.app.now += 5_000;
+    t.render(&mut fb);
+    dump("02_wspr_active_tx.ppm", &fb);
+
+    // Key 0 stops beacon and returns to Operate
+    t.tap(Key::Digit(0));
+    assert!(matches!(t.app.screen(), Screen::Rad950(s) if s.page == PAGE_OPERATE));
+    assert!(!t.app.rad950_host().unwrap().wspr.beacon_on);
 }
 
 #[test]

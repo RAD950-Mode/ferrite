@@ -34,8 +34,12 @@ pub const fn is_tx_allowed_dial(dial: Freq10) -> bool {
 
 /// Short amateur band label for a RAD950 HF dial frequency (`40m`, `20m`, `17m`, `15m`, `12m`, or `10m`).
 pub fn band_label(dial: Freq10) -> &'static str {
-    if dial < 1_000_000 {
+    if dial < 500_000 {
+        "80m"
+    } else if dial < 1_000_000 {
         "40m"
+    } else if dial < 1_200_000 {
+        "30m"
     } else if dial < 1_600_000 {
         "20m"
     } else if dial < 2_000_000 {
@@ -1015,7 +1019,8 @@ pub struct OtaSlotSync {
 
 impl OtaSlotSync {
     /// Synthetic non-zero epoch base (multiple of 10, 15, and 60, clearly below Unix timestamps `> 1e9`).
-    pub const SYNTH_EPOCH: u32 = 10_020;
+    /// Synthetic UTC epoch (divisible by 10, 15, 60, and 120 s) so all four HF modes align cleanly.
+    pub const SYNTH_EPOCH: u32 = 10_080;
     /// Search slot period (`10.35 s` = full `9.55 s` RX capture + `+350 ms` phase step per slot,
     /// i.e. `700 ms` per 2-slot CQ cycle so an unlocked receiver never straddles a 20 s CQ station).
     pub const SEARCH_PERIOD_MS: u32 = 10_350;
@@ -1111,8 +1116,33 @@ impl OtaSlotSync {
         false
     }
 
-    /// Compute `(utc_sec, ms_in_sec, uncert_ms, clock_src)` for RAD950 (10 s search) or FT8 (15 s search).
-    pub fn clock_for(&mut self, now_tick: u32, cal: &CrystalClockCal, ft8_mode: bool) -> (u32, u16, u16, ClockSource) {
+    /// Snap or gently slew OTA slot timing from a decoded WSPR-2 spot's `dt_ds` (tenths of a second).
+    pub fn on_wspr_decode(&mut self, dt_ds: i8, now_tick: u32, cal: &CrystalClockCal) -> bool {
+        let dt_ms = (dt_ds as i32) * 100;
+        if !self.locked {
+            if self.search_origin_tick == 0 {
+                self.search_origin_tick = now_tick;
+            }
+            let diff = now_tick.wrapping_sub(self.search_origin_tick);
+            let (elapsed_ms, _) = cal.holdover_elapsed_ms(diff);
+            let cur_slot = elapsed_ms / 121_500;
+            let slot_start_tick = self.search_origin_tick.wrapping_add(cur_slot.wrapping_mul(243_000));
+            self.anchor_tick = slot_start_tick.wrapping_add((dt_ms * 2) as u32);
+            self.anchor_sec = Self::SYNTH_EPOCH.wrapping_add(cur_slot.wrapping_mul(120));
+            self.locked = true;
+            return true;
+        }
+        let diff = now_tick.wrapping_sub(self.anchor_tick);
+        let (elapsed_ms, _) = cal.holdover_elapsed_ms(diff);
+        let cur_slot = elapsed_ms / 120_000;
+        let slot_start_tick = self.anchor_tick.wrapping_add(cur_slot.wrapping_mul(240_000));
+        self.anchor_tick = slot_start_tick.wrapping_add(dt_ms as u32);
+        self.anchor_sec = self.anchor_sec.wrapping_add(cur_slot.wrapping_mul(120));
+        false
+    }
+
+    /// Compute `(utc_sec, ms_in_sec, uncert_ms, clock_src)` for RAD950 (10 s), FT8 (15 s), or WSPR (120 s).
+    pub fn clock_for_mode(&mut self, now_tick: u32, cal: &CrystalClockCal, ft8_mode: bool, wspr_mode: bool) -> (u32, u16, u16, ClockSource) {
         if self.locked {
             let diff = now_tick.wrapping_sub(self.anchor_tick);
             if diff < u32::MAX / 2 {
@@ -1135,7 +1165,9 @@ impl OtaSlotSync {
         }
         let diff = now_tick.wrapping_sub(self.search_origin_tick);
         let (elapsed_ms, _) = cal.holdover_elapsed_ms(diff);
-        let (period_ms, slot_s, max_ms) = if ft8_mode {
+        let (period_ms, slot_s, max_ms) = if wspr_mode {
+            (121_500u32, 120u32, 119_999u32)
+        } else if ft8_mode {
             (Self::FT8_SEARCH_PERIOD_MS, 15u32, 14_999u32)
         } else {
             (Self::SEARCH_PERIOD_MS, 10u32, 9_999u32)
@@ -1150,6 +1182,11 @@ impl OtaSlotSync {
             u16::MAX,
             ClockSource::None,
         )
+    }
+
+    /// Compute `(utc_sec, ms_in_sec, uncert_ms, clock_src)` for RAD950 (10 s search) or FT8 (15 s search).
+    pub fn clock_for(&mut self, now_tick: u32, cal: &CrystalClockCal, ft8_mode: bool) -> (u32, u16, u16, ClockSource) {
+        self.clock_for_mode(now_tick, cal, ft8_mode, false)
     }
 
     /// Compute `(utc_sec, ms_in_sec, uncert_ms, clock_src)` for the current 2 kHz `now_tick` (10 s RAD950 search).
@@ -1270,6 +1307,10 @@ pub struct Rad950Host {
     pub ft8_mode: bool,
     /// Clean-room FT8 QSO sequencer, decoded activity ring, and automatic BK4829 -> Si4732 self-calibration state.
     pub ft8: crate::ft8::Ft8State,
+    /// True when operating in clean-room WSPR-2 (2-minute 4-FSK) mode on standard WSPR calling frequencies.
+    pub wspr_mode: bool,
+    /// Clean-room WSPR-2 beacon scheduler and decoded spots ring.
+    pub wspr: crate::wspr::WsprState,
 }
 
 impl Default for Rad950Host {
@@ -1389,6 +1430,8 @@ impl Rad950Host {
             tx_frame_kind: 0,
             ft8_mode: false,
             ft8: crate::ft8::Ft8State::new(),
+            wspr_mode: false,
+            wspr: crate::wspr::WsprState::new(),
         }
     }
 
@@ -1480,6 +1523,9 @@ impl Rad950Host {
             let presets = &ferrite_core::wwv::WWV_PRESETS;
             return presets[self.wwv_preset as usize % presets.len()].0;
         }
+        if self.wspr_mode {
+            return self.wspr.dial();
+        }
         if self.ft8_mode {
             return self.ft8.dial();
         }
@@ -1567,6 +1613,24 @@ impl Rad950Host {
 
     /// Process a decoded FT8 message from DSP: classify against the unified SPI flash log (`WKD`/`NEW`/`BND`),
     /// chime on new stations/grids, drive hands-free Hunter (`AutoAnswer`), and persist completed FT8 QSOs.
+    /// Handle a decoded WSPR-2 spot from `uwspr::WsprReceiver`.
+    pub fn on_wspr_rx(&mut self, d: ferrite_core::uwspr::Decoded) {
+        let mut cb = [0u8; 6];
+        let cn = self.profile.callsign().map_or(0, |c| c.decode(&mut cb));
+        let my_call = &cb[..cn];
+        let is_self = !my_call.is_empty() && d.msg.call_bytes().eq_ignore_ascii_case(my_call);
+        let award = if is_self {
+            GridAward::None
+        } else {
+            let st = self.store.classify_peer(d.msg.call_bytes(), d.msg.grid, self.wspr.dial(), false);
+            if self.profile.alert_tones && self.pending_chime == 0 && st.award != GridAward::None {
+                self.pending_chime = 1;
+            }
+            st.award
+        };
+        self.wspr.on_rx(d, award);
+    }
+
     pub fn on_ft8_rx(&mut self, d: ferrite_core::uft8::Decoded) {
         let mut cb = [0u8; 6];
         let cn = self.profile.callsign().map_or(0, |c| c.decode(&mut cb));
@@ -1707,6 +1771,25 @@ impl Rad950Host {
             self.sync_engine_config();
         }
         if utc_sec == 0 {
+            return;
+        }
+        if self.wspr_mode {
+            let utc_ok = self.utc_ready() && self.profile.callsign().is_some();
+            let mut cb = [0u8; 6];
+            let cn = self.profile.callsign().map_or(0, |c| c.decode(&mut cb));
+            let (my_grid, _) = self.profile.effective_grid(self.gps_grid);
+            let tx_ok = is_tx_allowed_dial(self.wspr.dial());
+            self.wspr.on_clock(
+                utc_sec,
+                ms_in_sec,
+                utc_ok,
+                self.tx_in_flight,
+                tx_ok,
+                self.profile.tx_power,
+                &cb[..cn],
+                &my_grid,
+                self.ft8.cal_phase == crate::ft8::SelfCalPhase::Idle,
+            );
             return;
         }
         if self.ft8_mode {
@@ -2084,6 +2167,15 @@ impl Rad950Host {
         self.last_tx_err = code;
         self.tx_in_flight = false;
         self.tx_frame_kind = 0;
+        if self.wspr_mode {
+            self.wspr.on_tx_done(ok);
+            if ok {
+                self.set_notice(b"WSPR beacon sent");
+            } else {
+                self.set_notice(tx_err_notice(code));
+            }
+            return;
+        }
         if self.ft8_mode {
             self.ft8.on_tx_done(ok);
             if !ok {
@@ -2308,12 +2400,39 @@ impl App {
 
     /// Whether `RAD950-60` (1-minute weak-signal cycle) is currently selected.
     pub fn rad950_mode60(&self) -> bool {
-        self.rad950d.as_ref().is_some_and(|h| !h.ft8_mode && h.profile.mode60)
+        self.rad950d.as_ref().is_some_and(|h| !h.ft8_mode && !h.wspr_mode && h.profile.mode60)
     }
 
     /// Whether clean-room FT8 (15 s GFSK) mode is currently selected.
     pub fn rad950_ft8_mode(&self) -> bool {
         self.rad950d.as_ref().is_some_and(|h| h.ft8_mode)
+    }
+
+    /// Whether clean-room WSPR-2 (2-minute 4-FSK) mode is currently selected.
+    pub fn rad950_wspr_mode(&self) -> bool {
+        self.rad950d.as_ref().is_some_and(|h| h.wspr_mode)
+    }
+
+    /// Take the `DspCmd::WsprFinish` trigger at `+115.5 s` of a 2-minute WSPR RX slot.
+    pub fn rad950_take_wspr_finish(&mut self) -> bool {
+        self.rad950d.as_deref_mut().is_some_and(|h| core::mem::take(&mut h.wspr.finish_due))
+    }
+
+    /// Take the `DspCmd::WsprReset` trigger at a 2-minute WSPR slot boundary.
+    pub fn rad950_take_wspr_reset(&mut self) -> bool {
+        self.rad950d.as_deref_mut().is_some_and(|h| core::mem::take(&mut h.wspr.reset_due))
+    }
+
+    /// Take a staged WSPR-2 162-symbol 4-FSK TX burst `(pll_10hz, power, m0, tones)`.
+    pub fn rad950_take_wspr_tx(&mut self) -> Option<(Freq10, u8, u8, [u8; ferrite_core::uwspr::N_SYMBOLS])> {
+        let h = self.rad950d.as_deref_mut()?;
+        let (pll_10hz, power, m0, tones) = h.wspr.pending_tx.take()?;
+        if !is_tx_allowed_dial(pll_10hz) {
+            return None;
+        }
+        h.tx_in_flight = true;
+        h.last_tx_err = 0;
+        Some((h.profile.apply_tx_ppm(pll_10hz), power, m0, tones))
     }
 
     /// Whether automatic BK4829 -> Si4732 leakage self-calibration is currently active (`DecoderKind::ToneCal`).
@@ -2380,6 +2499,14 @@ impl App {
         }
         if h.utc_sec == 0 {
             return Some(250);
+        }
+        if h.wspr_mode {
+            let slot_ms = (h.utc_sec % 120) * 1000 + h.utc_ms_in_sec as u32;
+            return if !(50..115_500).contains(&slot_ms) {
+                Some(20)
+            } else {
+                Some((115_500 - slot_ms).min(500))
+            };
         }
         if h.ft8_mode {
             let slot_ms = (h.utc_sec % 15) * 1000 + h.utc_ms_in_sec as u32;
