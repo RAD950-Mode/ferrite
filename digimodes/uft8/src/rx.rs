@@ -500,15 +500,15 @@ impl Ft8Receiver {
             } else {
                 [(f0 as usize, false), (f0 as usize, true), ((f0 as usize).saturating_sub(1), true)]
             };
-            let max_try = if cand_i < 6 { 3 } else { 1 };
+            let max_try = if cand_i < 4 { 3 } else { 1 };
             for &(try_f0, try_half) in &attempts[..max_try] {
                 self.extract_llrs(start_row as usize, try_f0, try_half);
                 let llr = &self.llr;
                 let bp = unsafe { &mut *self.scratch.bp };
-                let r = decode_bp(llr, bp, 20);
+                let r = decode_bp(llr, bp, 18);
                 let r = if r.is_some() {
                     r
-                } else if cand_i < osd_limit {
+                } else if cand_i < osd_limit && bp.best_errs() <= 26 {
                     let osd = unsafe { &mut *self.pcm_osd.osd };
                     decode_osd(bp.best_post(), llr, osd)
                 } else {
@@ -550,10 +550,10 @@ impl Ft8Receiver {
         }
         let max_start = captured - 157;
         let mut n_out = 0usize;
-        let added1 = self.decode_pass(max_start, out, &mut n_out, 12, 6);
+        let added1 = self.decode_pass(max_start, out, &mut n_out, 10, 4);
         // Pass 2 (SIC): if Pass 1 decoded and subtracted any strong signals, re-scan for hidden weaker ones!
         if added1 > 0 && n_out < MAX_DECODED {
-            let _ = self.decode_pass(max_start, out, &mut n_out, 6, 3);
+            let _ = self.decode_pass(max_start, out, &mut n_out, 4, 2);
         }
         // Clear `pcm_osd` back to clean PCM zeros for the next slot's streaming capture.
         unsafe { self.pcm_osd.pcm.fill(0) };

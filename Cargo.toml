@@ -49,6 +49,9 @@ debug = true          # symbols only; not in the flashed image
 [profile.release.package.urad950]
 opt-level = 3
 
+[profile.release.package.uft8]
+opt-level = 2
+
 # The web simulator (`cargo simweb`): release without debug info, stripped.
 [profile.wasm]
 inherits = "release"

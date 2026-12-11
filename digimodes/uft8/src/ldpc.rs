@@ -60,6 +60,8 @@ pub struct BpScratch {
     post: [i16; N_BITS],
     /// Best posterior LLR snapshot (from the iteration with fewest unsatisfied parity checks) for OSD.
     best_post: [i16; N_BITS],
+    /// Minimum unsatisfied parity checks seen during the last `decode_bp` run (gates OSD on noise).
+    best_errs: u8,
 }
 
 impl BpScratch {
@@ -69,12 +71,18 @@ impl BpScratch {
             v2c: [[0; 3]; N_BITS],
             post: [0; N_BITS],
             best_post: [0; N_BITS],
+            best_errs: M_BITS as u8,
         }
     }
 
     #[inline]
     pub fn best_post(&self) -> &[i16; N_BITS] {
         &self.best_post
+    }
+
+    #[inline]
+    pub fn best_errs(&self) -> u8 {
+        self.best_errs
     }
 }
 
@@ -330,6 +338,7 @@ pub fn decode_bp(llr: &[i8; N_BITS], scratch: &mut BpScratch, max_iters: usize) 
         scratch.v2c[v] = [x; 3];
     }
     let (mut best_errs, init_a91) = check_syndrome_and_extract(&scratch.post);
+    scratch.best_errs = best_errs;
     if init_a91.is_some() {
         return init_a91;
     }
@@ -416,6 +425,7 @@ pub fn decode_bp(llr: &[i8; N_BITS], scratch: &mut BpScratch, max_iters: usize) 
         }
         if errs <= best_errs {
             best_errs = errs;
+            scratch.best_errs = errs;
             scratch.best_post = scratch.post;
         }
     }
